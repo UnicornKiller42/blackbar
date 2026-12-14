@@ -51,7 +51,9 @@ test('links are local, in-page, or the cited paper', () => {
     }
   }
   // No other outside address anywhere in the page or its stylesheet.
-  const rest = html.replaceAll('http://www.w3.org/2000/svg', '');
+  // Link-preview meta tags must use absolute URLs; only this site's own are allowed.
+  const rest = html.replaceAll('http://www.w3.org/2000/svg', '')
+    .replace(/<meta\s+(?:property|name)="(?:og|twitter):[^"]+"\s+content="https:\/\/unicornkiller42\.github\.io\/blackbar\/[^"]*"\s*\/?>/g, '');
   for (const m of rest.matchAll(/https?:\/\/[^\s"'<>)]+/gi)) {
     assert.ok(ALLOWED_LINKS.includes(m[0]), `outside address in page: ${m[0]}`);
   }

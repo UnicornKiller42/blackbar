@@ -141,7 +141,8 @@ function fontInfo(page, id, cache) {
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           masked: solid and fully opaque, but drawn under a soft mask)
- *   image: { box, idx, annot }
+ *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask }
+ *          (cover: a single image placement; objId / inline: where its pixels are)
  */
 export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const name = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k]));
@@ -423,7 +424,20 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
           if (op === 'paintSolidColorImageMask') {
             rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, ocHidden: ocHidden(), annot });
           } else {
-            images.push({ box, idx: i, annot, ocHidden: ocHidden() });
+            // Only single placements of ordinary images can act as a cover;
+            // stencil masks and repeats are kept for the OCR check only.
+            const one = op === 'paintImageXObject' || op === 'paintInlineImageXObject';
+            images.push({
+              box,
+              idx: i,
+              annot,
+              ocHidden: ocHidden(),
+              cover: one,
+              objId: op === 'paintImageXObject' && typeof args?.[0] === 'string' ? args[0] : null,
+              inline: op === 'paintInlineImageXObject' ? args?.[0] ?? null : null,
+              alpha: g.alpha,
+              smask: g.smask,
+            });
           }
         }
     }

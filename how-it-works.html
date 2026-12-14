@@ -7,6 +7,16 @@
 <meta name="referrer" content="no-referrer">
 <meta name="description" content="How redactions in PDFs leak, what each of blackbar's seven checks looks for, and how to fix each leak properly.">
 <meta name="theme-color" content="#fbfaf7">
+<meta property="og:type" content="website">
+<meta property="og:title" content="How redactions leak">
+<meta property="og:description" content="How blacked-out text gets out of a PDF, and how to fix each leak.">
+<meta property="og:url" content="https://unicornkiller42.github.io/blackbar/how-it-works.html">
+<meta property="og:image" content="https://unicornkiller42.github.io/blackbar/docs/screenshot.jpg">
+<meta property="og:image:alt" content="blackbar checking a sample case file, with each leak outlined on the page">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="How redactions leak">
+<meta name="twitter:description" content="How blacked-out text gets out of a PDF, and how to fix each leak.">
+<meta name="twitter:image" content="https://unicornkiller42.github.io/blackbar/docs/screenshot.jpg">
 <title>How redactions leak · blackbar</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="manifest.webmanifest">
@@ -106,7 +116,7 @@
     <figcaption>The words under the box are still in the text layer.</figcaption>
   </figure>
   <h3>How blackbar finds it</h3>
-  <p>It walks each page's drawing instructions, notes every dark filled rectangle, and compares it with the position of every character. A character that is mostly inside a box drawn after it is reported as a leak, with the number of characters affected. The same goes for text printed in the same colour as the box it sits on, and for dark boxes that are not fully opaque.</p>
+  <p>It walks each page's drawing instructions, notes every dark filled rectangle, and compares it with the position of every character. A character that is mostly inside a box drawn after it is reported as a leak, with the number of characters affected. The same goes for text printed in the same colour as the box it sits on, and for dark boxes that are not fully opaque. An image pasted over text counts as a box too: a solid, opaque image is a leak, and one that is partly transparent, or whose pixels could not be read, is a warning.</p>
   <h3>How to fix it</h3>
   <p>Go back to the source and redact with a tool that removes the text, such as Acrobat's Redact, followed by Apply. Then save as a new file and check that file again. Drawing a bigger or blacker box does not help.</p>
 </section>

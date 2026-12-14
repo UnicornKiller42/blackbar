@@ -31,7 +31,10 @@ test('no http(s) URLs or absolute home paths in UI files', () => {
   for (const f of UI_FILES) {
     const text = read(f);
     // The SVG namespace is an identifier, not a request.
-    const stripped = text.replaceAll('http://www.w3.org/2000/svg', '');
+    // Link-preview tags must be absolute, but the page never fetches them.
+    const stripped = text
+      .replaceAll('http://www.w3.org/2000/svg', '')
+      .replace(/<meta (?:property|name)="(?:og|twitter):[a-z:]+" content="https:\/\/unicornkiller42\.github\.io\/blackbar\/[^"]*">/g, '');
     assert.ok(!/https?:\/\//i.test(stripped), `${f} contains an http(s) URL`);
     assert.ok(!/\/Users\/|\/home\//.test(text), `${f} contains an absolute home path`);
   }

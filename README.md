@@ -14,7 +14,7 @@ A black rectangle drawn over text hides it from the eye, not from the file. The 
 
 | Check | What it looks for | Result if found |
 | --- | --- | --- |
-| Text under boxes | Text that is still in the page under a dark filled rectangle | Leak |
+| Text under boxes | Text that is still in the page under a dark filled rectangle or a solid image pasted over it | Leak |
 | Unapplied redactions | Redaction marks and black annotations drawn over live text, never applied | Leak |
 | Earlier versions | Older copies of the file saved inside it by incremental saves, with text that the final version removed | Leak |
 | Hidden text | White text, tiny text, text off the page, text in hidden layers | Leak or warning |

@@ -72,6 +72,9 @@ async function openDocument(pdfjs, data) {
     isEvalSupported: false,
     useSystemFonts: false,
     disableFontFace: true,
+    // Raw pixels instead of ImageBitmaps, so images over text can be read.
+    isOffscreenCanvasSupported: false,
+    isImageDecoderSupported: false,
     verbosity: pdfjs.VerbosityLevel?.ERRORS ?? 0,
   });
   try {
@@ -98,6 +101,73 @@ function plainError(err) {
   return new Error(`This PDF could not be read${err?.message ? `: ${err.message}` : '.'}`);
 }
 
+// ---------------------------------------------------------------- image pixels
+
+const IMAGE_WAIT_MS = 3000;
+const MAX_SAMPLES = 4096;
+
+// An image's decoded pixels, or null if pdf.js did not hand them over in time.
+async function imagePixels(page, im) {
+  if (im.inline) return im.inline;
+  if (!im.objId) return null;
+  const objs = im.objId.startsWith('g_') ? page.commonObjs : page.objs;
+  try {
+    if (objs.has(im.objId)) return objs.get(im.objId);
+  } catch {
+    return null;
+  }
+  let timer;
+  const ready = new Promise((resolve) => {
+    try {
+      objs.get(im.objId, resolve, () => resolve(null));
+    } catch {
+      resolve(null);
+    }
+  });
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), IMAGE_WAIT_MS);
+  });
+  try {
+    return await Promise.race([ready, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// { transparent, dark } for pdf.js image data (kind 1: 1-bit grey, 2: RGB,
+// 3: RGBA); null if unreadable. Colour is sampled, alpha is read in full.
+function pixelStats(img) {
+  const { width: w, height: h, kind, data } = img || {};
+  if (!data || !(w > 0) || !(h > 0)) return null;
+  const n = w * h;
+  const row = Math.ceil(w / 8);
+  const need = kind === 1 ? row * h : kind === 2 ? n * 3 : kind === 3 ? n * 4 : Infinity;
+  if (data.length < need) return null;
+  let transparent = false;
+  if (kind === 3) {
+    for (let i = 3; i < need; i += 4) {
+      if (data[i] < 255) {
+        transparent = true;
+        break;
+      }
+    }
+  }
+  let hi = 0;
+  const step = Math.max(1, Math.floor(n / MAX_SAMPLES));
+  for (let k = 0; k < n && hi < DARK; k += step) {
+    let lum;
+    if (kind === 1) {
+      const x = k % w, y = (k / w) | 0;
+      lum = (data[y * row + (x >> 3)] >> (7 - (x & 7))) & 1; // 0 is black
+    } else {
+      const o = k * (kind === 2 ? 3 : 4);
+      lum = luminance([data[o] / 255, data[o + 1] / 255, data[o + 2] / 255]);
+    }
+    hi = Math.max(hi, lum);
+  }
+  return { transparent, dark: hi < DARK };
+}
+
 // ---------------------------------------------------------------- per-page model
 
 async function loadPage(pdfjs, doc, n, ocConfig) {
@@ -107,6 +177,13 @@ async function loadPage(pdfjs, doc, n, ocConfig) {
     annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1,
   });
   const model = walkOperatorList(opList, { OPS: pdfjs.OPS, page, ocConfig });
+  // Read pixels only for images drawn after some text they overlap.
+  for (const im of model.images) {
+    if (im.cover && !im.annot && !im.ocHidden && model.runs.some((r) => r.idx < im.idx && overlaps(r.box, im.box))) {
+      im.pixels = pixelStats(await imagePixels(page, im));
+    }
+    im.inline = null;
+  }
   const annotations = await page.getAnnotations().catch(() => []);
   return { n, page, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
 }
@@ -134,8 +211,18 @@ const seeThrough = (r) => !r.opaque && r.alpha > 0 && r.lum < DARK;
 // A solid dark box drawn under a soft mask: it may or may not hide the text.
 const softMasked = (r) => !r.opaque && r.masked && r.lum < DARK;
 
+// An image drawn over text, as a box. Only a fully opaque image whose pixels
+// were read is a sure cover; dark pixels make it a black box.
+function imageBox(im, view) {
+  const px = im.pixels;
+  const page = coverage(view, im.box) >= 0.9;
+  const opaque = !page && !!px && !px.transparent && im.alpha >= 0.99 && !im.smask;
+  return { image: true, box: im.box, idx: im.idx, page, unread: !px, opaque, dark: opaque && px.dark };
+}
+
 function checkUnderBox(p, out) {
   const rects = p.rects.filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot);
+  for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden) rects.push(imageBox(im, p.view));
   if (!rects.length) return new Set();
   const covered = new Map(); // rect -> glyphs
   const coveredGlyphs = new Set();
@@ -146,17 +233,19 @@ function checkUnderBox(p, out) {
     // Opaque boxes first, so a glyph is credited to the box that surely hides it.
     const candidates = rects.filter((r) => overlaps(r.box, run.box)).sort((a, b) => b.opaque - a.opaque);
     if (!candidates.length) continue;
+    // Invisible text over an image is OCR, left to checkHidden.
+    const invisible = run.mode % 4 === 3;
     for (const gi of run.glyphs) {
       const g = p.glyphs[gi];
       for (const r of candidates) {
-        if (coverage(g.box, r.box) <= 0.5) continue;
+        if (coverage(g.box, r.box) <= 0.5 || (r.image && invisible)) continue;
         if (r.idx > g.idx) {
           if (!covered.has(r)) covered.set(r, []);
           covered.get(r).push(g);
           coveredGlyphs.add(gi);
           break;
         }
-        if (r.opaque && sameColourOnTop(run, r, p.view)) {
+        if (r.opaque && !r.image && sameColourOnTop(run, r, p.view)) {
           if (!textOnTop.has(r)) textOnTop.set(r, []);
           textOnTop.get(r).push(g);
           coveredGlyphs.add(gi);
@@ -170,6 +259,10 @@ function checkUnderBox(p, out) {
     if (list.every((g) => g.space)) continue;
     const recovered = textOf(list);
     const chars = list.filter((g) => !g.space).length;
+    if (r.image) {
+      out.push(imageFinding(p, r, chars, recovered));
+      continue;
+    }
     if (softMasked(r)) {
       out.push({
         check: 'under-box',
@@ -217,6 +310,38 @@ function checkUnderBox(p, out) {
     });
   }
   return coveredGlyphs;
+}
+
+const IN_FILE = 'Anyone can select it, copy it or search for it.';
+
+function imageFinding(p, r, chars, recovered) {
+  const n = plural(chars, 'character');
+  const base = { check: 'under-box', page: p.n, rect: round2(r.box), recovered };
+  if (r.page) {
+    return {
+      ...base,
+      severity: 'warn',
+      title: `Text under a page-sized image on page ${p.n}`,
+      detail: `An image the size of the page is drawn over ${n}. Some scanners store their text this way. The text is still in the file, including anything blacked out in the image. ${IN_FILE}`,
+      fix: 'If the scan has blacked-out parts, remove the text layer, or redact before running text recognition, then save as a new file.',
+    };
+  }
+  if (r.opaque) {
+    return {
+      ...base,
+      severity: 'leak',
+      title: r.dark ? `Text under a black box on page ${p.n}` : `Text under an image on page ${p.n}`,
+      detail: `${r.dark ? 'The box is an image pasted over the text. It hides' : 'An image is drawn over the text and hides'} ${n}, but the text is still in the file underneath it. ${IN_FILE}`,
+      fix: FIX_REMOVE,
+    };
+  }
+  return {
+    ...base,
+    severity: 'warn',
+    title: `Text under an image on page ${p.n}`,
+    detail: `${r.unread ? "The image's pixels could not be read" : 'The image is partly transparent or soft-masked'}, so coverage could not be proven: the ${n} under it may show through. Either way, the text is still in the file. ${IN_FILE}`,
+    fix: FIX_REMOVE,
+  };
 }
 
 // ---------------------------------------------------------------- check: unapplied redactions
