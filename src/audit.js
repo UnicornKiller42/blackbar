@@ -1513,6 +1513,71 @@ function inkHides(a, glyphs) {
   return hidden;
 }
 
+// Dashed borders leave gaps: their band does not hide what is under it.
+const DASHED = 2;
+const BAND_SHARE = 0.8; // least share of a glyph box inside the stroke band
+
+// Distance from point (x,y) to segment (x0,y0)-(x1,y1).
+function segDist(x, y, x0, y0, x1, y1) {
+  const dx = x1 - x0, dy = y1 - y0;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 > 0 ? Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / len2)) : 0;
+  return Math.hypot(x - (x0 + t * dx), y - (y0 + t * dy));
+}
+
+// The glyphs under the outline of a Square, Circle or Polygon with no dark
+// fill that its stroke band hides, or null when the border is not near black,
+// is dashed, or is too thin to hide a glyph. The band of a Square or Circle
+// lies inside its /Rect, as wide as the border (inkWidth: pdf.js resets a
+// width over half the /Rect to 1, rawWidth keeps the real one); a Polygon's
+// is centred on its edges. A glyph counts when at least BAND_SHARE of a
+// 5 x 5 grid of points over its box falls in the band, so a thin frame
+// around a word and a word inside a thick frame stay readable.
+function bandHides(a, rect, glyphs) {
+  const col = annotationColour(a);
+  if (!col || !(luminance(col) < DARK && Math.max(...col) < 0.35)) return null;
+  if (a.borderStyle?.style === DASHED) return null;
+  const w = inkWidth(a);
+  let inBand;
+  if (a.subtype === 'Polygon') {
+    const v = Array.from(a.vertices || []);
+    if (v.length < 6) return null;
+    inBand = (x, y) => {
+      for (let i = 0; i < v.length; i += 2) {
+        const j = (i + 2) % v.length;
+        if (segDist(x, y, v[i], v[i + 1], v[j], v[j + 1]) <= w / 2) return true;
+      }
+      return false;
+    };
+  } else {
+    const [x0, y0, x1, y1] = rect;
+    if (2 * w >= Math.min(x1 - x0, y1 - y0)) inBand = (x, y) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    else if (a.subtype === 'Circle') {
+      const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+      const rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
+      const inside = (x, y, ax, ay) => ((x - cx) / ax) ** 2 + ((y - cy) / ay) ** 2 <= 1;
+      inBand = (x, y) => inside(x, y, rx, ry) && !inside(x, y, rx - w, ry - w);
+    } else {
+      inBand = (x, y) =>
+        x >= x0 && x <= x1 && y >= y0 && y <= y1 && !(x > x0 + w && x < x1 - w && y > y0 + w && y < y1 - w);
+    }
+  }
+  const hidden = new Set();
+  for (const g of glyphs) {
+    if (g.space) continue;
+    const [gx0, gy0, gx1, gy1] = g.box;
+    if (!((gx1 - gx0) * (gy1 - gy0) > 0)) continue;
+    // A band thinner than 40% of the glyph's height cannot hide 80% of it.
+    if (w < 0.4 * (gy1 - gy0)) continue;
+    let n = 0;
+    for (let i = 0; i < 5; i++)
+      for (let j = 0; j < 5; j++)
+        if (inBand(gx0 + ((i + 0.5) / 5) * (gx1 - gx0), gy0 + ((j + 0.5) / 5) * (gy1 - gy0))) n++;
+    if (n >= BAND_SHARE * 25) hidden.add(g);
+  }
+  return hidden;
+}
+
 function checkUnapplied(p, out) {
   for (const a of p.annotations) {
     if (!a.rect || (a.annotationFlags & 2) !== 0) continue; // hidden annotations cover nothing
@@ -1553,11 +1618,21 @@ function checkUnapplied(p, out) {
     // By colour alone, only near black: pure blue is dark by luminance, but a
     // blue pen line is not a black box. For a Square, Circle or Polygon the
     // colour is the outline's (the fill is /IC): only a dark fill in its
-    // appearance counts, so a thin black frame around a word is not a cover.
+    // appearance counts here, so a thin black frame around a word is not a
+    // cover (a border thick enough to hide glyphs is handled by bandHides).
     const dark = drawnDark || (!OUTLINED.has(a.subtype) && col && luminance(col) < DARK && Math.max(...col) < 0.35);
-    if (!dark) continue;
+    // An outline with no dark fill still hides what lies under a stroke band
+    // thick enough: only the glyphs under the band count.
+    const band = !dark && OUTLINED.has(a.subtype);
+    if (!dark && !band) continue;
     let list = glyphsUnder(p, [rect]);
     if (!list.some((g) => !g.space)) continue;
+    if (band) {
+      const hidden = bandHides(a, rect, list);
+      if (!hidden?.size) continue;
+      // Keep the hidden glyphs and the spaces between two of them.
+      list = list.filter((g, i) => hidden.has(g) || (g.space && hidden.has(list[i - 1]) && hidden.has(list[i + 1])));
+    }
     if (a.subtype === 'Ink' && !drawnDark) {
       // Black by colour alone: only strokes thick or dense enough to hide
       // the glyphs count. Report the stretch from the first to the last

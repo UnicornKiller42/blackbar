@@ -305,3 +305,35 @@ test('outlines, highlights and links over a name are not covers', async () => {
     assert.equal(statuses(r).unapplied, 'pass', name);
   }
 });
+
+// ---- outlines with no fill: a border thick enough hides what is under it
+
+test('a Square with no fill and a thick black border over a name is a leak', async () => {
+  // The bottom 18 pt band of the border lies over the line with the name.
+  const a = `<< /Type /Annot /Subtype /Square /C [0 0 0] /BS << /W 18 >> /Rect [${NAME_X0 - 2} 395 ${NAME_X1 + 2} 445] /F 4 >>`;
+  const r = await run(page(NAME_LINE, [a]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Black square annotation over text on page 1');
+  assert.match(f[0].recovered, /Dana Whitlock/);
+  assert.equal(statuses(r).unapplied, 'leak');
+});
+
+test('a name inside a thick black frame, clear of its border, is not reported', async () => {
+  const body = text(72, 400, 12, 'Dana Whitlock');
+  const x1 = 72 + textWidth('Dana Whitlock', 12);
+  const a = `<< /Type /Annot /Subtype /Square /C [0 0 0] /BS << /W 18 >> /Rect [50 375 ${x1 + 22} 432] /F 4 >>`;
+  const r = await run(page(body, [a]));
+  assert.deepEqual(of(r, 'unapplied'), []);
+  assert.equal(statuses(r).unapplied, 'pass');
+});
+
+test('a thin black frame tight around a name is not reported', async () => {
+  for (const w of [1, 2]) {
+    const a = `<< /Type /Annot /Subtype /Square /C [0 0 0] /BS << /W ${w} >> ${RECT} /F 4 >>`;
+    const r = await run(page(NAME_LINE, [a]));
+    assert.deepEqual(r.findings, [], `width ${w}`);
+    assert.equal(statuses(r).unapplied, 'pass', `width ${w}`);
+  }
+});
