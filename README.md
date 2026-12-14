@@ -2,7 +2,9 @@
 
 **Check a redacted PDF for leaks before you publish it.** Drop the file in, and blackbar lists every way the blacked-out text can still get out: text left under the black boxes, redactions that were marked but never applied, earlier versions saved inside the file, hidden text, metadata and attachments. Everything runs in your browser. The file is never uploaded.
 
-**Try it:** https://unicornkiller42.github.io/blackbar/
+**Try it:** https://unicornkiller42.github.io/blackbar/ · **Read:** [How redactions leak](https://unicornkiller42.github.io/blackbar/how-it-works.html)
+
+![blackbar checking a sample case file: 5 leaks on 3 pages, with each leak outlined on the page](docs/screenshot.jpg)
 
 ## Why
 
