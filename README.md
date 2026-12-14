@@ -54,7 +54,7 @@ What changed between versions is listed in [CHANGELOG.md](CHANGELOG.md).
 | Text under boxes | Text still in the page under a filled rectangle or a pasted image drawn after it | Leak, or warning when coverage can't be proven |
 | Unapplied redactions | Redaction marks never applied, and dark annotations sitting over live text | Leak, or warning for a mark with no text under it |
 | Earlier versions | Older copies of the file kept by incremental saves, with words the final version removed | Leak |
-| Hidden text | White, invisible, tiny, off-page or clipped-out text, and text in switched-off layers | Leak, or warning for OCR text on a scan |
+| Hidden text | White, invisible, tiny, squeezed, off-page or clipped-out text, and text in switched-off layers | Leak, or warning for OCR text on a scan |
 | Metadata | Author, title, subject, keywords and XMP fields | Warning |
 | Attachments | Files embedded in the PDF or pinned to a page | Warning |
 | Box widths | How many characters each proper redaction box fits | Warning |

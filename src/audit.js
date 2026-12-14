@@ -1497,6 +1497,29 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     }
     return false;
   };
+  // Letters drawn on top of each other (CSS letter-spacing or RTF condensed
+  // spacing far below zero, or kerning that pulls each letter back over the
+  // last) or squashed sideways to a sliver (transform: scaleX): in the file,
+  // a smudge on the page. Looks at 4 letters in a row (spaces left out): they
+  // span less than half their own widths, or under a quarter of the type size
+  // all together. Glyphs with no known width are skipped.
+  const squeezed = (run) => {
+    if (!run.xs) return [];
+    const ids = run.glyphs.filter((i) => !p.glyphs[i].space && !underGlyphs.has(i));
+    const K = 4;
+    let first = -1, last = -1;
+    for (let s = 0; s + K <= ids.length; s++) {
+      const w = ids.slice(s, s + K).map((i) => p.glyphs[i]);
+      if (w.some((g) => !(g.tw > 0)) || w.filter((g) => /[\p{L}\p{N}]/u.test(g.ch)).length < 3) continue;
+      const ink = w.reduce((t, g) => t + g.tw, 0);
+      const span = Math.max(...w.map((g) => g.tx + g.tw)) - Math.min(...w.map((g) => g.tx));
+      if (span < 0.5 * ink || span * run.xs < 0.25 * run.size) {
+        if (first < 0) first = ids[s];
+        last = ids[s + K - 1];
+      }
+    }
+    return first < 0 ? [] : run.glyphs.filter((i) => i >= first && i <= last).map((i) => p.glyphs[i]);
+  };
   const groups = new Map(); // category -> { runs, box }
   let scanned = false; // OCR over a scan whose pixels were read, with no black or grey bars found
   let nearRects = null, nearShapes = null; // built on first use
@@ -1559,6 +1582,11 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       add('tiny', run);
       continue;
     }
+    const sq = squeezed(run);
+    if (sq.length) {
+      add('squeezed', run, sq);
+      continue;
+    }
     // Clipped out: on the page, not under a box, fully outside the clip's box.
     if (run.clip) {
       const [a, b, c, d] = run.clip;
@@ -1592,6 +1620,11 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       title: `Text too small to read on page ${p.n}`,
       detail: (n) => `${plural(n, 'line')} of text are set smaller than 2 points, which looks like a dot or nothing on the page. The text is still in the file and can be copied or searched.`,
       fix: "Delete the tiny text, or use Acrobat's Remove hidden information, then save as a new file.",
+    },
+    squeezed: {
+      title: `Text squeezed too narrow to read on page ${p.n}`,
+      detail: (n) => `${plural(n, 'line')} of text are drawn with the letters squeezed on top of each other or squashed sideways, so they show as a smudge or a thin line, but the text is still in the file. Anyone can select, copy or search it.`,
+      fix: "Delete the squeezed text, or redact it with a tool that removes it (in Acrobat: Redact > Apply), then save as a new file.",
     },
     clipped: {
       title: `Text clipped out of view on page ${p.n}`,

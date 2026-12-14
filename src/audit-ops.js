@@ -267,6 +267,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       lum: luminance(g.rgb),
       alpha: g.fillOk ? g.alpha : 0,
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
+      xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
       ocHidden: ocHidden(),
       annot,
       clip: g.clip,
@@ -288,7 +289,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       const x1 = x0 + ((gl.width || 0) * size * fi.fm) * g.hs;
       const box = bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
       const ch = gl.unicode ?? '';
-      glyphs.push({ ch, box, idx, run: runIndex, space: !!gl.isSpace || /^\s*$/.test(ch), adv: Math.abs(box[2] - box[0]) });
+      glyphs.push({ ch, box, idx, run: runIndex, space: !!gl.isSpace || /^\s*$/.test(ch), adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) });
       run.glyphs.push(glyphs.length - 1);
       run.str += ch;
       run.box = run.box
