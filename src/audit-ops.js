@@ -12,6 +12,8 @@
 // - setTextMatrix gets a single 6-element array; transform gets 6 numbers.
 // - showText glyphs carry unicode, width (glyph units) and isSpace; numbers
 //   in the glyph array are TJ adjustments.
+// - W n arrives as clip (eoClip for W*) with no args, then the path as
+//   constructPath with paintOp endPath; minMax is the path's box before the CTM.
 
 export const IDENTITY = [1, 0, 0, 1, 0, 0];
 
@@ -137,7 +139,8 @@ function fontInfo(page, id, cache) {
 /**
  * @returns {{ glyphs, runs, rects, images }}
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
- *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, glyphs:[i...] }
+ *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
+ *          (clip: bounding box of the active clipping path, or null)
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           masked: solid and fully opaque, but drawn under a soft mask)
@@ -166,6 +169,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
     leading: 0,
     rise: 0,
     mode: 0,
+    clip: null, // bounding box of the clip, user space after the CTM
   });
   let g = fresh();
   const stack = [];
@@ -173,6 +177,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const groups = []; // group stack: true for a soft mask's own content
   let inMask = 0; // > 0 while walking a mask definition (never painted)
   let annot = null;
+  let pendingClip = false; // clip / eoClip seen, waiting for its path
   const annotStack = [];
   let tm = IDENTITY;
   let tx = 0, ty = 0, lx = 0, ly = 0;
@@ -206,6 +211,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
       ocHidden: ocHidden(),
       annot,
+      clip: g.clip,
       glyphs: [],
     };
     const runIndex = runs.length;
@@ -399,8 +405,22 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         moveText(0, -g.leading);
         if (!inMask) showGlyphs(args?.[2], i);
         break;
+      case 'clip':
+      case 'eoClip':
+        pendingClip = true;
+        break;
       case 'constructPath': {
         const paintOp = name[args?.[0]];
+        if (pendingClip) {
+          pendingClip = false;
+          const mm = args?.[2];
+          if (mm && mm.length === 4 && [...mm].every(Number.isFinite) && mm[0] <= mm[2] && mm[1] <= mm[3]) {
+            // Bounding box only: a complex clip is treated as its box.
+            const b = bboxOf(g.ctm, mm[0], mm[1], mm[2], mm[3]);
+            const c = g.clip;
+            g.clip = c ? [Math.max(c[0], b[0]), Math.max(c[1], b[1]), Math.min(c[2], b[2]), Math.min(c[3], b[3])] : b;
+          }
+        }
         if (!FILL_OPS.has(paintOp) || inMask) break;
         const data = Array.isArray(args[1]) ? args[1][0] : args[1];
         for (const box of rectsFromPath(data, g.ctm)) {

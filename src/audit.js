@@ -511,7 +511,8 @@ function checkHidden(p, out, underGlyphs) {
     const text = glyphList ? textOf(glyphList) : clean(run.str);
     if (!text) return;
     gr.lines.push(text);
-    if (overlaps(run.box, p.view)) gr.box = union(gr.box, intersect(run.box, p.view));
+    const box = glyphList ? glyphList.reduce((b, g) => union(b, g.box), null) : run.box;
+    if (overlaps(box, p.view)) gr.box = union(gr.box, intersect(box, p.view));
   };
 
   for (const run of p.runs) {
@@ -546,6 +547,13 @@ function checkHidden(p, out, underGlyphs) {
       add('tiny', run);
       continue;
     }
+    // Clipped out: on the page, not under a box, fully outside the clip's box.
+    if (run.clip) {
+      const [a, b, c, d] = run.clip;
+      const clip = [a - 0.5, b - 0.5, c + 0.5, d + 0.5];
+      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !overlaps(p.glyphs[i].box, clip));
+      if (cut.some((i) => !p.glyphs[i].space)) add('clipped', run, cut.map((i) => p.glyphs[i]));
+    }
     const outside = visibleGlyphs.filter((g) => !overlaps(g.box, p.view));
     if (outside.length > visibleGlyphs.length / 2) {
       add('outside', run, run.glyphs.map((i) => p.glyphs[i]).filter((g) => !overlaps(g.box, p.view)));
@@ -572,6 +580,11 @@ function checkHidden(p, out, underGlyphs) {
       title: `Text too small to read on page ${p.n}`,
       detail: (n) => `${plural(n, 'line')} of text are set smaller than 2 points, which looks like a dot or nothing on the page. The text is still in the file and can be copied or searched.`,
       fix: "Delete the tiny text, or use Acrobat's Remove hidden information, then save as a new file.",
+    },
+    clipped: {
+      title: `Text clipped out of view on page ${p.n}`,
+      detail: (n) => `${plural(n, 'line')} of text are drawn outside a clipping path, so nothing shows on the page, but the text is still in the file. Anyone can select, copy or search it.`,
+      fix: "Delete the clipped text, or redact it with a tool that removes it (in Acrobat: Redact > Apply, or Remove hidden information), then save as a new file.",
     },
     outside: {
       title: `Text outside the visible page on page ${p.n}`,
