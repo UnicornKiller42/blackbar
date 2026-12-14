@@ -20,6 +20,8 @@ A black rectangle drawn over text hides it from the eye, not from the file. The 
 | Attachments | Files embedded in the PDF | Warning |
 | Box widths | How many characters each proper redaction box fits. A short box over a name can narrow down who it is | Warning |
 
+You can drop several PDFs at once; they are listed worst first. Each result can be downloaded as a Markdown report with the file's SHA-256, for your records. Recovered text is left out of the report unless you switch it on.
+
 The box-width check never guesses words. It only says how many characters a box fits, so you can decide whether to make the boxes a uniform size.
 
 ## What it doesn't check
