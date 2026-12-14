@@ -34,6 +34,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- A thin black outline drawn around text with a square, circle or polygon annotation is no longer reported as a black annotation over text. For these the annotation colour is the outline's, so only a dark fill counts. A thick black marker stroke (ink annotation) whose box is only as tall as the stroke is now caught; pdf.js reported it as a 1 pt pen.
 - A scanned page is no longer treated as one big box: blackbar used to outline the whole page and list all of its OCR text, and an image covering most but not all of the page read as a leak.
 - Black text in one black on a box in another, such as CMYK 100% K text on an RGB black box, is now reported as black text on a black box.
 - Fewer false alarms on ordinary PDFs made by macOS and WebKit: paragraphs printed across page breaks, white text on rounded, gradient or half-transparent dark fills, transparent signatures over text, and the "Untitled" title macOS writes.

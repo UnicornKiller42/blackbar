@@ -1381,6 +1381,8 @@ function imageFinding(p, r, chars, recovered) {
 // ---------------------------------------------------------------- check: unapplied redactions
 
 const COVER_TYPES = new Set(['Square', 'Circle', 'Polygon', 'Ink', 'Highlight', 'FreeText', 'Stamp']);
+// Types whose /C is the outline colour; their fill colour is /IC.
+const OUTLINED = new Set(['Square', 'Circle', 'Polygon']);
 
 function annotationColour(a) {
   const c = a.color;
@@ -1458,10 +1460,14 @@ function clippedLength(x0, y0, x1, y1, b) {
 
 // Stroke width of an Ink annotation as pdf.js reports it. Without /BS or
 // /Border pdf.js gives width 0 and rawWidth 1; the spec default is 1, and a
-// width of 0 draws nothing visible, so both count as a 1 pt pen.
+// width of 0 draws nothing visible, so both count as a 1 pt pen. pdf.js also
+// resets a width over half the /Rect's height to 1, but a marker stroke's
+// /Rect is often only as tall as the stroke; rawWidth keeps the real width.
 function inkWidth(a) {
   const w = a.borderStyle?.width;
-  return typeof w === 'number' && w > 0 ? w : 1;
+  if (!(typeof w === 'number' && w > 0)) return 1;
+  const raw = a.borderStyle?.rawWidth;
+  return typeof raw === 'number' && raw > 0 ? raw : w;
 }
 
 // The glyphs under an Ink annotation that its strokes can hide, or null when
@@ -1542,10 +1548,13 @@ function checkUnapplied(p, out) {
     }
     if (!COVER_TYPES.has(a.subtype)) continue;
     const col = annotationColour(a);
-    const drawnDark = p.rects.some((r) => r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5);
+    const fillsDark = (r) => r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5;
+    const drawnDark = p.rects.some(fillsDark) || p.shapes.some(fillsDark);
     // By colour alone, only near black: pure blue is dark by luminance, but a
-    // blue pen line is not a black box.
-    const dark = drawnDark || (col && luminance(col) < DARK && Math.max(...col) < 0.35);
+    // blue pen line is not a black box. For a Square, Circle or Polygon the
+    // colour is the outline's (the fill is /IC): only a dark fill in its
+    // appearance counts, so a thin black frame around a word is not a cover.
+    const dark = drawnDark || (!OUTLINED.has(a.subtype) && col && luminance(col) < DARK && Math.max(...col) < 0.35);
     if (!dark) continue;
     let list = glyphsUnder(p, [rect]);
     if (!list.some((g) => !g.space)) continue;

@@ -248,3 +248,60 @@ test('a Redact mark over no text warns without claiming it was never applied', a
   assert.doesNotMatch(f[0].detail, /never applied/);
   assert.match(f[0].detail, /image or drawing/);
 });
+
+// ---- annotations drawn over a name: covers and controls
+
+const NAME_LINE = text(72, 400, 12, 'Witness: Dana Whitlock, 12 Elm Road.');
+const NAME_X0 = 72 + textWidth('Witness: ', 12);
+const NAME_X1 = NAME_X0 + textWidth('Dana Whitlock', 12);
+const NAME_RECT = [NAME_X0 - 1, 396, NAME_X1 + 1, 412];
+const RECT = `/Rect [${NAME_RECT.join(' ')}]`;
+const QUADS = `/QuadPoints [${NAME_RECT[0]} 412 ${NAME_RECT[2]} 412 ${NAME_RECT[0]} 396 ${NAME_RECT[2]} 396]`;
+
+test('a black Square, FreeText or Ink annotation over a name is a leak', async () => {
+  const covers = {
+    // Square with a red outline and a black fill (/IC), no appearance stream.
+    square: `<< /Type /Annot /Subtype /Square /C [1 0 0] /IC [0 0 0] /BS << /W 1 >> ${RECT} /F 4 >>`,
+    // Square whose own appearance fills it black, as Preview and Acrobat save it.
+    'square appearance': apSquare(NAME_RECT[0], NAME_RECT[1], NAME_RECT[2] - NAME_RECT[0], NAME_RECT[3] - NAME_RECT[1]),
+    // FreeText with a black background (/C) and no text of its own.
+    freetext: `<< /Type /Annot /Subtype /FreeText /C [0 0 0] /Contents () /DA (/Helv 12 Tf 0 g) ${RECT} /F 4 >>`,
+    // A 16 pt marker stroke whose /Rect is just the stroke (pdf.js caps its width).
+    ink: `<< /Type /Annot /Subtype /Ink /C [0 0 0] /BS << /W 16 >> /InkList [[${NAME_X0 + 2} 404 ${NAME_X1 - 2} 404]] /Rect [${NAME_X0 - 6} 396 ${NAME_X1 + 6} 412] /F 4 >>`,
+  };
+  for (const [name, a] of Object.entries(covers)) {
+    const r = await run(page(NAME_LINE, [a]));
+    const f = of(r, 'unapplied');
+    assert.equal(f.length, 1, name);
+    assert.equal(f[0].severity, 'leak', name);
+    assert.match(f[0].title, /^Black .* annotation over text on page 1$/, name);
+    assert.match(f[0].recovered, /Dana Whitlock/, name);
+    assert.equal(statuses(r).unapplied, 'leak', name);
+  }
+});
+
+test('an unapplied Redact annotation over a name is reported as never applied', async () => {
+  const r = await run(page(NAME_LINE, [`<< /Type /Annot /Subtype /Redact /IC [0 0 0] ${QUADS} ${RECT} /F 4 >>`]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Redaction marked but not applied on page 1');
+  assert.match(f[0].detail, /marked for redaction, but the mark was never applied/);
+  assert.equal(f[0].recovered, 'Dana Whitlock');
+});
+
+test('outlines, highlights and links over a name are not covers', async () => {
+  const controls = {
+    'red outline square': `<< /Type /Annot /Subtype /Square /C [1 0 0] /BS << /W 1 >> ${RECT} /F 4 >>`,
+    'black outline square': `<< /Type /Annot /Subtype /Square /C [0 0 0] /BS << /W 1 >> ${RECT} /F 4 >>`,
+    'black outline circle': `<< /Type /Annot /Subtype /Circle /C [0 0 0] /BS << /W 1.5 >> ${RECT} /F 4 >>`,
+    'yellow highlight': `<< /Type /Annot /Subtype /Highlight /C [1 1 0] ${QUADS} ${RECT} /F 4 >>`,
+    link: `<< /Type /Annot /Subtype /Link ${RECT} /Border [0 0 0] /A << /S /URI /URI (https://example.com) >> >>`,
+    'link with black border': `<< /Type /Annot /Subtype /Link ${RECT} /C [0 0 0] /Border [0 0 1] /A << /S /URI /URI (https://example.com) >> >>`,
+  };
+  for (const [name, a] of Object.entries(controls)) {
+    const r = await run(page(NAME_LINE, [a]));
+    assert.deepEqual(r.findings, [], name);
+    assert.equal(statuses(r).unapplied, 'pass', name);
+  }
+});
