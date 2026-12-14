@@ -842,7 +842,7 @@ async function readPage(pdfjs, page, n, ocConfig) {
     }
     im.inline = null;
   }
-  return { n, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
+  return { n, ref: page.ref, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
 }
 
 // Images that make up a scan stored in pieces (two halves, or strips): two
@@ -1462,6 +1462,7 @@ function shownLines(p) {
 // Text under 2 pt is too small to read. An icon-sized page (shorter side
 // under an inch, such as a 130 x 32 pt device picture) is shown enlarged,
 // so the limit shrinks with it.
+const iconPage = (view) => Math.min(view[2] - view[0], view[3] - view[1]) < 72;
 const tinySize = (view) => 2 * Math.min(1, Math.min(view[2] - view[0], view[3] - view[1]) / 72);
 // A trademark sign set in tiny type on a logo holds nothing to recover.
 const TRADEMARK = /^(?:TM|SM|MR|MD|MC|®|™|℠|©)$/;
@@ -1473,6 +1474,24 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   const overflow = (run) => {
     const text = clean(run.str);
     return neighbours.some((q) => shownLines(q).has(text));
+  };
+  // A line too long for its page (TeX's overfull line: an unbreakable link
+  // or name) runs off the right edge of a page that was never cropped. The
+  // part past the edge belongs to a line that starts on the page, through
+  // the runs set flush against each other on that line. Not hidden.
+  const [vx0, vy0, vx1, vy1] = p.view;
+  const overfull = (run, offPage) => {
+    if (p.shownWhole !== true || !offPage.every((g) => g.box[0] >= vx1 && g.box[1] < vy1 && g.box[3] > vy0)) return false;
+    let cur = run;
+    for (let steps = 0; steps < 32; steps++) {
+      if (cur.box[0] >= vx0 && cur.box[0] < vx1) return true;
+      const [y0, y1] = [cur.box[1], cur.box[3]];
+      const gap = 0.5 * cur.size;
+      cur = p.runs.find((r) => r !== cur && !r.annot && r.box[0] < cur.box[0] && r.box[2] >= cur.box[0] - gap &&
+        Math.min(r.box[3], y1) - Math.max(r.box[1], y0) > 0.5 * Math.min(r.box[3] - r.box[1], y1 - y0));
+      if (!cur) return false;
+    }
+    return false;
   };
   const groups = new Map(); // category -> { runs, box }
   let scanned = false; // OCR over a scan whose pixels were read, with no black or grey bars found
@@ -1510,22 +1529,26 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     // Already reported as covered by a box: don't double count here.
     if (run.glyphs.every((i) => underGlyphs.has(i) || p.glyphs[i].space)) continue;
     const fills = mode === 0 || mode === 2 || mode === 4 || mode === 6;
-    if (fills && (run.lum > LIGHT || run.alpha === 0)) {
+    // Drawn over a fill, shape or image painted before it.
+    const onColour = () => {
       const [cx, cy] = center(run.box);
       const beneath = (r) => r.idx < run.idx && !r.annot && paintsColour(r) && contains(r.box, cx, cy);
       const at = [cx, cy, cx, cy];
       nearRects ??= bandIndex(p.rects);
       nearShapes ??= bandIndex(p.shapes);
-      const onColour =
+      return (
         nearRects(at, beneath).length > 0 ||
         nearShapes(at, beneath).length > 0 ||
-        p.images.some((im) => im.idx < run.idx && !im.annot && contains(im.box, cx, cy));
-      if (!onColour) {
-        add(run.alpha === 0 ? 'invisible' : 'white', run);
-        continue;
-      }
+        p.images.some((im) => im.idx < run.idx && !im.annot && contains(im.box, cx, cy))
+      );
+    };
+    if (fills && (run.lum > LIGHT || run.alpha === 0) && !onColour()) {
+      add(run.alpha === 0 ? 'invisible' : 'white', run);
+      continue;
     }
-    if (run.size < tinySize(p.view) && !TRADEMARK.test(clean(run.str))) {
+    // On an icon-sized page, tiny text over a painted area is part of the
+    // picture, such as the display of a device drawn on it.
+    if (run.size < tinySize(p.view) && !TRADEMARK.test(clean(run.str)) && !(iconPage(p.view) && onColour())) {
       add('tiny', run);
       continue;
     }
@@ -1537,7 +1560,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       if (cut.some((i) => !p.glyphs[i].space) && !overflow(run)) add('clipped', run, cut.map((i) => p.glyphs[i]));
     }
     const outside = visibleGlyphs.filter((g) => !overlaps(g.box, p.view));
-    if (outside.length > visibleGlyphs.length / 2 && !overflow(run)) {
+    if (outside.length > visibleGlyphs.length / 2 && !overflow(run) && !overfull(run, outside)) {
       add('outside', run, run.glyphs.map((i) => p.glyphs[i]).filter((g) => !overlaps(g.box, p.view)));
     }
   }
@@ -1621,7 +1644,18 @@ function partOfDrawing(p, r) {
     return ov > 0.5 * Math.min(sh, h) && sh >= 0.5 * h && sh <= 2 * h && s.box[0] < x1 + gap && s.box[2] > x0 - gap;
   };
   if (p.shapes.some(letter)) return true;
-  const on = (o) => o.idx > r.idx && !o.annot && !o.ocHidden && contains(r.box, ...center(o.box));
+  // The stem of an exclamation mark or an i: a dot in the same colour (a
+  // small piece about as tall as wide, not a rule) sits just below or above
+  // it, centred on it.
+  const dot = (s) => {
+    if (s === r || s.annot || s.pattern || !(s.lum < DARK) || colourDiff(s.rgb, r.rgb) > 0.06) return false;
+    const [sx0, sy0, sx1, sy1] = s.box;
+    const below = y0 - sy1, above = sy0 - y1;
+    return sy1 - sy0 < 0.6 * h && sx1 - sx0 < 1.5 * w && sy1 - sy0 >= 0.5 * (sx1 - sx0) && Math.abs((sx0 + sx1) / 2 - (x0 + x1) / 2) < 0.25 * w &&
+      ((below >= 0 && below < 0.5 * h) || (above >= 0 && above < 0.5 * h));
+  };
+  if (p.rects.some(dot) || p.shapes.some(dot)) return true;
+  const on =(o) => o.idx > r.idx && !o.annot && !o.ocHidden && contains(r.box, ...center(o.box));
   return (
     p.images.some(on) ||
     [...p.rects, ...p.shapes].some((o) => on(o) && o !== r && (o.pattern || (o.lum != null && Math.abs(o.lum - r.lum) > 0.3)))
@@ -1944,6 +1978,27 @@ async function objectBody(ctx, num, entry, list) {
   if (!head) return null;
   const end = src.indexOf('endobj', entry.offset);
   return end < 0 ? null : src.slice(entry.offset + head[0].length, end);
+}
+
+// Whether page p shows its whole MediaBox (no crop box cuts it down), read
+// from the raw page object and the page tree above it. null when unknown.
+async function shownWhole(raw, p) {
+  if (!raw?.sections || !p.ref) return null;
+  let num = p.ref.num;
+  for (let depth = 0; depth < 32 && num != null; depth++) {
+    const entry = latestEntry(raw.sections, num);
+    const body = entry && !entry.free ? await objectBody(raw.ctx, num, entry, raw.sections) : null;
+    if (body == null) return null;
+    const m = /\/MediaBox\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(body);
+    if (m) {
+      const box = m[1].slice(1, -1).trim().split(/\s+/).map(Number);
+      if (m[1][0] !== '[' || box.length !== 4 || box.some((v) => !Number.isFinite(v))) return null;
+      return normRect(box).every((v, i) => Math.abs(v - p.view[i]) < 0.5);
+    }
+    const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(body);
+    num = parent ? +parent[1] : null;
+  }
+  return null;
 }
 
 const withoutAnnots = (body) => body.replace(/\/Annots\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/g, '').replace(/\s+/g, ' ').trim();
@@ -2273,7 +2328,22 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
 
     const by = Object.fromEntries(CHECKS.map(([id]) => [id, []]));
     let widthBoxes = 0;
+    // Raw cross-reference sections, read only for a page with text past its
+    // right edge (to tell a line too long for the page from a crop).
+    let raw;
+    const rawIndex = async () => {
+      if (raw === undefined) {
+        try {
+          const ctx = { src: latin1(input), bytes: input, stms: new Map() };
+          raw = { ctx, sections: await readSections(ctx.src, input) };
+        } catch {
+          raw = null;
+        }
+      }
+      return raw;
+    };
     for (const [k, p] of pages.entries()) {
+      if (p.glyphs.some((g) => !g.space && g.box[0] >= p.view[2])) p.shownWhole = await shownWhole(await rawIndex(), p).catch(() => null);
       const under = checkUnderBox(p, by['under-box']);
       checkScan(p, by['under-box'], under);
       checkAnnotText(p, by['under-box']);

@@ -8,21 +8,21 @@ import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
 
 // Pages that share one font and one resource dictionary. `objects(pdf)`
 // may add objects first and return extra resource entries.
-function doc(contents, objects = () => '', mediaBox = '0 0 612 792') {
+function doc(contents, objects = () => '', mediaBox = '0 0 612 792', pageExtra = '') {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
   const extra = objects(pdf);
   const cs = contents.map((c) => pdf.add(`<< /Length ${c.length} >>\nstream\n${c}\nendstream`));
   const pagesNum = pdf.next + contents.length;
   const kids = cs.map((c) =>
-    pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [${mediaBox}] /Resources << /Font << /F1 ${font} 0 R >> ${extra} >> /Contents ${c} 0 R >>`),
+    pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [${mediaBox}] ${pageExtra}/Resources << /Font << /F1 ${font} 0 R >> ${extra} >> /Contents ${c} 0 R >>`),
   );
   pdf.add(`<< /Type /Pages /Kids [${kids.map((k) => `${k} 0 R`).join(' ')}] /Count ${kids.length} >>`);
   const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesNum} 0 R >>`);
   return pdf.bytes(`/Root ${cat} 0 R`);
 }
 
-const run = (contents, objects, mediaBox) => audit(doc(contents, objects, mediaBox), { pdfjs });
+const run = (contents, objects, mediaBox, pageExtra) => audit(doc(contents, objects, mediaBox, pageExtra), { pdfjs });
 const titles = (r) => r.findings.map((f) => f.title);
 const has = (r, re) => r.findings.filter((f) => re.test(f.title));
 
@@ -277,4 +277,58 @@ test('a tiny trademark sign on a logo is not hidden text', async () => {
   assert.deepEqual(has(r, /too small/), [], titles(r).join('; '));
   const words = await run([`${text(72, 700, 12, A)}${text(300, 708, 0.69, 'PIN 4471')}`]);
   assert.equal(has(words, /too small/).length, 1);
+});
+
+// ---- found by a second sweep (a LaTeX manual, a device picture, a
+// regulatory sheet). Rebuilt here.
+
+test('a line too long for an uncropped page runs off the edge without being hidden text', async () => {
+  // TeX's overfull line: an unbreakable link set past the right margin, with
+  // the comma after it in its own run, flush against it, fully off the page.
+  const link = 'How to avoid memory waste when manipulating multiple similar topologies?';
+  const lx = 440, end = lx + textWidth(link, 9);
+  assert.ok(end > 700, 'more than half of the link is past the edge');
+  const line = `${text(72, 400, 9, 'See also')}0 0 1 rg ${text(lx, 400, 9, link)}0 g ${text(end, 400, 9, ',')}`;
+  const r = await run([line]);
+  assert.deepEqual(has(r, /outside the visible/), [], titles(r).join('; '));
+  // The same page cut down by a crop box: the words past it were cropped away.
+  const cropped = await run([line], undefined, undefined, '/CropBox [0 0 560 792] ');
+  assert.equal(has(cropped, /outside the visible/).length, 1, titles(cropped).join('; '));
+  // A line set wholly to the right of the page is still reported.
+  const away = await run([`${text(72, 400, 9, 'See also')}${text(650, 300, 9, 'Right of the page: file 2291.')}`]);
+  const f = has(away, /outside the visible/);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].recovered, 'Right of the page: file 2291.');
+});
+
+test('text on an icon-sized page drawn on a device display is not too small to read', async () => {
+  // A 128 x 46 pt keyboard picture: 0.45 pt light green text on its black display.
+  const screen = `0 g 76.5 25.3 11 3.1 re f\n0.75 0.99 0.43 rg ${text(77.7, 27.1, 0.45, 'Mega Mix 1 06 09 06')}`;
+  const r = await run([screen], undefined, '0 0 128 46');
+  assert.deepEqual(has(r, /too small/), [], titles(r).join('; '));
+  // The same text on bare paper of the icon page is still too small.
+  const bare = await run([`0 g ${text(77.7, 27.1, 0.45, 'Mega Mix 1 06 09 06')}`], undefined, '0 0 128 46');
+  assert.equal(has(bare, /too small/).length, 1, titles(bare).join('; '));
+  // And over a dark band on a full page.
+  const page = await run([`${text(72, 700, 12, A)}0 g 76.5 625.3 11 3.1 re f\n1 g ${text(77.7, 627.1, 0.45, 'PIN 4471')}`]);
+  assert.equal(has(page, /too small/).length, 1, titles(page).join('; '));
+});
+
+test('the stem and dot of an exclamation mark in a warning sign are not a redaction box', async () => {
+  // A dark ring with a "!" in it: a 3.5 x 9 stem over a 3.5 x 3.7 dot, beside a text line.
+  const k = 0.5523, ring = (c, r0) =>
+    `${c[0] + r0} ${c[1]} m ${c[0] + r0} ${c[1] + k * r0} ${c[0] + k * r0} ${c[1] + r0} ${c[0]} ${c[1] + r0} c ` +
+    `${c[0] - k * r0} ${c[1] + r0} ${c[0] - r0} ${c[1] + k * r0} ${c[0] - r0} ${c[1]} c ` +
+    `${c[0] - r0} ${c[1] - k * r0} ${c[0] - k * r0} ${c[1] - r0} ${c[0]} ${c[1] - r0} c ` +
+    `${c[0] + k * r0} ${c[1] - r0} ${c[0] + r0} ${c[1] - k * r0} ${c[0] + r0} ${c[1]} c h `;
+  const ink = '0.17 0.18 0.21 rg ';
+  const sign = `${ink}${ring([x + 12, 700], 12)}${ring([x + 12, 700], 10.5)}f*\n`;
+  const r = await run([`${text(72, 699, 9, A)}${sign}${ink}${x + 10.2} 699.3 3.5 9 re f\n${x + 10.2} 693.5 3.5 3.7 re f\n`]);
+  assert.deepEqual(has(r, /fits about/), [], titles(r).join('; '));
+  // A box with a thin rule under it (an underline, not a dot) is still measured.
+  const ruled = await run([`${text(72, 699, 9, A)}${ink}${x} 699.3 30 9 re f\n${x} 697.5 30 0.6 re f\n`]);
+  assert.equal(has(ruled, /fits about/).length, 1, titles(ruled).join('; '));
+  // And so is a lone box of the stem's size.
+  const lone = await run([`${text(72, 699, 9, A)}${ink}${x + 10.2} 699.3 3.5 9 re f\n`]);
+  assert.equal(has(lone, /fits about/).length, 1, titles(lone).join('; '));
 });
