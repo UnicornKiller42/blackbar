@@ -39,7 +39,7 @@ There is no server. The page works offline once loaded.
 
 ## Command line
 
-The same checks run in Node 20 or later, for scripts and CI. Nothing to install beyond the repo itself:
+The same checks run in Node 22 or later, for scripts and CI. Nothing to install beyond the repo itself:
 
 ```bash
 npx github:UnicornKiller42/blackbar file.pdf
@@ -73,7 +73,7 @@ Any static file server works, for example:
 npx serve .
 ```
 
-Tests (Node 20 or later):
+Tests (Node 22 or later):
 
 ```bash
 npm test
