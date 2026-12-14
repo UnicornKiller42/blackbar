@@ -307,7 +307,9 @@ function scanOf(img, im, view) {
   if (coverage(view, im.box) < SCAN_PAGE) return null;
   const lum = lumReader(img);
   if (!lum) return null;
-  const { width: w, height: h } = img;
+  const { width: w, height: h, kind, data } = img;
+  const ch = kind === 2 ? 3 : 4; // bytes a pixel for kinds 2 and 3
+  const scale = kind === 1 ? 1 : 1 / 255;
   const s = Math.max(1, Math.ceil(Math.max(w, h) / SCAN_GRID));
   const gw = Math.ceil(w / s), gh = Math.ceil(h / s);
   const step = Math.max(1, Math.floor(s / 2)); // up to 4 samples a cell
@@ -318,11 +320,20 @@ function scanOf(img, im, view) {
   for (let cy = 0; cy < gh; cy++) {
     for (let cx = 0; cx < gw; cx++) {
       let sum = 0, cnt = 0;
+      const xa = cx * s, xb = Math.min(w, (cx + 1) * s);
       for (let y = cy * s; y < Math.min(h, (cy + 1) * s); y += step) {
-        for (let x = cx * s; x < Math.min(w, (cx + 1) * s); x += step) sum += lum(x, y), cnt++;
+        if (kind === 1) {
+          for (let x = xa; x < xb; x += step) sum += lum(x, y), cnt++;
+        } else {
+          // lumReader inlined: this loop reads every scan pixel sampled.
+          for (let x = xa, o = (y * w + xa) * ch; x < xb; x += step, o += step * ch) {
+            sum += 0.2126 * data[o] + 0.7152 * data[o + 1] + 0.0722 * data[o + 2];
+            cnt++;
+          }
+        }
       }
       if (!cnt) continue;
-      const mean = sum / cnt;
+      const mean = (sum / cnt) * scale;
       if (mean < DARK) dark[cy * gw + cx] = 1, darkCells++;
       else if (mean >= BAR_LIGHT) light[cy * gw + cx] = 1;
     }
@@ -505,8 +516,23 @@ function wordsIn(s) {
 
 // ---------------------------------------------------------------- per-page model
 
+// The page model keeps no pdf.js objects: the page's decoded images (a few MB
+// each on a scan) are dropped with page.cleanup() as soon as it is read, so
+// a 500-page scan never holds more than one page's pixels.
 async function loadPage(pdfjs, doc, n, ocConfig) {
   const page = await doc.getPage(n);
+  try {
+    return await readPage(pdfjs, page, n, ocConfig);
+  } finally {
+    try {
+      page.cleanup();
+    } catch {
+      // nothing to free
+    }
+  }
+}
+
+async function readPage(pdfjs, page, n, ocConfig) {
   const [x0, y0, x1, y1] = page.view;
   const opList = await page.getOperatorList({
     annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1,
@@ -535,7 +561,7 @@ async function loadPage(pdfjs, doc, n, ocConfig) {
     }
     im.inline = null;
   }
-  return { n, page, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
+  return { n, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
 }
 
 // ---------------------------------------------------------------- check: text under boxes

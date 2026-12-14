@@ -16,11 +16,13 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - How it works has a new section, Redacting properly in common tools, with the steps and the most common mistake for Adobe Acrobat, macOS Preview, LibreOffice and Microsoft Word.
 - Scanned pages with a text layer are checked for black bars painted into the image. Each bar is outlined on its own, and only the OCR words under a bar are reported: real words are a leak, stray OCR characters give a "nothing readable under N black bars" warning.
 - Black bar detection on scans copes with real scanner output: bars with JPEG noise and ragged edges, and bars tilted up to 3 degrees by scanner skew, are found. A black heading banner with white letters in it is no longer taken for a bar. A 300 dpi page with 30 bars is still checked in well under half a second.
+- Black bar detection is now tested on 1-bit black-and-white scans (what fax-style CCITT and JBIG2 scans decode to), including ones stored inverted, and on JPEG scans, with pages built in code.
 - Each verdict now has one plain sentence saying what it means and what to do, clicking a finding jumps to its outline(s), recovered text is labelled, and a "Scanned page" sample shows how scans are read.
 
 ### Changed
 
 - Large documents are checked up to twice as fast. A 300-page file went from 2.5 to 1.3 seconds, with the same results.
+- Long scans use far less memory and are checked faster. Each page's decoded image is let go as soon as the page is read, so a 120-page scan (850x1100 grey pages with a text layer) went from about 365 MB of memory held at the end of reading to about 45 MB, and its check time from about 5 to 3.3 seconds.
 - The How it works link stays reachable on narrow phone screens as a small ? button.
 - README and How it works describe what each check catches today and list plainly what blackbar can't catch.
 - A redaction mark with no text under it no longer says it was never applied, since some tools apply marks and keep them.
