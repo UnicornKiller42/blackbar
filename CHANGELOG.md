@@ -38,6 +38,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - A thin black pen line through a word is no longer reported as a redaction, since the word stays readable.
 - A scan stored as several images, such as two half-page images or a stack of strips, is now read as a scan, so black bars painted into it are found and the OCR words under them are reported. Before, such pages only got the general OCR warning.
 - Black text printed on top of a black bar in a scanned page, which cannot be seen but is still in the file, is now reported as a leak.
+- Fewer false alarms on ordinary PDFs that ship with macOS and its apps, found by checking 136 of them: a box outline drawn as a rectangle with a hole (a bordered label on a regulatory sheet) is no longer taken for a filled box, so the text inside it is not reported as under a black box or as text in the same colour as its box. Letters drawn as outlines, key caps and logo tiles with a symbol on them, and icons filled through a shaped clip no longer get box width warnings. Labels on an icon-sized page, and a tiny trademark sign such as MR on a logo, are no longer reported as text too small to read.
+- White text inside a thin dark frame is now reported as white text. The frame used to count as a dark background behind it.
 - An image whose decoded pixels come back in a shape blackbar does not expect now gives a warning for that image instead of failing the whole check.
 
 ## [0.1.0] - 2026-12-14

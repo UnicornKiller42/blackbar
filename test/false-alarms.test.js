@@ -8,21 +8,21 @@ import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
 
 // Pages that share one font and one resource dictionary. `objects(pdf)`
 // may add objects first and return extra resource entries.
-function doc(contents, objects = () => '') {
+function doc(contents, objects = () => '', mediaBox = '0 0 612 792') {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
   const extra = objects(pdf);
   const cs = contents.map((c) => pdf.add(`<< /Length ${c.length} >>\nstream\n${c}\nendstream`));
   const pagesNum = pdf.next + contents.length;
   const kids = cs.map((c) =>
-    pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> ${extra} >> /Contents ${c} 0 R >>`),
+    pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [${mediaBox}] /Resources << /Font << /F1 ${font} 0 R >> ${extra} >> /Contents ${c} 0 R >>`),
   );
   pdf.add(`<< /Type /Pages /Kids [${kids.map((k) => `${k} 0 R`).join(' ')}] /Count ${kids.length} >>`);
   const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesNum} 0 R >>`);
   return pdf.bytes(`/Root ${cat} 0 R`);
 }
 
-const run = (contents, objects) => audit(doc(contents, objects), { pdfjs });
+const run = (contents, objects, mediaBox) => audit(doc(contents, objects, mediaBox), { pdfjs });
 const titles = (r) => r.findings.map((f) => f.title);
 const has = (r, re) => r.findings.filter((f) => re.test(f.title));
 
@@ -183,4 +183,98 @@ test('a placeholder title such as Untitled is not reported', async () => {
   }
   const named = await withInfo('Minutes for R. Okafor');
   assert.equal(named.findings.filter((f) => f.check === 'metadata').length, 1);
+});
+
+// ---- found by a sweep over PDFs that ship with macOS and its apps
+// (regulatory labels, keyboard reference cards, device icons). Rebuilt here.
+
+// A rectangle as a closed path, counter-clockwise or clockwise.
+const ccw = (x0, y0, x1, y1) => `${x0} ${y0} m ${x1} ${y0} l ${x1} ${y1} l ${x0} ${y1} l h `;
+const cw = (x0, y0, x1, y1) => `${x0} ${y0} m ${x0} ${y1} l ${x1} ${y1} l ${x1} ${y0} l h `;
+const lineW = textWidth(A, 12);
+
+test('text inside a dark box outline (a frame with a hole) is not under a box', async () => {
+  // Outer rectangle one way, inner the other: nonzero fill leaves a 0.5 pt border.
+  const r = await run([`${text(72, 700, 12, A)}0.17 0.18 0.21 rg ${ccw(66, 690, 80 + lineW, 718)}${cw(66.5, 690.5, 79.5 + lineW, 717.5)}f\n`]);
+  assert.deepEqual(has(r, /under/), [], titles(r).join('; '));
+  // Even-odd fill makes the same hole, whatever the winding.
+  const eo = await run([`${text(72, 700, 12, A)}0 g ${ccw(66, 690, 80 + lineW, 718)}${ccw(66.5, 690.5, 79.5 + lineW, 717.5)}f*\n`]);
+  assert.deepEqual(has(eo, /under/), [], titles(eo).join('; '));
+  // Both one way under nonzero fill: a solid box, still a leak.
+  const solid = await run([`${text(72, 700, 12, A)}0 g ${ccw(66, 690, 80 + lineW, 718)}${ccw(66.5, 690.5, 79.5 + lineW, 717.5)}f\n`]);
+  assert.equal(has(solid, /Text under a black box on page 1/).length, 1, titles(solid).join('; '));
+});
+
+test('grey text in a grey frame is not text in the same colour as its box', async () => {
+  const grey = '0.39 0.43 0.45';
+  const r = await run([`${grey} rg ${ccw(66, 690, 80 + lineW, 718)}${cw(66.3, 690.3, 79.7 + lineW, 717.7)}f\n${text(72, 700, 12, A)}`]);
+  assert.deepEqual(has(r, /same colour/), [], titles(r).join('; '));
+  const filled = await run([`${grey} rg ${ccw(66, 690, 80 + lineW, 718)}f\n${text(72, 700, 12, A)}`]);
+  assert.equal(has(filled, /same colour/).length, 1, titles(filled).join('; '));
+});
+
+test('white text in a hairline dark frame is still white text', async () => {
+  const r = await run([`0 g ${ccw(66, 690, 80 + lineW, 718)}${cw(66.3, 690.3, 79.7 + lineW, 717.7)}f\n1 g ${text(72, 700, 12, A)}`]);
+  assert.equal(has(r, /White text on page 1/).length, 1, titles(r).join('; '));
+});
+
+// Text line at y = 700 (12 pt), ending at x = 72 + lineW.
+const x = 90 + lineW;
+
+test('the stem of a letter drawn as outlines is not a redaction box', async () => {
+  // 7 pt text: a 2.2 pt stem is more than half a character wide.
+  const small = text(72, 700, 7, A);
+  const sx = 80 + textWidth(A, 7);
+  const r = await run([`${small}0 g ${sx} 698 2.2 9.5 re f\n`]);
+  assert.deepEqual(has(r, /fits about/), [], titles(r).join('; '));
+  // A real box on the same line is still measured.
+  const real = await run([`${small}0 g ${sx} 698 30 8 re f\n`]);
+  assert.equal(has(real, /fits about/).length, 1, titles(real).join('; '));
+});
+
+test('a block letter beside curved letters in the same ink is not a redaction box', async () => {
+  // An "o" (curved) and an "I" (a 5 x 9 rectangle) of a wordmark drawn as paths.
+  const k = 0.5523 * 4.5;
+  const o = `${x + 16} 702.5 m ${x + 16} ${702.5 + k} ${x + 11.5 + k} 707 ${x + 11.5} 707 c ${x + 11.5 - k} 707 ${x + 7} ${702.5 + k} ${x + 7} 702.5 c ` +
+    `${x + 7} ${702.5 - k} ${x + 11.5 - k} 698 ${x + 11.5} 698 c ${x + 11.5 + k} 698 ${x + 16} ${702.5 - k} ${x + 16} 702.5 c h f\n`;
+  const r = await run([`${text(72, 700, 12, A)}0 g ${x} 698 5 9 re f\n${o}`]);
+  assert.deepEqual(has(r, /fits about/), [], titles(r).join('; '));
+});
+
+test('a dark tile with a symbol drawn on it is not a redaction box', async () => {
+  const k = 0.5523 * 5;
+  const dot = `${x + 14} 704 m ${x + 14} ${704 + k} ${x + 9 + k} 709 ${x + 9} 709 c ${x + 9 - k} 709 ${x + 4} ${704 + k} ${x + 4} 704 c ` +
+    `${x + 4} ${704 - k} ${x + 9 - k} 699 ${x + 9} 699 c ${x + 9 + k} 699 ${x + 14} ${704 - k} ${x + 14} 704 c h f\n`;
+  const r = await run([`${text(72, 700, 12, A)}0 g ${x} 695 18 18 re f\n1 g ${dot}`]);
+  assert.deepEqual(has(r, /fits about/), [], titles(r).join('; '));
+});
+
+test('a black square filled through a plus-shaped clip is an icon, not a box', async () => {
+  // Quartz draws a "+" icon by clipping a filled square to the plus shape.
+  const plus = '9 18 m 9 14 l 13 14 l 13 13 l 9 13 l 9 9 l 8 9 l 8 13 l 4 13 l 4 14 l 8 14 l 8 18 l h W* n ';
+  const label = text(19, 6, 15, 'ENV');
+  const r = await run([`q ${plus}0 g -1 4 19 19 re f Q\n${label}`], undefined, '0 0 50 22');
+  assert.deepEqual(has(r, /fits about/), [], titles(r).join('; '));
+  const square = await run([`q 0 g -1 4 19 19 re f Q\n${label}`], undefined, '0 0 50 22');
+  assert.equal(has(square, /fits about/).length, 1, titles(square).join('; '));
+});
+
+test('labels on an icon-sized page are not too small to read', async () => {
+  // A 130 x 32 pt device picture with 1.46 pt port labels: shown enlarged.
+  const labels = `${text(26, 19.7, 1.46, 'OUT 1')}${text(80, 19.7, 1.46, 'IN 1')}`;
+  const icon = await run([labels], undefined, '0 0 130 32');
+  assert.deepEqual(has(icon, /too small/), [], titles(icon).join('; '));
+  // The same labels on a letter page are tiny.
+  const letter = await run([labels]);
+  assert.equal(has(letter, /too small/).length, 1);
+  // Text far smaller than the icon's own scale still is.
+  const dust = await run([text(26, 10, 0.3, 'PIN 4471')], undefined, '0 0 130 32');
+  assert.equal(has(dust, /too small/).length, 1);
+});
+
+test('a tiny trademark sign on a logo is not hidden text', async () => {
+  const r = await run([`${text(72, 700, 12, A)}${text(300, 708, 0.69, 'MR')}${text(320, 708, 0.7, '®')}`]);
+  assert.deepEqual(has(r, /too small/), [], titles(r).join('; '));
+  const words = await run([`${text(72, 700, 12, A)}${text(300, 708, 0.69, 'PIN 4471')}`]);
+  assert.equal(has(words, /too small/).length, 1);
 });

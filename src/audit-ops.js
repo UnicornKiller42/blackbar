@@ -70,8 +70,12 @@ const IMAGE_OPS = new Set([
 
 // Split DrawOPS path data into axis-aligned rectangles (in user space after
 // the CTM). Subpaths with curves or non-rectangular shapes are skipped.
-function rectsFromPath(data, ctm) {
+// A rectangle inside another one of the same path is a hole when the fill is
+// even-odd or the two wind in opposite directions: that is a frame (a
+// bordered label or box outline), so only its border strips are returned.
+function rectsFromPath(data, ctm, evenOdd = false) {
   const out = [];
+  const winds = [];
   if (!data) return out;
   let pts = [];
   let curved = false;
@@ -85,7 +89,15 @@ function rectsFromPath(data, ctm) {
       const onCorner = tp.every(
         ([x, y]) => (Math.abs(x - x0) < eps || Math.abs(x - x1) < eps) && (Math.abs(y - y0) < eps || Math.abs(y - y1) < eps),
       );
-      if (onCorner && x1 - x0 > 0.5 && y1 - y0 > 0.5) out.push([x0, y0, x1, y1]);
+      if (onCorner && x1 - x0 > 0.5 && y1 - y0 > 0.5) {
+        let area = 0;
+        for (let k = 0; k < tp.length; k++) {
+          const [ax, ay] = tp[k], [bx, by] = tp[(k + 1) % tp.length];
+          area += ax * by - bx * ay;
+        }
+        out.push([x0, y0, x1, y1]);
+        winds.push(Math.sign(area));
+      }
     }
     pts = [];
     curved = false;
@@ -112,7 +124,42 @@ function rectsFromPath(data, ctm) {
     }
   }
   flush();
-  return out;
+  if (out.length < 2) return out;
+  const inside = (b, a) => b !== a && b[0] >= a[0] && b[1] >= a[1] && b[2] <= a[2] && b[3] <= a[3];
+  const holes = new Set();
+  const frames = new Map(); // outer index -> hole box
+  // By left edge, so a path of many cells (a grid, a barcode) stays fast.
+  const order = out.map((_, k) => k).sort((p, q) => out[p][0] - out[q][0]);
+  order.forEach((i, at) => {
+    if (holes.has(i)) return;
+    const a = out[i];
+    let lo = at;
+    while (lo > 0 && out[order[lo - 1]][0] >= a[0]) lo--;
+    for (let n = lo; n < order.length && out[order[n]][0] <= a[2]; n++) {
+      const k = order[n];
+      if (!holes.has(k) && !frames.has(k) && inside(out[k], a) && (evenOdd || winds[k] === -winds[i])) {
+        holes.add(k);
+        frames.set(i, out[k]);
+        break;
+      }
+    }
+  });
+  if (!holes.size) return out;
+  const result = [];
+  out.forEach((a, i) => {
+    if (holes.has(i)) return;
+    const h = frames.get(i);
+    if (!h) return result.push(a);
+    const strips = [
+      [a[0], a[1], a[2], h[1]],
+      [a[0], h[3], a[2], a[3]],
+      [a[0], h[1], h[0], h[3]],
+      [h[2], h[1], a[2], h[3]],
+    ];
+    for (const b of strips) if (b[2] - b[0] > 0.5 && b[3] - b[1] > 0.5) result.push(b);
+  });
+  result.framed = true; // a hairline frame may leave no strips: still not a filled shape
+  return result;
 }
 
 function fontInfo(page, id, cache) {
@@ -141,8 +188,9 @@ function fontInfo(page, id, cache) {
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
- *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot }
+ *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot, shaped }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
+ *           shaped: filled through a non-rectangular clip that it spans;
  *           masked: solid and fully opaque, but drawn under a soft mask;
  *           pattern: filled with a pattern or gradient)
  *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm }
@@ -178,6 +226,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
     rise: 0,
     mode: 0,
     clip: null, // bounding box of the clip, user space after the CTM
+    clipShaped: false, // the clip is not a plain rectangle (a plus sign, a rounded box...)
   });
   let g = fresh();
   const stack = [];
@@ -437,13 +486,15 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             const b = bboxOf(g.ctm, mm[0], mm[1], mm[2], mm[3]);
             const c = g.clip;
             g.clip = c ? [Math.max(c[0], b[0]), Math.max(c[1], b[1]), Math.min(c[2], b[2]), Math.min(c[3], b[3])] : b;
+            const cr = rectsFromPath(Array.isArray(args[1]) ? args[1][0] : args[1], g.ctm);
+            if (cr.length !== 1 || cr[0].some((v, k) => Math.abs(v - b[k]) > 0.5)) g.clipShaped = true;
           }
         }
         if (!FILL_OPS.has(paintOp) || inMask) break;
         const data = Array.isArray(args[1]) ? args[1][0] : args[1];
-        const found = rectsFromPath(data, g.ctm);
+        const found = rectsFromPath(data, g.ctm, paintOp.startsWith('eo') || paintOp.includes('EO'));
         const mm = args?.[2];
-        if (!found.length && mm && mm.length === 4 && [...mm].every(Number.isFinite) && mm[0] < mm[2] && mm[1] < mm[3]) {
+        if (!found.length && !found.framed && mm && mm.length === 4 && [...mm].every(Number.isFinite) && mm[0] < mm[2] && mm[1] < mm[3]) {
           shapes.push({
             box: bboxOf(g.ctm, mm[0], mm[1], mm[2], mm[3]),
             idx: i,
@@ -455,9 +506,14 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             annot,
           });
         }
+        // A rectangle filled through a shaped clip it spans paints the clip's
+        // shape (Quartz draws icons this way), not a box.
+        const cl = g.clipShaped ? g.clip : null;
+        const spans = (b) => !!cl && b[0] <= cl[0] + 0.5 && b[1] <= cl[1] + 0.5 && b[2] >= cl[2] - 0.5 && b[3] >= cl[3] - 0.5;
         for (const box of found) {
           rects.push({
             box,
+            shaped: spans(box),
             idx: i,
             rgb: g.rgb,
             lum: luminance(g.rgb),

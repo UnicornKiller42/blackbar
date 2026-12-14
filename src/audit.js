@@ -1459,6 +1459,13 @@ function shownLines(p) {
   return p.shown;
 }
 
+// Text under 2 pt is too small to read. An icon-sized page (shorter side
+// under an inch, such as a 130 x 32 pt device picture) is shown enlarged,
+// so the limit shrinks with it.
+const tinySize = (view) => 2 * Math.min(1, Math.min(view[2] - view[0], view[3] - view[1]) / 72);
+// A trademark sign set in tiny type on a logo holds nothing to recover.
+const TRADEMARK = /^(?:TM|SM|MR|MD|MC|®|™|℠|©)$/;
+
 function checkHidden(p, out, underGlyphs, neighbours = []) {
   // Paginating printers (AppKit's text system, for one) draw a whole block on
   // every page it touches and clip it to the page: the lines past the edge
@@ -1518,7 +1525,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
         continue;
       }
     }
-    if (run.size < 2) {
+    if (run.size < tinySize(p.view) && !TRADEMARK.test(clean(run.str))) {
       add('tiny', run);
       continue;
     }
@@ -1599,9 +1606,31 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
 
 // ---------------------------------------------------------------- check: box widths
 
+// A dark rectangle that is part of a drawing, not a box laid over words:
+// the stem of a letter drawn as outlines (narrow, or beside curved letters
+// in the same ink), or a key cap or logo tile with a symbol drawn on it.
+function partOfDrawing(p, r) {
+  const [x0, y0, x1, y1] = r.box;
+  const w = x1 - x0, h = y1 - y0;
+  if (w < 0.35 * h) return true;
+  const gap = 0.6 * h;
+  const letter = (s) => {
+    if (s.annot || s.pattern || !(s.lum < DARK) || colourDiff(s.rgb, r.rgb) > 0.06) return false;
+    const sh = s.box[3] - s.box[1];
+    const ov = Math.min(s.box[3], y1) - Math.max(s.box[1], y0);
+    return ov > 0.5 * Math.min(sh, h) && sh >= 0.5 * h && sh <= 2 * h && s.box[0] < x1 + gap && s.box[2] > x0 - gap;
+  };
+  if (p.shapes.some(letter)) return true;
+  const on = (o) => o.idx > r.idx && !o.annot && !o.ocHidden && contains(r.box, ...center(o.box));
+  return (
+    p.images.some(on) ||
+    [...p.rects, ...p.shapes].some((o) => on(o) && o !== r && (o.pattern || (o.lum != null && Math.abs(o.lum - r.lum) > 0.3)))
+  );
+}
+
 function checkWidths(p, out, pageMedianOf) {
   let pageMedian = null;
-  const dark = p.rects.filter((r) => r.opaque && !r.ocHidden && !r.annot && r.lum < DARK);
+  const dark = p.rects.filter((r) => r.opaque && !r.ocHidden && !r.annot && !r.shaped && r.lum < DARK);
   // Drop exact duplicates (fill + stroke, or repeated paths).
   const boxes = [];
   for (const r of dark) {
@@ -1618,7 +1647,7 @@ function checkWidths(p, out, pageMedianOf) {
     const w = x1 - x0;
     // Proper redaction: nothing readable underneath.
     const under = inkGlyphs.some((g) => overlaps(g.box, r.box) && coverage(g.box, r.box) > 0.5);
-    if (under) continue;
+    if (under || partOfDrawing(p, r)) continue;
     empty++;
     // Text on the same line, of a similar height.
     textRuns ??= p.runs.filter((run) => !(run.ocHidden || run.annot || run.size < 2 || !clean(run.str)));
