@@ -177,8 +177,13 @@ function rectsFromPath(data, ctm, evenOdd = false) {
 // open end, a butt (0) or round (1) cap nothing (a round cap is left out, so
 // the end of the band is never overstated). A mitre join (0) between two
 // perpendicular segments fills the corner square, so each of them gets w/2
-// more there: the corners of a stroked rectangle. Curves and slanted bands
-// are skipped. Bands thinner than minBand are not returned. At most maxBands.
+// more there: the corners of a stroked rectangle. Curves are skipped. A
+// segment that runs slanted on the page gives an oriented band instead:
+// { box (its bounding box), thick (its true width on the page), quad (its
+// four corners as a flat [x0, y0, ... x3, y3] polygon) }, so a thin slanted
+// line (a diagram arrow) is as thin as it is drawn and a thick one (a marker
+// over rotated or scanned text) is tested against its own outline. Bands
+// thinner than minBand are not returned. At most maxBands.
 // A dash pattern with a gap in it: its band does not hide what is under it.
 const isDashed = (arr) => (Array.isArray(arr) || ArrayBuffer.isView(arr)) ? Array.from(arr).some((v) => v > 0) : false;
 // Stroke bands thinner than this (in points) cannot hide 80% of any
@@ -262,17 +267,25 @@ function strokeBands(data, ctm, { width, cap, join, closeAll, minBand = 0, maxBa
       const onCorner = tp.every(
         ([x, y]) => (Math.abs(x - x0) < eps || Math.abs(x - x1) < eps) && (Math.abs(y - y0) < eps || Math.abs(y - y1) < eps),
       );
-      if (!onCorner) continue; // slanted on the page
       // The segment itself must run level or upright on the page. A thin
       // slanted line has its band's corners next to its bounding box's
       // corners too, and would pass for a band as thick as that box (the
-      // arrows of a diagram).
+      // arrows of a diagram). Slanted: an oriented band, measured across.
       const [d0x, d0y] = apply(ctm, s[0], s[1]);
       const [d1x, d1y] = apply(ctm, s[2], s[3]);
       const horizontal = Math.abs(d1x - d0x) >= Math.abs(d1y - d0y);
       const run = horizontal ? Math.abs(d1x - d0x) : Math.abs(d1y - d0y);
       const drift = horizontal ? Math.abs(d1y - d0y) : Math.abs(d1x - d0x);
-      if (drift > Math.max(0.05, 0.005 * run)) continue;
+      if (!onCorner || drift > Math.max(0.05, 0.005 * run)) {
+        const ex = tp[1][0] - tp[0][0], ey = tp[1][1] - tp[0][1];
+        const len = Math.hypot(ex, ey);
+        if (!(len > 0)) continue;
+        const thick = Math.abs(ex * (tp[3][1] - tp[0][1]) - ey * (tp[3][0] - tp[0][0])) / len;
+        if (!(thick >= minBand)) continue;
+        out.push({ box: [x0, y0, x1, y1], thick, quad: tp.flat() });
+        if (out.length >= maxBands) return out;
+        continue;
+      }
       const thick = horizontal ? y1 - y0 : x1 - x0;
       if (thick < minBand) continue;
       out.push({ box: [x0, y0, x1, y1], thick, horizontal });
@@ -419,7 +432,8 @@ function fontInfo(page, id, cache) {
  *   stroke: { box, bands, idx, rgb, lum, opaque, alpha, blend, ocHidden, annot }
  *          (a stroked path with a solid, undashed colour: bands are the
  *           axis-aligned boxes its straight segments paint, each
- *           { box, thick, horizontal }, at least MIN_BAND thick; box is
+ *           { box, thick, horizontal }, or { box, thick, quad, clip } for a
+ *           slanted one, at least MIN_BAND thick; box is
  *           their union. opaque: stroke opacity 1, no soft mask, no shaped
  *           clip. See strokeBands.)
  */
@@ -498,6 +512,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       alpha: g.fillOk ? g.alpha : 0,
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
       xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
+      m, // text space to the page: a glyph's own box is m over [tx, yLo, tx + tw, yHi]
       ocHidden: ocHidden(),
       annot,
       clip: g.clip,
@@ -507,6 +522,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
     let M = 0;
     const yLo = ty + g.rise + fi.descent * Math.abs(size);
     const yHi = ty + g.rise + fi.ascent * Math.abs(size);
+    run.yLo = yLo;
+    run.yHi = yHi;
     for (const gl of arr) {
       if (typeof gl === 'number') {
         M -= (gl * size) / 1000;
@@ -771,6 +788,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             bands = bands
               .map((b) => {
                 const box = [Math.max(b.box[0], cl[0]), Math.max(b.box[1], cl[1]), Math.min(b.box[2], cl[2]), Math.min(b.box[3], cl[3])];
+                // An oriented band keeps its width and is tested against the clip.
+                if (b.quad) return { ...b, box, clip: cl };
                 return { ...b, box, thick: b.horizontal ? box[3] - box[1] : box[2] - box[0] };
               })
               .filter((b) => b.box[2] > b.box[0] && b.box[3] > b.box[1] && b.thick >= MIN_BAND);

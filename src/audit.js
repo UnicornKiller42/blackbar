@@ -936,6 +936,11 @@ function backdrop(p, r) {
 // font size thick. So an underline, a table rule, a 1 to 2 pt
 // strikethrough or a 3 pt line through 12 pt text leaves it readable, and
 // a thin vertical rule does not hide a narrow letter it runs through.
+// A slanted band (one with a quad) counts when it is as thick and holds at
+// least STROKE_SHARE of a SAMPLES x SAMPLES grid of points over the glyph's
+// own box, laid out in the glyph's own direction (run.m), inside the clip:
+// a thick marker drawn at a slant over text tilted with it, or over level
+// text, while a thick line that only clips the corners of letters does not.
 // Returns the band that hides the glyph, or null.
 const STROKE_SHARE = 0.8;
 const STROKE_FONT = 0.6;
@@ -948,11 +953,32 @@ function bandCovers(g, run, r) {
     const ox = Math.min(gx1, b.box[2]) - Math.max(gx0, b.box[0]);
     const oy = Math.min(gy1, b.box[3]) - Math.max(gy0, b.box[1]);
     if (ox <= 0 || oy <= 0) continue;
+    if (b.quad) {
+      if (slantCovers(g, run, b)) return b;
+      continue;
+    }
     const across = b.horizontal ? oy / gh : ox / gw;
     const along = b.horizontal ? ox / gw : oy / gh;
     if (across >= STROKE_SHARE && along > 0.5) return b;
   }
   return null;
+}
+
+function slantCovers(g, run, b) {
+  if (!run.m || !(g.tw > 0) || !(run.yHi > run.yLo)) return false;
+  const polys = [b.quad];
+  let n = 0;
+  for (let i = 0; i < SAMPLES; i++) {
+    const u = g.tx + (g.tw * (i + 0.5)) / SAMPLES;
+    for (let j = 0; j < SAMPLES; j++) {
+      const v = run.yLo + ((run.yHi - run.yLo) * (j + 0.5)) / SAMPLES;
+      const m = run.m;
+      const x = m[0] * u + m[2] * v + m[4], y = m[1] * u + m[3] * v + m[5];
+      if (b.clip && !contains(b.clip, x, y)) continue;
+      if (insidePolys(polys, false, x, y)) n++;
+    }
+  }
+  return n >= STROKE_SHARE * SAMPLES * SAMPLES;
 }
 
 // Whether glyph g, hidden under box r, is printed again after r at the same

@@ -225,3 +225,57 @@ test('a marker line is outlined at its band', async () => {
   assert.ok(marks[0][1] >= 695 && marks[0][3] <= 711, `band ${marks[0]}`);
   assert.equal(recoveredLabel(f), 'Text found under the line:');
 });
+
+// Slanted markers: a stroke that runs at a slant on the page paints an
+// oriented band, and a glyph counts when that band is at least 0.6 of the
+// font size thick and holds 80% of a 5 x 5 grid of points over the glyph's
+// own box, in the glyph's own direction.
+const turned = (deg, body, ox = 150, oy = -150) => {
+  const a = (deg * Math.PI) / 180, c = f2(Math.cos(a)), s = f2(Math.sin(a));
+  return `q ${c} ${s} ${f2(-s)} ${c} ${ox} ${oy} cm\n${body}Q\n`;
+};
+
+test('a marker line turned 90 degrees with the text it covers is a leak', async () => {
+  const r = await run(turned(90, LINE + through(14), 800, 0));
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('a 14 pt marker line at 20 degrees over text turned 20 degrees is a leak', async () => {
+  const r = await run(turned(20, LINE + through(14), 150, -150));
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Text under a black line on page 1');
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('a 30 pt line at 45 degrees over level text hides the letters it crosses', async () => {
+  const cx = f2((X + XE) / 2);
+  const r = await run(LINE + `q 0 G 30 w ${f2(cx - 20)} 683 m ${f2(cx + 20)} 723 l S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  const got = f[0].recovered.trim();
+  assert.ok(got.length >= 2 && NAME.includes(got) && got !== NAME, `recovered ${JSON.stringify(got)}`);
+  // Outlined at the slanted band's box, not the whole page.
+  const [m] = markRects(f[0]);
+  assert.ok(m[0] < cx && m[2] > cx && m[1] < 703 && m[3] > 703, `band ${m}`);
+});
+
+test('controls: thin or grazing slanted lines across text stay clean', async () => {
+  const cases = {
+    '0.5 pt diagonal arrow': `q 0 G 0.5 w ${X} 690 m ${f2(X + 54)} 726 l S Q\n`,
+    '3 pt diagonal line': `q 0 G 3 w ${X} 690 m ${f2(X + 54)} 726 l S Q\n`,
+    '3 pt line at 20 degrees over text turned with it': null,
+    '14 pt line skimming the tops of letters at 10 degrees': `q 0 G 14 w ${X} 712.1 m ${XE} ${f2(712.1 + Math.tan(Math.PI / 18) * (XE - X))} l S Q\n`,
+    '14 pt line at 45 degrees nicking a corner': `q 0 G 14 w ${f2(XE - 2)} 707 m ${f2(XE + 35)} 744 l S Q\n`,
+  };
+  for (const [what, c] of Object.entries(cases)) {
+    const body = c === null ? turned(20, LINE + through(3)) : LINE + c;
+    const r = await run(body);
+    assert.deepEqual(under(r), [], `${what}: ${titles(r).join('; ')}`);
+  }
+});
