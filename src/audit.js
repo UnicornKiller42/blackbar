@@ -936,6 +936,7 @@ function backdrop(p, r) {
 // font size thick. So an underline, a table rule, a 1 to 2 pt
 // strikethrough or a 3 pt line through 12 pt text leaves it readable, and
 // a thin vertical rule does not hide a narrow letter it runs through.
+// Returns the band that hides the glyph, or null.
 const STROKE_SHARE = 0.8;
 const STROKE_FONT = 0.6;
 function bandCovers(g, run, r) {
@@ -949,9 +950,9 @@ function bandCovers(g, run, r) {
     if (ox <= 0 || oy <= 0) continue;
     const across = b.horizontal ? oy / gh : ox / gw;
     const along = b.horizontal ? ox / gw : oy / gh;
-    if (across >= STROKE_SHARE && along > 0.5) return true;
+    if (across >= STROKE_SHARE && along > 0.5) return b;
   }
-  return false;
+  return null;
 }
 
 // Whether glyph g, hidden under box r, is printed again after r at the same
@@ -1045,6 +1046,7 @@ function checkUnderBox(p, out) {
   const coveredGlyphs = new Set();
   const textOnTop = new Map(); // rect -> glyphs drawn on top in the same colour
   const near = bandIndex(rects);
+  const hitBand = new Map(); // glyph -> the stroke band that hides it
 
   for (const run of p.runs) {
     if (run.ocHidden || run.annot) continue;
@@ -1056,8 +1058,10 @@ function checkUnderBox(p, out) {
     for (const gi of run.glyphs) {
       const g = p.glyphs[gi];
       for (const r of candidates) {
+        let band = null;
         if (r.stroke) {
-          if (!bandCovers(g, run, r)) continue;
+          band = bandCovers(g, run, r);
+          if (!band) continue;
         } else if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
         const after = r.idx > g.idx;
         // Text on a light shape is a label on a button or badge: only black on black counts.
@@ -1072,6 +1076,7 @@ function checkUnderBox(p, out) {
           if (!covered.has(r)) covered.set(r, []);
           covered.get(r).push(g);
           coveredGlyphs.add(gi);
+          if (band) hitBand.set(g, band);
           break;
         }
         if (onTop) {
@@ -1112,12 +1117,17 @@ function checkUnderBox(p, out) {
       continue;
     }
     const what = r.stroke ? 'line' : r.shape ? 'shape' : 'box';
+    // A stroked path's box spans the whole path (all of a thick frame), so
+    // the viewer outlines only the bands that hide the text.
+    const bands = r.stroke ? [...new Set(list.map((g) => hitBand.get(g)).filter(Boolean))] : [];
+    const marks = bands.length ? { rects: bands.map((b) => round2(b.box)) } : {};
     if (softMasked(r)) {
       out.push({
         check: 'under-box',
         severity: 'warn',
         page: p.n,
         rect: round2(r.box),
+        ...marks,
         title: `Text under a soft-masked ${what} on page ${p.n}`,
         detail: `The ${what} is drawn under a soft mask, so coverage could not be proven: the ${plural(chars, 'character')} under it may show through. Either way, the text is still in the file. Anyone can select it, copy it or search for it.`,
         fix: FIX_REMOVE,
@@ -1135,6 +1145,7 @@ function checkUnderBox(p, out) {
         severity: 'leak',
         page: p.n,
         rect: round2(r.box),
+        ...marks,
         title: white ? `Text under a white ${what} on page ${p.n}` : `Text under a ${what} in the page colour on page ${p.n}`,
         detail: `The ${what} is the same colour as the page around it, so neither the ${what} nor the ${plural(chars, 'character')} under it can be seen: the page looks blank there. The text is still in the file. ${IN_FILE}`,
         fix: white ? FIX_WHITE : FIX_PAGE_COLOUR,
@@ -1147,6 +1158,7 @@ function checkUnderBox(p, out) {
       severity: 'leak',
       page: p.n,
       rect: round2(r.box),
+        ...marks,
       title: thin ? `Text under a see-through ${what} on page ${p.n}` : `Text under a ${colourWord(r.lum)} ${what} on page ${p.n}`,
       detail: thin
         ? `The ${what} is see-through (${Math.round(r.alpha * 100)}% opaque), so the ${plural(chars, 'character')} under it can be read on the page, and the text is still in the file. Anyone can select it, copy it or search for it.`
@@ -1662,6 +1674,7 @@ function checkUnapplied(p, out) {
     // thick enough: only the glyphs under the band count.
     const band = !dark && OUTLINED.has(a.subtype);
     if (!dark && !band) continue;
+    let marks = {};
     let list = glyphsUnder(p, [rect]);
     if (!list.some((g) => !g.space)) continue;
     if (band) {
@@ -1669,6 +1682,14 @@ function checkUnapplied(p, out) {
       if (!hidden?.size) continue;
       // Keep the hidden glyphs and the spaces between two of them.
       list = list.filter((g, i) => hidden.has(g) || (g.space && hidden.has(list[i - 1]) && hidden.has(list[i + 1])));
+      // The /Rect spans the whole frame: outline the hidden text instead, one
+      // box for each run of text.
+      const byRun = new Map();
+      for (const g of list) {
+        const b = byRun.get(g.run);
+        byRun.set(g.run, b ? [Math.min(b[0], g.box[0]), Math.min(b[1], g.box[1]), Math.max(b[2], g.box[2]), Math.max(b[3], g.box[3])] : [...g.box]);
+      }
+      marks = { rects: [...byRun.values()].map(round2) };
     }
     if (a.subtype === 'Ink' && !drawnDark) {
       // Black by colour alone: only strokes thick or dense enough to hide
@@ -1688,6 +1709,7 @@ function checkUnapplied(p, out) {
       severity: 'leak',
       page: p.n,
       rect: round2(rect),
+      ...marks,
       title: `Black ${kind} annotation over text on page ${p.n}`,
       detail: `An annotation sits on top of the page, but the ${plural(list.filter((g) => !g.space).length, 'character')} underneath are untouched. Anyone can hide or delete the annotation, or copy the text through it.`,
       fix: "Delete the annotation and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file.",

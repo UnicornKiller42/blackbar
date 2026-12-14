@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { audit } from '../src/audit.js';
 import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
+import { markRects } from '../src/viewer.js';
+import { recoveredLabel } from '../src/app.js';
 
 function onePage(content) {
   const pdf = new Pdf();
@@ -199,4 +201,27 @@ test('controls: a light grey line behind text and white text on a grey line stay
     const r = await run(through(14, `${grey} G`) + text(72, 700, 12, `Signed by ${NAME} today.`, '1 g '));
     assert.deepEqual(under(r), [], `${grey}: ${titles(r).join('; ')}`);
   }
+});
+
+test('a thick stroked box is outlined at the band that hides the text, not the whole frame', async () => {
+  // Frame from x 50 to 450 and y 703 to 763: only its bottom band (y 696 to
+  // 710) runs over the line, so that band is outlined and the frame is not.
+  const r = await run(LINE + `q 0 G 14 w 50 703 400 60 re S Q\n`);
+  const [f] = under(r);
+  const marks = markRects(f);
+  assert.equal(marks.length, 1);
+  const [x0, y0, x1, y1] = marks[0];
+  assert.ok(y0 >= 695 && y1 <= 711, `band ${marks[0]}`);
+  assert.ok(x0 <= 72 && x1 >= XE, `band ${marks[0]} spans the text`);
+  assert.ok(f.rect[3] > 760, 'rect is still the whole path');
+  assert.equal(recoveredLabel(f), 'Text found under the line:');
+});
+
+test('a marker line is outlined at its band', async () => {
+  const r = await run(LINE + through(14));
+  const [f] = under(r);
+  const marks = markRects(f);
+  assert.equal(marks.length, 1);
+  assert.ok(marks[0][1] >= 695 && marks[0][3] <= 711, `band ${marks[0]}`);
+  assert.equal(recoveredLabel(f), 'Text found under the line:');
 });

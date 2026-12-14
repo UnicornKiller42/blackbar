@@ -51,8 +51,8 @@ What changed between versions is listed in [CHANGELOG.md](CHANGELOG.md).
 
 | Check | What it looks for | Result if found |
 | --- | --- | --- |
-| Text under boxes | Text still in the page under a filled rectangle, rounded box, ellipse or other filled shape, or a pasted image, drawn after it | Leak, or warning when coverage can't be proven |
-| Unapplied redactions | Redaction marks never applied, and dark annotations sitting over live text | Leak, or warning for a mark with no text under it |
+| Text under boxes | Text still in the page under a filled rectangle, rounded box, ellipse or other filled shape, a thick stroked line, or a pasted image, drawn after it | Leak, or warning when coverage can't be proven |
+| Unapplied redactions | Redaction marks never applied, and dark annotations sitting over live text, including thick black annotation borders | Leak, or warning for a mark with no text under it |
 | Earlier versions | Older copies of the file kept by incremental saves, with words the final version removed | Leak |
 | Hidden text | White, invisible, tiny, squeezed, off-page or clipped-out text, and text in switched-off layers | Leak, or warning for OCR text on a scan |
 | Metadata | Author, title, subject, keywords and XMP fields | Warning |

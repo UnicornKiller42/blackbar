@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { audit } from '../src/audit.js';
 import { Pdf, text, box, textWidth } from '../scripts/make-samples.mjs';
+import { markRects } from '../src/viewer.js';
+import { recoveredLabel } from '../src/app.js';
 
 const run = (bytes) => audit(bytes, { pdfjs });
 const statuses = (r) => Object.fromEntries(r.checks.map((c) => [c.id, c.status]));
@@ -318,6 +320,19 @@ test('a Square with no fill and a thick black border over a name is a leak', asy
   assert.equal(f[0].title, 'Black square annotation over text on page 1');
   assert.match(f[0].recovered, /Dana Whitlock/);
   assert.equal(statuses(r).unapplied, 'leak');
+});
+
+test('a thick annotation border is outlined at the hidden text, not the whole frame', async () => {
+  const a = `<< /Type /Annot /Subtype /Square /C [0 0 0] /BS << /W 18 >> /Rect [${NAME_X0 - 2} 395 ${NAME_X1 + 2} 445] /F 4 >>`;
+  const r = await run(page(NAME_LINE, [a]));
+  const [f] = of(r, 'unapplied');
+  const marks = markRects(f);
+  assert.equal(marks.length, 1);
+  const [x0, y0, x1, y1] = marks[0];
+  assert.ok(y1 < 415, `outline ${marks[0]} stays on the line of text, not the frame up to 445`);
+  assert.ok(x0 >= NAME_X0 - 3 && x1 <= NAME_X1 + 3, `outline ${marks[0]} covers the name`);
+  assert.ok(y0 >= 394);
+  assert.equal(recoveredLabel(f), 'Text found under the annotation:');
 });
 
 test('a name inside a thick black frame, clear of its border, is not reported', async () => {

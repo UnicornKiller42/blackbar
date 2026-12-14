@@ -17,7 +17,7 @@ test('each verdict comes with its plain sentence', () => {
   const warn = app.verdictFor({ findings: [{ check: 'widths', severity: 'warn', page: 1, title: 'Box fits about 12 characters' }] });
   assert.equal(warn.sub, "No leak was found, but blackbar can't judge some spots on its own; open each warning below to see what it found and why, and decide for yourself before you publish.");
   const pass = app.verdictFor({ findings: [] });
-  assert.equal(pass.sub, "No hidden text could be copied out from under boxes, earlier versions, hidden text, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.");
+  assert.equal(pass.sub, "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.");
 });
 
 test('a scan gets sentences that explain its text layer the first time', () => {
@@ -57,6 +57,10 @@ test('recovered text is labelled with where it was found', () => {
   assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Words under a black bar in a scanned page on page 1' }), 'Text found under the bar:');
   assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Scanned page: nothing readable under 2 black bars on page 1', rects: [[0, 0, 1, 1], [2, 2, 3, 3]] }), 'Text found under the bars:');
   assert.equal(app.recoveredLabel({ check: 'unapplied', title: 'x' }), 'Text found under the redaction mark:');
+  assert.equal(app.recoveredLabel({ check: 'unapplied', title: 'Black square annotation over text on page 1' }), 'Text found under the annotation:');
+  assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a black line on page 1', rects: [[0, 0, 1, 1]] }), 'Text found under the line:');
+  assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a filled line on page 1' }), 'Text found under the line:');
+  assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a white line on page 1' }), 'Text found under the line:');
   assert.equal(app.recoveredLabel({ check: 'revisions', title: 'x' }), 'Text found in the earlier version:');
   assert.equal(app.recoveredLabel({ check: 'hidden', title: 'x' }), 'Text found in the file:');
 });

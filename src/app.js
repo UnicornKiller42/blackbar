@@ -55,7 +55,7 @@ export const VERDICT_TEXT = {
   leakScan: "The scan's text layer (the searchable text a scanner adds) still holds words under a black bar, so anyone can copy them out; click the finding below to see where and what, then fix the source file and check again.",
   warn: 'No leak was found, but blackbar can\'t judge some spots on its own; open each warning below to see what it found and why, and decide for yourself before you publish.',
   warnScan: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the black bars, but it is still in the file, so read the warning below before you publish.",
-  pass: "No hidden text could be copied out from under boxes, earlier versions, hidden text, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
+  pass: "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
 };
 
 const isScanLeak = (f) => /black bar in a scanned page/i.test(f.title || '');
@@ -90,10 +90,13 @@ export function verdictFor(report) {
 export function recoveredLabel(f) {
   const many = Array.isArray(f?.rects) && f.rects.length > 1;
   if (f?.check === 'under-box') {
+    if (/\blines?\b/i.test(f.title || '')) return 'Text found under the line:';
     if (/\bbars?\b/i.test(f.title || '') || Array.isArray(f.rects)) return `Text found under the ${many ? 'bars' : 'bar'}:`;
     return 'Text found under the box:';
   }
-  if (f?.check === 'unapplied') return 'Text found under the redaction mark:';
+  if (f?.check === 'unapplied') {
+    return /annotation over text/i.test(f.title || '') ? 'Text found under the annotation:' : 'Text found under the redaction mark:';
+  }
   if (f?.check === 'revisions') return 'Text found in the earlier version:';
   return 'Text found in the file:';
 }
