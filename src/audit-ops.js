@@ -29,11 +29,16 @@ export function mul(m1, m2) {
 
 const apply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
 
+// Bounding box of a user-space rectangle after the matrix m. Written out by
+// hand: it runs once per glyph, so it is the hottest function in the walk.
 function bboxOf(m, x0, y0, x1, y1) {
-  const pts = [apply(m, x0, y0), apply(m, x1, y0), apply(m, x0, y1), apply(m, x1, y1)];
-  const xs = pts.map((p) => p[0]);
-  const ys = pts.map((p) => p[1]);
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  const ax = m[0] * x0, bx = m[0] * x1, cx = m[2] * y0, dx = m[2] * y1;
+  const ay = m[1] * x0, by = m[1] * x1, cy = m[3] * y0, dy = m[3] * y1;
+  const xa = Math.min(ax, bx) + Math.min(cx, dx) + m[4];
+  const xb = Math.max(ax, bx) + Math.max(cx, dx) + m[4];
+  const ya = Math.min(ay, by) + Math.min(cy, dy) + m[5];
+  const yb = Math.max(ay, by) + Math.max(cy, dy) + m[5];
+  return [xa, ya, xb, yb];
 }
 
 export const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -133,7 +138,8 @@ function fontInfo(page, id, cache) {
  * @returns {{ glyphs, runs, rects, images }}
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, glyphs:[i...] }
- *   rect:  { box, idx, rgb, lum, opaque, ocHidden, annot }
+ *   rect:  { box, idx, rgb, lum, opaque, alpha, ocHidden, annot }
+ *          (alpha: fill opacity, 0 for patterns / soft masks)
  *   image: { box, idx, annot }
  */
 export function walkOperatorList(opList, { OPS, page, ocConfig }) {
@@ -391,6 +397,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             rgb: g.rgb,
             lum: luminance(g.rgb),
             opaque: g.fillOk && g.alpha >= 0.99 && !g.smask,
+            alpha: g.fillOk && !g.smask ? g.alpha : 0,
             ocHidden: ocHidden(),
             annot,
           });
@@ -401,7 +408,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         if (IMAGE_OPS.has(op)) {
           const box = bboxOf(g.ctm, 0, 0, 1, 1);
           if (op === 'paintSolidColorImageMask') {
-            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, ocHidden: ocHidden(), annot });
+            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, ocHidden: ocHidden(), annot });
           } else {
             images.push({ box, idx: i, annot, ocHidden: ocHidden() });
           }

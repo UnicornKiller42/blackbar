@@ -113,8 +113,25 @@ async function loadPage(pdfjs, doc, n, ocConfig) {
 
 // ---------------------------------------------------------------- check: text under boxes
 
+// Largest difference in any RGB channel.
+const colourDiff = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+const isGrey = (c) => colourDiff(c, [c[0], c[0], c[0]]) < 0.06;
+
+// Text drawn on top of a filled box in (nearly) the box's own colour: black
+// on black, or the colour of a dark coloured highlight-style box.
+function sameColourOnTop(run, r) {
+  if (!(run.alpha > 0)) return false;
+  const fills = run.mode % 4 === 0 || run.mode % 4 === 2;
+  if (!fills) return false;
+  if (r.lum < DARK && Math.abs(run.lum - r.lum) < 0.1 && isGrey(r.rgb) && isGrey(run.rgb)) return true;
+  return r.lum <= LIGHT && colourDiff(run.rgb, r.rgb) < 0.06;
+}
+
+// A dark box that lets what is under it show through (fill opacity below 1).
+const seeThrough = (r) => !r.opaque && r.alpha > 0 && r.lum < DARK;
+
 function checkUnderBox(p, out) {
-  const rects = p.rects.filter((r) => r.opaque && !r.ocHidden && !r.annot);
+  const rects = p.rects.filter((r) => (r.opaque || seeThrough(r)) && !r.ocHidden && !r.annot);
   if (!rects.length) return new Set();
   const covered = new Map(); // rect -> glyphs
   const coveredGlyphs = new Set();
@@ -134,9 +151,7 @@ function checkUnderBox(p, out) {
           coveredGlyphs.add(gi);
           break;
         }
-        // Drawn on top of a dark box in (nearly) the same dark colour.
-        const fills = run.mode % 4 === 0 || run.mode % 4 === 2;
-        if (r.lum < DARK && fills && run.alpha > 0 && Math.abs(run.lum - r.lum) < 0.1) {
+        if (r.opaque && sameColourOnTop(run, r)) {
           if (!textOnTop.has(r)) textOnTop.set(r, []);
           textOnTop.get(r).push(g);
           coveredGlyphs.add(gi);
@@ -150,25 +165,29 @@ function checkUnderBox(p, out) {
     if (list.every((g) => g.space)) continue;
     const recovered = textOf(list);
     const chars = list.filter((g) => !g.space).length;
+    const thin = !r.opaque;
     out.push({
       check: 'under-box',
       severity: 'leak',
       page: p.n,
       rect: round2(r.box),
-      title: `Text under a ${colourWord(r.lum)} box on page ${p.n}`,
-      detail: `The box hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`,
-      fix: FIX_REMOVE,
+      title: thin ? `Text under a see-through box on page ${p.n}` : `Text under a ${colourWord(r.lum)} box on page ${p.n}`,
+      detail: thin
+        ? `The box is see-through (${Math.round(r.alpha * 100)}% opaque), so the ${plural(chars, 'character')} under it can be read on the page, and the text is still in the file. Anyone can select it, copy it or search for it.`
+        : `The box hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`,
+      fix: thin ? `Make the box fully opaque, and ${FIX_REMOVE.charAt(0).toLowerCase()}${FIX_REMOVE.slice(1)}` : FIX_REMOVE,
       recovered,
     });
   }
   for (const [r, list] of textOnTop) {
     if (list.every((g) => g.space)) continue;
+    const black = r.lum < DARK && isGrey(r.rgb);
     out.push({
       check: 'under-box',
       severity: 'leak',
       page: p.n,
       rect: round2(r.box),
-      title: `Black text on a black box on page ${p.n}`,
+      title: black ? `Black text on a black box on page ${p.n}` : `Text in the same colour as its box on page ${p.n}`,
       detail: `The text is printed in the same colour as the box, so it cannot be seen, but it is still in the file. Anyone can select it, copy it or search for it.`,
       fix: FIX_REMOVE,
       recovered: textOf(list),
@@ -376,7 +395,8 @@ function checkHidden(p, out, underGlyphs) {
 
 // ---------------------------------------------------------------- check: box widths
 
-function checkWidths(p, out, pageMedian) {
+function checkWidths(p, out, pageMedianOf) {
+  let pageMedian = null;
   const dark = p.rects.filter((r) => r.opaque && !r.ocHidden && !r.annot && r.lum < DARK);
   // Drop exact duplicates (fill + stroke, or repeated paths).
   const boxes = [];
@@ -402,7 +422,7 @@ function checkWidths(p, out, pageMedian) {
     });
     if (!lineRuns.length) continue;
     const widths = lineRuns.flatMap((run) => run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space).map((g) => g.adv));
-    const m = widths.length >= 3 ? median(widths) : pageMedian;
+    const m = widths.length >= 3 ? median(widths) : (pageMedian ??= pageMedianOf());
     if (!(m > 0) || w < m * 0.5) continue;
     const chars = Math.max(1, Math.round(w / m));
     reported++;
@@ -451,6 +471,85 @@ async function pageWords(doc, n) {
   return words;
 }
 
+// ---- incremental sections that only add annotations
+//
+// Re-reading every page of every earlier version is the slow part of the
+// audit. Most incremental saves in the wild only add a comment, a stamp or a
+// signature. When the file uses plain xref tables we can prove that from
+// the bytes: every object rewritten after the cut is identical apart from
+// its /Annots entry, nothing was freed, and the new objects were not
+// referenced before (so they are only reachable through /Annots). Text
+// extraction ignores annotations, so the earlier version has the same text
+// and needs no second look. Anything unexpected returns null: read it fully.
+
+const latin1 = (bytes) => new TextDecoder('latin1').decode(bytes);
+
+function readSections(src) {
+  const m = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(src.slice(-1024));
+  if (!m) return null;
+  const sections = [];
+  const visited = new Set();
+  let at = +m[1];
+  while (at != null) {
+    if (visited.has(at) || sections.length > 64 || src.slice(at, at + 4) !== 'xref') return null;
+    visited.add(at);
+    const tEnd = src.indexOf('trailer', at);
+    if (tEnd < 0) return null;
+    const entries = new Map();
+    const lines = src.slice(at + 4, tEnd).trim().split(/\r\n|\r|\n/);
+    for (let i = 0; i < lines.length; ) {
+      const head = /^\s*(\d+)\s+(\d+)\s*$/.exec(lines[i++]);
+      if (!head) return null;
+      for (let k = 0; k < +head[2]; k++) {
+        const e = /^\s*(\d{10})\s+(\d{5})\s+([nf])/.exec(lines[i++] || '');
+        if (!e) return null;
+        entries.set(+head[1] + k, { offset: +e[1], gen: +e[2], free: e[3] === 'f' });
+      }
+    }
+    const trailer = src.slice(tEnd, src.indexOf('startxref', tEnd));
+    if (/\/XRefStm\b/.test(trailer)) return null; // hybrid file: half the table is elsewhere
+    sections.push({ at, entries });
+    const prev = /\/Prev\s+(\d+)/.exec(trailer);
+    at = prev ? +prev[1] : null;
+  }
+  return sections; // newest first
+}
+
+function objectBody(src, num, entry) {
+  const head = new RegExp(`^${num}\\s+${entry.gen}\\s+obj\\b`).exec(src.slice(entry.offset, entry.offset + 32));
+  if (!head) return null;
+  const end = src.indexOf('endobj', entry.offset);
+  return end < 0 ? null : src.slice(entry.offset + head[0].length, end);
+}
+
+const withoutAnnots = (body) => body.replace(/\/Annots\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/g, '').replace(/\s+/g, ' ').trim();
+
+function onlyAddsAnnotations(src, sections, cut) {
+  if (!sections) return false;
+  const after = sections.filter((x) => x.at >= cut);
+  const before = sections.filter((x) => x.at < cut);
+  if (!after.length || !before.length) return false;
+  const latest = (list, num) => list.find((x) => x.entries.has(num))?.entries.get(num);
+  const changed = new Set(after.flatMap((x) => [...x.entries.keys()]));
+  let refs = null; // object numbers referenced in the earlier version
+  for (const num of changed) {
+    if (num === 0) continue;
+    const now = latest(after, num);
+    if (now.free) return false;
+    const was = latest(before, num);
+    const newBody = objectBody(src, num, now);
+    if (newBody == null) return false;
+    if (!was || was.free) {
+      refs ??= new Set([...src.slice(0, cut).matchAll(/(\d+)\s+\d+\s+R\b/g)].map((x) => +x[1]));
+      if (refs.has(num)) return false;
+      continue;
+    }
+    const oldBody = objectBody(src, num, was);
+    if (oldBody == null || withoutAnnots(oldBody) !== withoutAnnots(newBody)) return false;
+  }
+  return true;
+}
+
 async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
   let eofs = findEOFs(bytes);
   // Text after the last marker is ignored; the last marker is the current file.
@@ -458,21 +557,43 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
   let earlier = eofs.filter((e) => e < last);
   if (info?.IsLinearized && earlier.length) earlier = earlier.slice(1); // the first marker belongs to the linear header
   earlier = earlier.slice(-MAX_REVISIONS);
+  if (!earlier.length) return 1;
+
+  let src = null;
+  let sections = null;
+  if (!info?.IsLinearized) {
+    src = latin1(bytes.subarray(0, last));
+    try {
+      sections = readSections(src);
+    } catch {
+      sections = null;
+    }
+  }
+  // Per-page text of the current version, to skip pages that did not change.
+  const finalText = finalWords.map((ws) => ws.map((x) => x.w).join(' '));
 
   let loaded = 0;
   const seen = new Set(); // recovered text already reported (page|text)
   for (let r = 0; r < earlier.length; r++) {
+    if (onlyAddsAnnotations(src, sections, earlier[r])) {
+      loaded++;
+      continue;
+    }
     let old;
     try {
       old = await openDocument(pdfjs, bytes.slice(0, earlier[r]));
     } catch {
       continue;
     }
-    loaded++;
+    // An earlier version can open and still be broken further in (a cut
+    // inside an object, a page tree pointing at objects written later).
+    // Collect its findings first and drop them all if any page fails.
+    const found = [];
     try {
       for (let n = 1; n <= old.numPages; n++) {
         const oldWords = await pageWords(old, n);
         if (!oldWords.length) continue;
+        if (n <= finalText.length && oldWords.map((x) => x.w).join(' ') === finalText[n - 1]) continue;
         const now = new Map();
         for (const { w } of finalWords[n - 1] || []) now.set(w, (now.get(w) || 0) + 1);
         const removed = [];
@@ -482,28 +603,34 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
           else removed.push(ow);
         }
         if (!removed.length) continue;
-        const recovered = removed.map((x) => x.w).join(' ');
-        const key = `${n}|${recovered}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const exists = n <= doc.numPages;
-        let box = null;
-        for (const x of removed) box = union(box, x.box);
-        out.push({
-          check: 'revisions',
-          severity: 'leak',
-          page: exists ? n : null,
-          rect: exists ? round2(box) : null,
-          title: exists
-            ? `Earlier version of page ${n} still has removed text`
-            : `Page ${n} was deleted but is still in an earlier version`,
-          detail: `The file still contains an earlier saved version, and ${plural(removed.length, 'word')} on ${exists ? 'this page' : 'that page'} are not in the current version. PDF editors often add changes to the end of the file instead of rewriting it, so anyone can cut the file back to the earlier version and read them.`,
-          fix: "Save a clean copy: use Save As to a new file (not Save), or Acrobat's Remove hidden information, then check the new file.",
-          recovered,
-        });
+        found.push({ n, removed });
       }
+    } catch {
+      continue;
     } finally {
       await closeDocument(old);
+    }
+    loaded++;
+    for (const { n, removed } of found) {
+      const recovered = removed.map((x) => x.w).join(' ');
+      const key = `${n}|${recovered}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const exists = n <= doc.numPages;
+      let box = null;
+      for (const x of removed) box = union(box, x.box);
+      out.push({
+        check: 'revisions',
+        severity: 'leak',
+        page: exists ? n : null,
+        rect: exists ? round2(box) : null,
+        title: exists
+          ? `Earlier version of page ${n} still has removed text`
+          : `Page ${n} was deleted but is still in an earlier version`,
+        detail: `The file still contains an earlier saved version, and ${plural(removed.length, 'word')} on ${exists ? 'this page' : 'that page'} are not in the current version. PDF editors often add changes to the end of the file instead of rewriting it, so anyone can cut the file back to the earlier version and read them.`,
+        fix: "Save a clean copy: use Save As to a new file (not Save), or Acrobat's Remove hidden information, then check the new file.",
+        recovered,
+      });
     }
   }
   return 1 + loaded;
@@ -678,8 +805,11 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       tick();
     }
 
-    const allAdv = pages.flatMap((p) => p.glyphs.filter((g) => !g.space && !p.runs[g.run].ocHidden && p.runs[g.run].size >= 2).map((g) => g.adv));
-    const docMedian = median(allAdv);
+    // Median glyph width over the whole document, for pages with too little
+    // text of their own. Only computed if a page needs it.
+    let docMedianValue = null;
+    const docMedian = () =>
+      (docMedianValue ??= median(pages.flatMap((p) => p.glyphs.filter((g) => !g.space && !p.runs[g.run].ocHidden && p.runs[g.run].size >= 2).map((g) => g.adv))));
     const anyText = pages.some((p) => p.runs.some((r) => clean(r.str)));
 
     const by = Object.fromEntries(CHECKS.map(([id]) => [id, []]));
@@ -688,8 +818,11 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       const under = checkUnderBox(p, by['under-box']);
       checkUnapplied(p, by.unapplied);
       checkHidden(p, by.hidden, under);
-      const pageAdv = p.glyphs.filter((g) => !g.space && p.runs[g.run].size >= 2).map((g) => g.adv);
-      const w = checkWidths(p, by.widths, pageAdv.length >= 3 ? median(pageAdv) : docMedian);
+      const pageMedian = () => {
+        const pageAdv = p.glyphs.filter((g) => !g.space && p.runs[g.run].size >= 2).map((g) => g.adv);
+        return pageAdv.length >= 3 ? median(pageAdv) : docMedian();
+      };
+      const w = checkWidths(p, by.widths, pageMedian);
       widthBoxes += w.boxes;
     }
     const info = await checkMetadata(doc, by.metadata);

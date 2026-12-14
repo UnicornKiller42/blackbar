@@ -334,6 +334,185 @@ export function longReport(pages = 20) {
   return pdf.bytes(trailerFor(b));
 }
 
+// ---------------------------------------------------------------- test-only builders
+//
+// Files shaped the way real tools write them. Used by test/real-world.test.js;
+// none of these are published in examples/.
+
+// One page with the given content. opts.page adds keys to the page dict
+// (MediaBox, CropBox, Rotate ...); opts.objects(pdf) returns extra resources.
+function single(content, { pageKeys = '', mediaBox = `[0 0 ${W} ${H}]`, resources = () => '' } = {}) {
+  const pdf = new Pdf();
+  const b = basics(pdf);
+  const res = resources(pdf);
+  const c = pdf.add(stream('', content));
+  const n = pdf.add(
+    `<< /Type /Page /Parent ${b.pages} 0 R /MediaBox ${mediaBox} ${pageKeys}` +
+      `/Resources << /Font << /F1 ${b.font} 0 R >> ${res}>> /Contents ${c} 0 R >>`,
+  );
+  finish(pdf, b, [n]);
+  return pdf.bytes(trailerFor(b));
+}
+
+const form = (pdf, b, content, { bbox = `[0 0 ${W} ${H}]`, matrix = '', resources = '' } = {}) =>
+  pdf.add(stream(`/Type /XObject /Subtype /Form /BBox ${bbox} ${matrix}/Resources << /Font << /F1 ${b.font} 0 R >> ${resources}>>`, content));
+
+// Text in the page and in a second form, both covered by a box that lives in
+// a third form; the forms are placed with nested q/cm/Q.
+export function xobjectBox() {
+  const pdf = new Pdf();
+  const b = basics(pdf);
+  const nameW = textWidth(NAME, 11);
+  const prefixW = textWidth('Filed by ', 11);
+  // Box form: draws a black box at the origin of its own space.
+  const boxForm = form(pdf, b, `0 0 0 rg 0 0 ${f2(nameW + 2)} 14 re f\n`, { bbox: '[0 0 400 20]' });
+  // Text form: the account number, drawn with its own /Matrix (translate).
+  const textForm = form(pdf, b, text(0, 0, 11, ACCOUNT), { bbox: '[0 -5 400 20]', matrix: '/Matrix [1 0 0 1 50 0] ' });
+  const accW = textWidth(ACCOUNT, 11);
+  let c = text(72, 720, 16, 'Incident report 14-B');
+  c += text(72, 680, 11, `Filed by ${NAME} on 3 May.`);
+  // Box over the name: q (translate) q (identity scale) Do Q Q
+  c += `q 1 0 0 1 ${f2(72 + prefixW - 1)} 0 cm q 1 0 0 1 0 ${f2(680 - 3)} cm /Bx Do Q Q\n`;
+  // Account text placed via two nested cms: 0.5 scale then 2x back, plus translate.
+  c += `q 0.5 0 0 0.5 0 0 cm q 2 0 0 2 ${72 * 2 - 100} ${662 * 2} cm /Tx Do Q Q\n`;
+  // Box over the account text drawn by the box form again, scaled to width.
+  const sx = (accW + 2) / (nameW + 2);
+  c += `q ${f2(sx)} 0 0 1 ${f2(72 + 50 - 1 - 50)} ${f2(662 - 3)} cm /Bx Do Q\n`;
+  c += text(72, 636, 11, 'No further action was taken by the review board.');
+  const cn = pdf.add(stream('', c));
+  const pn = pdf.add(
+    `<< /Type /Page /Parent ${b.pages} 0 R /MediaBox [0 0 ${W} ${H}] ` +
+      `/Resources << /Font << /F1 ${b.font} 0 R >> /XObject << /Bx ${boxForm} 0 R /Tx ${textForm} 0 R >> >> /Contents ${cn} 0 R >>`,
+  );
+  finish(pdf, b, [pn]);
+  return pdf.bytes(trailerFor(b));
+}
+
+// A page rotated 90 degrees with a MediaBox that does not start at 0 0.
+export function rotatedOffset() {
+  const ox = 100, oy = 200;
+  const l = line(ox + 72, oy + 680, 11, ['Filed by ', { secret: NAME }, ' on 3 May.'], 'cover');
+  return single(text(ox + 72, oy + 720, 16, 'Incident report 14-B') + l.content, {
+    mediaBox: `[${ox} ${oy} ${ox + W} ${oy + H}]`,
+    pageKeys: '/Rotate 90 ',
+  });
+}
+
+// CropBox smaller than the MediaBox: one covered name inside the crop, and a
+// proper box inside the crop.
+export function cropped() {
+  const a = line(72, 600, 11, ['Filed by ', { secret: NAME }, ' on 3 May.'], 'cover');
+  const g = line(72, 580, 11, ['Account ', { secret: ACCOUNT }, ' was closed.'], 'remove');
+  return single(text(72, 640, 16, 'Incident report 14-B') + a.content + g.content, {
+    pageKeys: '/CropBox [50 400 562 700] ',
+  });
+}
+
+// Box drawn with a path (m l l l h f), a stroke-only box, near-black CMYK
+// and gray fills. kind: 'path' | 'stroke' | 'cmyk' | 'gray' | 'alpha'
+export function boxStyle(kind) {
+  const y = 680;
+  const x = 72 + textWidth('Filed by ', 11) - 1;
+  const w = textWidth(NAME, 11) + 2;
+  const y0 = y - 3, h = 14;
+  let draw;
+  if (kind === 'path') draw = `q 0 g ${f2(x)} ${y0} m ${f2(x + w)} ${y0} l ${f2(x + w)} ${y0 + h} l ${f2(x)} ${y0 + h} l h f Q\n`;
+  else if (kind === 'stroke') draw = `q 0 G 1 w ${f2(x)} ${y0} ${f2(w)} ${h} re S Q\n`;
+  else if (kind === 'cmyk') draw = `q 0 0 0 1 k ${f2(x)} ${y0} ${f2(w)} ${h} re f Q\n`;
+  else if (kind === 'gray') draw = `q 0.1 g ${f2(x)} ${y0} ${f2(w)} ${h} re f Q\n`;
+  else if (kind === 'alpha') draw = `q /GSa gs 0 g ${f2(x)} ${y0} ${f2(w)} ${h} re f Q\n`;
+  else throw new Error(`unknown kind ${kind}`);
+  const c = text(72, 720, 16, 'Incident report 14-B') + text(72, y, 11, `Filed by ${NAME} on 3 May.`) + draw;
+  return single(c, { resources: () => (kind === 'alpha' ? '/ExtGState << /GSa << /Type /ExtGState /ca 0.5 >> >> ' : '') });
+}
+
+// Highlight-style redaction: a dark coloured box, then text in the same colour.
+export function sameColour(rgb = '0.1 0.1 0.35') {
+  const x = 70, y = 697;
+  const c = text(72, 720, 16, 'Incident report 14-B') +
+    `q ${rgb} rg ${x} ${y} 120 14 re f Q\n` +
+    `q ${rgb} rg ${text(72, 700, 12, NAME).trim()} Q\n`;
+  return single(c);
+}
+
+// A properly flattened redaction: the text is gone, the box is burned into
+// the page, but the line keeps its glyph positions as TJ kerning gaps.
+export function flattened() {
+  const size = 11;
+  const gap = Math.round((textWidth(NAME, size) / size) * 1000);
+  const x = 72 + textWidth('Filed by ', size);
+  const tj = `BT /F1 ${size} Tf 72 680 Td [(Filed by ) -${gap} ( on 3 May.)] TJ ET\n`;
+  const c = text(72, 720, 16, 'Incident report 14-B') + tj +
+    box(x - 1, 680 - size * 0.25, textWidth(NAME, size) + 2, size * 1.15) +
+    text(72, 636, 11, 'No further action was taken by the review board.');
+  return single(c);
+}
+
+// Incremental save that only adds a note annotation; no text changes.
+export function annotationOnlyUpdate() {
+  const pdf = new Pdf();
+  const b = basics(pdf);
+  const content = reportPage('remove').content;
+  const c = pdf.add(stream('', content));
+  const pageBody = (annots) =>
+    `<< /Type /Page /Parent ${b.pages} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${b.font} 0 R >> >> /Contents ${c} 0 R ${annots}>>`;
+  const pn = pdf.add(pageBody(''));
+  finish(pdf, b, [pn]);
+  pdf.newRevision();
+  const note = pdf.add(`<< /Type /Annot /Subtype /Text /Rect [500 700 520 720] /Contents (Checked by the desk.) >>`);
+  pdf.set(pn, pageBody(`/Annots [${note} 0 R] `));
+  return pdf.bytes(trailerFor(b));
+}
+
+// oldRevision() with an earlier revision that cannot be read.
+// variant 'xref': the first xref table is garbage. pdf.js rebuilds it from
+//   the objects, so the earlier version is still readable (and reported).
+// variant 'prefix': the first section is a truncated prefix: its catalog
+//   and page tree point at a page object that only the second section
+//   writes, so the earlier version opens but its page cannot be read.
+export function brokenEarlierXref(variant = 'xref') {
+  if (variant === 'prefix') {
+    const pdf = new Pdf();
+    const b = basics(pdf);
+    const pageN = pdf.reserve();
+    const contentN = pdf.reserve();
+    finish(pdf, b, [pageN]);
+    pdf.newRevision();
+    pdf.set(contentN, stream('', reportPage('remove').content));
+    pdf.set(pageN, `<< /Type /Page /Parent ${b.pages} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${b.font} 0 R >> >> /Contents ${contentN} 0 R >>`);
+    return pdf.bytes(trailerFor(b));
+  }
+  let s = String.fromCharCode(...oldRevision());
+  const at = s.indexOf('xref\n');
+  const end = s.indexOf('trailer', at);
+  s = s.slice(0, at) + 'xref\n0 9\n0000000000 65535 f \n00000XXXX 00000 n \n'.padEnd(end - at, '#') + s.slice(end);
+  return enc(s);
+}
+
+// longReport with an incremental save that only adds an annotation on the
+// last page. Used by the timing test.
+export function longReportUpdated(pages = 200) {
+  const pdf = new Pdf();
+  const b = basics(pdf);
+  const nums = [];
+  const contents = [];
+  for (let i = 0; i < pages; i++) {
+    let c = reportPage('remove', `Incident report 14-B, page ${i + 1}`).content;
+    for (let l = 0; l < 40; l++) {
+      c += text(72, 600 - l * 13, 10, `Line ${l + 1}: routine entry about the depot, the fence line and the weekly readings.`);
+    }
+    const cn = pdf.add(stream('', c));
+    contents.push(cn);
+    nums.push(pdf.add(`<< /Type /Page /Parent ${b.pages} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${b.font} 0 R >> >> /Contents ${cn} 0 R >>`));
+  }
+  finish(pdf, b, nums);
+  pdf.newRevision();
+  const note = pdf.add(`<< /Type /Annot /Subtype /Text /Rect [500 700 520 720] /Contents (Checked.) >>`);
+  const last = nums.length - 1;
+  pdf.set(nums[last], `<< /Type /Page /Parent ${b.pages} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${b.font} 0 R >> >> /Contents ${contents[last]} 0 R /Annots [${note} 0 R] >>`);
+  return pdf.bytes(trailerFor(b));
+}
+
 export const SAMPLES = {
   'good.pdf': good,
   'box-over-text.pdf': boxOverText,
