@@ -109,6 +109,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 }
 
 .topbar-spacer { flex: 1; }
+.topbar-doc-short { display: none; }
 
 /* ---------- Buttons ---------- */
 
@@ -557,8 +558,19 @@ body.is-dragging .drop-veil { display: flex; }
   .file-list { max-height: none; }
 }
 
+/* Phones: How it works shrinks to a square "?" link; its name stays for screen readers. */
 @media (max-width: 480px) {
-  .topbar-doc { display: none; }
+  .topbar { gap: 6px; }
+  .btn { padding: 0 8px; }
+  .topbar-doc { width: 28px; padding: 0; border-color: var(--hair); font-family: var(--mono); }
+  .topbar-doc-long {
+    position: absolute;
+    width: 1px; height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .topbar-doc-short { display: inline; }
 }
 
 @media (max-width: 340px) {
