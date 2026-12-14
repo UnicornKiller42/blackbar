@@ -152,7 +152,7 @@
     <figcaption>A mark or a black annotation sits on top of the page. Until it is applied, the words below it stay in the file.</figcaption>
   </figure>
   <h3>How blackbar finds it</h3>
-  <p>It reads every annotation on every page. Each redaction mark that has not been applied is reported: as a leak if there is text under it, and as a warning if there is not (images or drawings there are still untouched). Dark annotations of the shape, highlight, ink, text-box and stamp kinds that sit over text are reported as leaks too.</p>
+  <p>It reads every annotation on every page. Each redaction mark with text still under it is reported as a leak. A mark with no text under it is a warning: some tools apply marks and keep them (macOS PDFKit, which Preview is built on, did in our tests), others never applied them, and blackbar does not read drawings or image pixels under a mark, so check that part if it was meant to remove a picture. Dark annotations of the shape, highlight, ink, text-box and stamp kinds that sit over text are reported as leaks too. A thin pen line through a word leaves it readable, so a black ink drawing counts only where its stroke is at least 40% of the text height, or where its strokes fill at least half of each letter.</p>
   <h3>How to fix it</h3>
   <p>Apply the redactions (in Acrobat, Redact and then Apply). Delete any black comment shapes and redact that text with the redaction tool instead. Save as a new file and check it again.</p>
 </section>

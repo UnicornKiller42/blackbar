@@ -583,6 +583,74 @@ function cutOut(p, boxes) {
   );
 }
 
+// Length of segment (x0,y0)-(x1,y1) inside box b (Liang-Barsky clipping).
+function clippedLength(x0, y0, x1, y1, b) {
+  const dx = x1 - x0, dy = y1 - y0;
+  let t0 = 0, t1 = 1;
+  for (const [q, r] of [[-dx, x0 - b[0]], [dx, b[2] - x0], [-dy, y0 - b[1]], [dy, b[3] - y0]]) {
+    if (q === 0) {
+      if (r < 0) return 0;
+      continue;
+    }
+    const t = r / q;
+    if (q < 0) t0 = Math.max(t0, t);
+    else t1 = Math.min(t1, t);
+    if (t0 > t1) return 0;
+  }
+  return (t1 - t0) * Math.hypot(dx, dy);
+}
+
+// Stroke width of an Ink annotation as pdf.js reports it. Without /BS or
+// /Border pdf.js gives width 0 and rawWidth 1; the spec default is 1, and a
+// width of 0 draws nothing visible, so both count as a 1 pt pen.
+function inkWidth(a) {
+  const w = a.borderStyle?.width;
+  return typeof w === 'number' && w > 0 ? w : 1;
+}
+
+// The glyphs under an Ink annotation that its strokes can hide, or null when
+// it has no ink paths to measure (then colour decides, as before). A glyph is
+// hidden by a stroke that crosses it and is at least 40% of its height wide
+// (a marker), or by strokes whose area, length x width clipped to the glyph
+// box, adds up to half the glyph box (a scribble). A thin pen line through a
+// word leaves it readable and is not a cover.
+function inkHides(a, glyphs) {
+  const lists = Array.isArray(a.inkLists) ? a.inkLists : [];
+  const paths = lists.map((l) => Array.from(l || [])).filter((l) => l.length >= 2);
+  if (!paths.length) return null;
+  const w = inkWidth(a);
+  const hidden = new Set();
+  for (const g of glyphs) {
+    if (g.space) continue;
+    const [x0, y0, x1, y1] = g.box;
+    const gArea = (x1 - x0) * (y1 - y0);
+    if (!(gArea > 0)) continue;
+    const grown = [x0 - w / 2, y0 - w / 2, x1 + w / 2, y1 + w / 2];
+    const thick = w >= 0.4 * (y1 - y0);
+    let crossed = false;
+    let inked = 0;
+    for (const l of paths) {
+      if (l.length < 4) {
+        // A single point: a dot of the pen's width.
+        if (l[0] >= grown[0] && l[0] <= grown[2] && l[1] >= grown[1] && l[1] <= grown[3]) {
+          crossed = true;
+          inked += w * w;
+        }
+        continue;
+      }
+      for (let i = 0; i + 3 < l.length; i += 2) {
+        const len = clippedLength(l[i], l[i + 1], l[i + 2], l[i + 3], grown);
+        if (len > 0) {
+          crossed = true;
+          inked += len * w;
+        }
+      }
+    }
+    if ((thick && crossed) || inked >= 0.5 * gArea) hidden.add(g);
+  }
+  return hidden;
+}
+
 function checkUnapplied(p, out) {
   for (const a of p.annotations) {
     if (!a.rect || (a.annotationFlags & 2) !== 0) continue; // hidden annotations cover nothing
@@ -609,9 +677,9 @@ function checkUnapplied(p, out) {
               severity: 'warn',
               page: p.n,
               rect: round2(rect),
-              title: `Redaction mark not applied on page ${p.n}`,
-              detail: 'This area is marked for redaction, but the mark was never applied. No text was found under it, but images or drawings there are untouched.',
-              fix: "Apply the redactions (in Acrobat: Redact > Apply), then save as a new file and check again.",
+              title: `Redaction mark over no text on page ${p.n}`,
+              detail: "A redaction mark is still in the file here, but no text was found under it. Some tools apply marks and keep them (macOS PDFKit did in our tests), others leave them unapplied. blackbar does not read drawings or image pixels under a mark, so if it was meant to remove an image or drawing, check that part.",
+              fix: "Look at this area with the mark hidden or deleted. If anything you meant to remove is still there, apply the redactions (in Acrobat: Redact > Apply), then save as a new file and check again.",
             },
       );
       continue;
@@ -623,8 +691,20 @@ function checkUnapplied(p, out) {
     // blue pen line is not a black box.
     const dark = drawnDark || (col && luminance(col) < DARK && Math.max(...col) < 0.35);
     if (!dark) continue;
-    const list = glyphsUnder(p, [rect]);
+    let list = glyphsUnder(p, [rect]);
     if (!list.some((g) => !g.space)) continue;
+    if (a.subtype === 'Ink' && !drawnDark) {
+      // Black by colour alone: only strokes thick or dense enough to hide
+      // the glyphs count. Report the stretch from the first to the last
+      // hidden glyph, spaces between them included.
+      const hidden = inkHides(a, list);
+      if (hidden) {
+        const first = list.findIndex((g) => hidden.has(g));
+        if (first < 0) continue;
+        const last = list.findLastIndex((g) => hidden.has(g));
+        list = list.slice(first, last + 1);
+      }
+    }
     const kind = a.subtype === 'Square' ? 'square' : a.subtype === 'Highlight' ? 'highlight' : a.subtype === 'Ink' ? 'ink drawing' : a.subtype.toLowerCase();
     out.push({
       check: 'unapplied',

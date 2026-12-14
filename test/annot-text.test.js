@@ -186,9 +186,65 @@ test('a Redact mark over an image beside a cut line still warns', async () => {
   assert.deepEqual(of(r, 'unapplied').map((x) => x.severity), ['warn']);
 });
 
-test('a blue ink line over text is not a black annotation; a black one is', async () => {
-  const ink = (c) => `<< /Type /Annot /Subtype /Ink /C [${c}] /InkList [[72 404 260 410]] /Rect [70 398 262 416] /F 4 >>`;
+test('a blue marker stroke over text is not a black annotation; a black one is', async () => {
+  const ink = (c) => `<< /Type /Annot /Subtype /Ink /C [${c}] /BS << /W 10 >> /InkList [[72 404 260 404]] /Rect [67 394 265 414] /F 4 >>`;
   const body = text(72, 400, 12, 'Quarterly budget review line.');
   assert.deepEqual(of(await run(page(body, [ink('0 0 1')])), 'unapplied'), []);
   assert.equal(of(await run(page(body, [ink('0 0 0')])), 'unapplied').length, 1);
+});
+
+// ---- Ink geometry: a pen line through a word leaves it readable
+
+const BODY = text(72, 400, 12, 'Quarterly budget review line.');
+// The /Rect is padded well past the stroke so that the glyphs count as under
+// it and only the stroke geometry decides. w null: no /BS (pdf.js: 1 pt).
+const inkAnnot = (w, lists) => {
+  const pad = 10;
+  const xs = lists.flat().filter((_, i) => i % 2 === 0);
+  const ys = lists.flat().filter((_, i) => i % 2 === 1);
+  const rect = [Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad];
+  const bs = w === null ? '' : ` /BS << /W ${w} >>`;
+  return `<< /Type /Annot /Subtype /Ink /C [0 0 0]${bs} /InkList [${lists.map((l) => `[${l.join(' ')}]`).join(' ')}] /Rect [${rect.join(' ')}] /F 4 >>`;
+};
+
+test('a thin black ink line across a word is not reported', async () => {
+  const x0 = 72 + textWidth('Quarterly ', 12);
+  const x1 = x0 + textWidth('budget', 12);
+  for (const w of [null, 1, 2]) {
+    const r = await run(page(BODY, [inkAnnot(w, [[x0, 404, x1, 404]])]));
+    assert.deepEqual(of(r, 'unapplied'), [], `width ${w}`);
+  }
+});
+
+test('a thick black marker stroke over a word is a leak', async () => {
+  const x0 = 72 + textWidth('Quarterly ', 12);
+  const x1 = x0 + textWidth('budget', 12);
+  const r = await run(page(BODY, [inkAnnot(10, [[x0 + 2, 404, x1 - 2, 404]])]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Black ink drawing annotation over text on page 1');
+  assert.equal(f[0].recovered, 'budget');
+});
+
+test('a dense black scribble of thin strokes over a word is a leak', async () => {
+  const x0 = 72 + textWidth('Quarterly ', 12);
+  const x1 = x0 + textWidth('budget', 12);
+  const zig = [];
+  for (let x = x0 + 0.5, up = false; x <= x1 - 0.5; x += 1.2, up = !up) zig.push(+x.toFixed(2), up ? 411 : 397);
+  const r = await run(page(BODY, [inkAnnot(1.5, [zig])]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].recovered, 'budget');
+});
+
+test('a Redact mark over no text warns without claiming it was never applied', async () => {
+  const r = await run(page(BODY, ['<< /Type /Annot /Subtype /Redact /Rect [300 600 420 630] /F 4 >>']));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'warn');
+  assert.equal(f[0].title, 'Redaction mark over no text on page 1');
+  assert.match(f[0].detail, /still in the file/);
+  assert.doesNotMatch(f[0].detail, /never applied/);
+  assert.match(f[0].detail, /image or drawing/);
 });
