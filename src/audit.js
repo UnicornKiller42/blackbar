@@ -38,6 +38,7 @@ const coverage = (a, b) => {
 };
 const contains = (b, x, y) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3];
 const center = (b) => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
+const normRect = (r) => [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])];
 const round2 = (b) => b && b.map((v) => Math.round(v * 100) / 100);
 
 const median = (xs) => {
@@ -177,14 +178,19 @@ async function loadPage(pdfjs, doc, n, ocConfig) {
     annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1,
   });
   const model = walkOperatorList(opList, { OPS: pdfjs.OPS, page, ocConfig });
-  // Read pixels only for images drawn after some text they overlap.
+  const annotations = await page.getAnnotations().catch(() => []);
+  const textAnnots = annotations.filter((a) => a.rect && annotText(a)?.text).map((a) => normRect(a.rect));
+  // Read pixels only for images drawn after some text they overlap, or over
+  // a form field or comment that holds text.
   for (const im of model.images) {
-    if (im.cover && !im.annot && !im.ocHidden && model.runs.some((r) => r.idx < im.idx && overlaps(r.box, im.box))) {
+    if (
+      im.cover && !im.annot && !im.ocHidden &&
+      (model.runs.some((r) => r.idx < im.idx && overlaps(r.box, im.box)) || textAnnots.some((b) => overlaps(b, im.box)))
+    ) {
       im.pixels = pixelStats(await imagePixels(page, im));
     }
     im.inline = null;
   }
-  const annotations = await page.getAnnotations().catch(() => []);
   return { n, page, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
 }
 
@@ -310,6 +316,68 @@ function checkUnderBox(p, out) {
     });
   }
   return coveredGlyphs;
+}
+
+// ---- text kept in annotations under a box
+
+// Dark page boxes the under-box check treats as covers, plus unapplied
+// redaction marks. Light fills are skipped: forms often draw field backgrounds.
+function darkCovers(p) {
+  const covers = p.rects
+    .filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot && r.lum < DARK)
+    .map((r) => r.box);
+  for (const im of p.images) {
+    if (!im.cover || im.annot || im.ocHidden) continue;
+    const b = imageBox(im, p.view);
+    if (b.dark) covers.push(b.box);
+  }
+  for (const a of p.annotations) {
+    if (a.subtype === 'Redact' && a.rect && (a.annotationFlags & 2) === 0) covers.push(...quadBoxes(a));
+  }
+  return covers.filter((b) => coverage(p.view, b) < 0.9); // not a dark page background
+}
+
+// Text an annotation carries: a form field's value or a comment's contents.
+function annotText(a) {
+  if (a.subtype === 'Widget') {
+    if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') return null; // checkbox states are not text
+    const v = Array.isArray(a.fieldValue) ? a.fieldValue.join(' ') : a.fieldValue;
+    return typeof v === 'string' ? { kind: 'field', text: clean(v) } : null;
+  }
+  if (a.subtype !== 'Text' && a.subtype !== 'FreeText') return null;
+  const t = a.contentsObj?.str || a.richText?.str || (Array.isArray(a.textContent) ? a.textContent.join(' ') : '');
+  return { kind: 'comment', text: clean(t || '') };
+}
+
+function checkAnnotText(p, out) {
+  if (!p.annotations.length) return;
+  let covers = null;
+  for (const a of p.annotations) {
+    if (!a.rect) continue;
+    const t = annotText(a);
+    if (!t || !t.text) continue;
+    covers ??= darkCovers(p);
+    if (!covers.length) return;
+    const rect = normRect(a.rect);
+    // Real overlap: a quarter of the smaller of the two.
+    const box = covers.find((b) => overlaps(b, rect) && area(intersect(b, rect)) >= 0.25 * Math.min(area(b), area(rect)));
+    if (!box) continue;
+    const field = t.kind === 'field';
+    out.push({
+      check: 'under-box',
+      severity: 'leak',
+      page: p.n,
+      rect: round2(box),
+      title: `${field ? 'Form field' : 'Comment'} text under a box on page ${p.n}`,
+      detail: field
+        ? `A form field under the box still holds a value. It is kept in the file, whatever the box hides, and any viewer can show or copy it.`
+        : `A ${a.subtype === 'FreeText' ? 'text box' : 'sticky note'} comment sits where the box is, and its text is still in the file. Anyone can open the comment or copy its text.`,
+      fix: field
+        ? 'Clear or delete the form field (or flatten the form), redact the area with a tool that removes content, then save as a new file.'
+        : 'Delete the comment, redact the area with a tool that removes content, then save as a new file.',
+      recovered: t.text,
+    });
+  }
 }
 
 const IN_FILE = 'Anyone can select it, copy it or search for it.';
@@ -1178,6 +1246,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     let widthBoxes = 0;
     for (const p of pages) {
       const under = checkUnderBox(p, by['under-box']);
+      checkAnnotText(p, by['under-box']);
       checkUnapplied(p, by.unapplied);
       checkHidden(p, by.hidden, under);
       const pageMedian = () => {
