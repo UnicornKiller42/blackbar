@@ -16,6 +16,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - How it works has a new section, Redacting properly in common tools, with the steps and the most common mistake for Adobe Acrobat, macOS Preview, LibreOffice and Microsoft Word.
 
 - Scanned pages with a text layer are checked for black bars painted into the image. Each bar is outlined on its own, and only the OCR words under a bar are reported: real words are a leak, stray OCR characters give a "nothing readable under N black bars" warning.
+- Black bar detection on scans copes with real scanner output: bars with JPEG noise and ragged edges, and bars tilted up to 3 degrees by scanner skew, are found. A black heading banner with white letters in it is no longer taken for a bar. A 300 dpi page with 30 bars is still checked in well under half a second.
 
 ### Changed
 

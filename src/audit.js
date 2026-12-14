@@ -255,8 +255,13 @@ const SCAN_DARK = 0.5; // ...and at most this share of it may be dark
 const SCAN_GRID = 1000; // longest side of the cell grid bars are found on
 const BAR_SHORT = 5; // pt, shortest side of a bar
 const BAR_LONG = 12; // pt, longest side of a bar
-const BAR_SOLID = 0.85; // share of dark cells in a bar's bounding box
+const BAR_SOLID = 0.85; // share of dark cells in a bar's (possibly tilted) box
 const BAR_MAX = 0.4; // a dark region over this share of the image is no bar
+const BAR_TILT = 3; // degrees: most a bar may lean off the page axes (scanner skew)
+const BAR_LIGHT = 0.6; // a cell this light or lighter is paper, not toner
+const BAR_HOLES = 0.03; // most share of a bar that may be light cells it encloses
+const BAR_HOLE_PT = 5; // pt: an enclosed light patch this long is a letter, not a speck
+const BAR_TRIM = 0.05; // share of cells a box may leave out at each end (ragged edges)
 
 // Luminance at pixel (x, y) of pdf.js image data, or null if unreadable.
 function lumReader(img) {
@@ -277,11 +282,27 @@ function lumReader(img) {
 // is not a scan (under SCAN_PAGE of the page, mostly dark, or unreadable).
 // The image is cut into a grid of cells (one per pixel for small images, at
 // most SCAN_GRID on the long side); a cell is dark when the mean luminance
-// of the pixels sampled in it is below DARK. Connected dark cells
-// (4-neighbours) form a region, and a region is a bar when it is solid
-// (BAR_SOLID of its bounding box is dark), at least BAR_SHORT x BAR_LONG pt
-// on the page, and not most of the image (BAR_MAX). Letters, rules and
-// table lines are too thin, too small or too hollow to pass.
+// of the pixels sampled in it is below DARK, so JPEG noise and stray light
+// specks inside a bar average out. Connected dark cells (4-neighbours) form
+// a region, and a region is a bar when:
+// - it is at least BAR_SHORT x BAR_LONG pt on the page and not most of the
+//   image (BAR_MAX): letters, rules and table lines are too small or thin;
+// - it is solid: BAR_SOLID of its box is dark (see barBox). The box runs
+//   along the page axes or, when the region leans at most BAR_TILT degrees
+//   off them (scanner skew), along its own main axis: a long thin bar tilted
+//   1.5 degrees fills far less than BAR_SOLID of its bounding box. Its sides
+//   leave out the outermost BAR_TRIM of cells at each end, so a ragged or
+//   noisy edge does not count against a bar. Letter clusters, rules with a
+//   blob on them and round shapes stay too hollow;
+// - it is uniformly dark inside: light cells (BAR_LIGHT or lighter) that it
+//   encloses, cut off from the edge of its bounding box by dark cells and at
+//   least 2 cells in from that edge, are at most BAR_HOLES of it, and none
+//   of the patches they form is BAR_HOLE_PT long or longer. A heading
+//   banner with white letters in it is full of such holes, and even one
+//   short word in a wide banner makes letter-sized patches; a bar has none,
+//   or a few specks of dust (JPEG noise is darker than BAR_LIGHT). Light
+//   paper in the corners of a tilted bar's bounding box touches the edge,
+//   so it is not a hole.
 function scanOf(img, im, view) {
   if (coverage(view, im.box) < SCAN_PAGE) return null;
   const lum = lumReader(img);
@@ -290,7 +311,9 @@ function scanOf(img, im, view) {
   const s = Math.max(1, Math.ceil(Math.max(w, h) / SCAN_GRID));
   const gw = Math.ceil(w / s), gh = Math.ceil(h / s);
   const step = Math.max(1, Math.floor(s / 2)); // up to 4 samples a cell
-  const dark = new Uint8Array(gw * gh);
+  const n = gw * gh;
+  const dark = new Uint8Array(n);
+  const light = new Uint8Array(n);
   let darkCells = 0;
   for (let cy = 0; cy < gh; cy++) {
     for (let cx = 0; cx < gw; cx++) {
@@ -298,10 +321,13 @@ function scanOf(img, im, view) {
       for (let y = cy * s; y < Math.min(h, (cy + 1) * s); y += step) {
         for (let x = cx * s; x < Math.min(w, (cx + 1) * s); x += step) sum += lum(x, y), cnt++;
       }
-      if (cnt && sum / cnt < DARK) dark[cy * gw + cx] = 1, darkCells++;
+      if (!cnt) continue;
+      const mean = sum / cnt;
+      if (mean < DARK) dark[cy * gw + cx] = 1, darkCells++;
+      else if (mean >= BAR_LIGHT) light[cy * gw + cx] = 1;
     }
   }
-  if (darkCells > SCAN_DARK * gw * gh) return null;
+  if (darkCells > SCAN_DARK * n) return null;
   const m = im.ctm;
   // Page box of cells [x0, x1) x [y0, y1); rows count from the top.
   const pageBox = (x0, y0, x1, y1) => {
@@ -311,38 +337,152 @@ function scanOf(img, im, view) {
     for (const u of us) for (const v of vs) xs.push(m[0] * u + m[2] * v + m[4]), ys.push(m[1] * u + m[3] * v + m[5]);
     return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
   };
+  // One cell's sides on the page, and its area there.
+  const ax = (m[0] * s) / w, ay = (m[1] * s) / w;
+  const bx = (-m[2] * s) / h, by = (-m[3] * s) / h;
+  const cellArea = Math.abs(ax * by - ay * bx);
   const bars = [];
-  const seen = new Uint8Array(gw * gh);
-  const stack = new Int32Array(gw * gh);
-  for (let start = 0; start < dark.length; start++) {
-    if (!dark[start] || seen[start]) continue;
+  const label = new Int32Array(n); // region number + 1 of each dark cell
+  const outside = new Int32Array(n); // region number + 1 of the light it does not enclose
+  const stack = new Int32Array(n);
+  const cells = new Int32Array(n);
+  const us = new Float32Array(n), vs = new Float32Array(n), sorted = new Float32Array(n);
+  let region = 0;
+  for (let start = 0; start < n; start++) {
+    if (!dark[start] || label[start]) continue;
+    const id = ++region;
     let top = 0, count = 0;
     let x0 = gw, y0 = gh, x1 = -1, y1 = -1;
     stack[top++] = start;
-    seen[start] = 1;
+    label[start] = id;
     while (top) {
       const i = stack[--top];
       const x = i % gw, y = (i / gw) | 0;
-      count++;
+      cells[count++] = i;
       if (x < x0) x0 = x;
       if (x > x1) x1 = x;
       if (y < y0) y0 = y;
       if (y > y1) y1 = y;
-      if (x > 0 && dark[i - 1] && !seen[i - 1]) seen[i - 1] = 1, stack[top++] = i - 1;
-      if (x < gw - 1 && dark[i + 1] && !seen[i + 1]) seen[i + 1] = 1, stack[top++] = i + 1;
-      if (y > 0 && dark[i - gw] && !seen[i - gw]) seen[i - gw] = 1, stack[top++] = i - gw;
-      if (y < gh - 1 && dark[i + gw] && !seen[i + gw]) seen[i + gw] = 1, stack[top++] = i + gw;
+      if (x > 0 && dark[i - 1] && !label[i - 1]) label[i - 1] = id, stack[top++] = i - 1;
+      if (x < gw - 1 && dark[i + 1] && !label[i + 1]) label[i + 1] = id, stack[top++] = i + 1;
+      if (y > 0 && dark[i - gw] && !label[i - gw]) label[i - gw] = id, stack[top++] = i - gw;
+      if (y < gh - 1 && dark[i + gw] && !label[i + gw]) label[i + gw] = id, stack[top++] = i + gw;
     }
-    const cells = (x1 - x0 + 1) * (y1 - y0 + 1);
-    if (count < BAR_SOLID * cells || cells > BAR_MAX * gw * gh) continue;
+    const boxCells = (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (boxCells > BAR_MAX * n) continue;
     const box = pageBox(x0, y0, x1 + 1, y1 + 1);
     const bw = box[2] - box[0], bh = box[3] - box[1];
+    // barBox's box is never much bigger than the bounding box: rule out early.
     if (Math.min(bw, bh) < BAR_SHORT || Math.max(bw, bh) < BAR_LONG) continue;
+    if (!barBox(cells, count, gw, [ax, ay, bx, by], cellArea, us, vs, sorted)) continue;
+    const [holes, patch] = enclosedLight(id, x0, y0, x1, y1, gw, label, light, outside, stack);
+    if (holes > BAR_HOLES * count || Math.max(patch[0] * Math.hypot(ax, ay), patch[1] * Math.hypot(bx, by)) >= BAR_HOLE_PT) continue;
     bars.push(box);
   }
   // Top to bottom, then left to right, as the page reads.
   bars.sort((a, b) => b[3] - a[3] || a[0] - b[0]);
   return { bars };
+}
+
+// Whether a region is bar-shaped. cells: its first count cell indices in a
+// grid gw wide; [ax, ay] and [bx, by]: a cell's sides on the page. The box
+// runs along the page axes, or along the region's main axis (from the second
+// moments of the cell centres on the page) when that leans at most BAR_TILT
+// degrees off them. Along each of the box's axes its sides are where the
+// outermost BAR_TRIM of cell centres begin, so a row or column that only a
+// few cells of a ragged edge reach is left out. The region is a bar when the
+// box is at least BAR_SHORT x BAR_LONG pt and the cells inside it fill at
+// least BAR_SOLID of it. us, vs and sorted are scratch space.
+function barBox(cells, count, gw, [ax, ay, bx, by], cellArea, us, vs, sorted) {
+  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+  for (let k = 0; k < count; k++) {
+    const i = cells[k];
+    const cx = i % gw, cy = (i / gw) | 0;
+    const px = cx * ax + cy * bx, py = cx * ay + cy * by;
+    us[k] = px, vs[k] = py;
+    sx += px, sy += py, sxx += px * px, syy += py * py, sxy += px * py;
+  }
+  const mx = sx / count, my = sy / count;
+  const vxx = sxx / count - mx * mx, vyy = syy / count - my * my, vxy = sxy / count - mx * my;
+  let angle = 0.5 * Math.atan2(2 * vxy, vxx - vyy);
+  // The nearest page axis, and how far off it the main axis leans.
+  const quarter = Math.PI / 2;
+  const lean = angle - Math.round(angle / quarter) * quarter;
+  angle = Math.abs(lean) <= (BAR_TILT * Math.PI) / 180 ? lean : 0;
+  const c = Math.cos(angle), sn = Math.sin(angle);
+  for (let k = 0; k < count; k++) {
+    const px = us[k], py = vs[k];
+    us[k] = px * c + py * sn, vs[k] = py * c - px * sn;
+  }
+  const cut = Math.floor(count * BAR_TRIM);
+  const range = (a) => {
+    const s = sorted.subarray(0, count);
+    s.set(a.subarray(0, count));
+    s.sort();
+    return [s[cut], s[count - 1 - cut]];
+  };
+  const [u0, u1] = range(us), [v0, v1] = range(vs);
+  // The box reaches half a cell past the outermost centres it keeps; a cell
+  // is inside when its centre is.
+  const hu = (Math.abs(ax * c + ay * sn) + Math.abs(bx * c + by * sn)) / 2;
+  const hv = (Math.abs(ay * c - ax * sn) + Math.abs(by * c - bx * sn)) / 2;
+  const len = u1 - u0 + 2 * hu, wid = v1 - v0 + 2 * hv;
+  if (Math.min(len, wid) < BAR_SHORT || Math.max(len, wid) < BAR_LONG) return false;
+  let inside = 0;
+  for (let k = 0; k < count; k++) {
+    if (us[k] >= u0 - hu && us[k] <= u1 + hu && vs[k] >= v0 - hv && vs[k] <= v1 + hv) inside++;
+  }
+  return inside * cellArea >= BAR_SOLID * len * wid;
+}
+
+// Light cells inside region id's bounding box [x0, x1] x [y0, y1] (grid gw
+// wide) that the region encloses: light that cannot reach the edge of the
+// box without crossing one of its cells. Returns [holes, [w, h]]: how many
+// of them are at least 2 cells in from the box's edge, and the most cells
+// any patch of connected ones spans across and down. outside and stack are scratch
+// space; outside marks cells id (reached from the edge) and -id (a patch).
+function enclosedLight(id, x0, y0, x1, y1, gw, label, light, outside, stack) {
+  let top = 0;
+  const push = (i) => {
+    if (label[i] !== id && outside[i] !== id) outside[i] = id, (stack[top++] = i);
+  };
+  for (let x = x0; x <= x1; x++) push(y0 * gw + x), push(y1 * gw + x);
+  for (let y = y0; y <= y1; y++) push(y * gw + x0), push(y * gw + x1);
+  while (top) {
+    const i = stack[--top];
+    const x = i % gw, y = (i / gw) | 0;
+    if (x > x0) push(i - 1);
+    if (x < x1) push(i + 1);
+    if (y > y0) push(i - gw);
+    if (y < y1) push(i + gw);
+  }
+  let holes = 0, pw = 0, ph = 0;
+  const hole = (i) => light[i] && label[i] !== id && outside[i] !== id && outside[i] !== -id;
+  for (let y = y0 + 1; y < y1; y++) {
+    for (let x = x0 + 1; x < x1; x++) {
+      const start = y * gw + x;
+      if (!hole(start)) continue;
+      let px0 = x, px1 = x, py0 = y, py1 = y;
+      outside[start] = -id;
+      stack[top++] = start;
+      while (top) {
+        const i = stack[--top];
+        const cx = i % gw, cy = (i / gw) | 0;
+        if (cx >= x0 + 2 && cx <= x1 - 2 && cy >= y0 + 2 && cy <= y1 - 2) holes++;
+        if (cx < px0) px0 = cx;
+        if (cx > px1) px1 = cx;
+        if (cy < py0) py0 = cy;
+        if (cy > py1) py1 = cy;
+        // Enclosed light never touches the box's edge, so these stay inside it.
+        if (hole(i - 1)) outside[i - 1] = -id, (stack[top++] = i - 1);
+        if (hole(i + 1)) outside[i + 1] = -id, (stack[top++] = i + 1);
+        if (hole(i - gw)) outside[i - gw] = -id, (stack[top++] = i - gw);
+        if (hole(i + gw)) outside[i + gw] = -id, (stack[top++] = i + gw);
+      }
+      pw = Math.max(pw, px1 - px0 + 1), ph = Math.max(ph, py1 - py0 + 1);
+    }
+  }
+  return [holes, [pw, ph]];
 }
 
 // Words in OCR text under a bar. OCR run over a black bar, or over the edges

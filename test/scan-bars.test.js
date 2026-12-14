@@ -18,29 +18,37 @@ const statuses = (r) => Object.fromEntries(r.checks.map((c) => [c.id, c.status])
 const of = (r, id) => r.findings.filter((f) => f.check === id);
 const area = (b) => (b[2] - b[0]) * (b[3] - b[1]);
 
-// A grey-paper scan at 2 pt per pixel. bars: page boxes [x0, y0, x1, y1]
-// painted black. A thin rule and a few printed letter-sized blobs are drawn
-// too: they must not count as bars.
+// A grey-paper scan, by default at 2 pt per pixel. bars: page boxes
+// [x0, y0, x1, y1] painted black. A thin rule and a few printed letter-sized
+// blobs are drawn too: they must not count as bars. draw(put, pt) paints
+// more: put(x, y, v) sets the pixel at page point (x, y) to grey level v.
 const PX = 2;
-function scanImage({ bars = [], paper = 232, w = 612, h = 792 } = {}) {
-  const iw = w / PX, ih = h / PX;
+function scanImage({ bars = [], paper = 232, w = 612, h = 792, px: P = PX, draw } = {}) {
+  const iw = Math.round(w / P), ih = Math.round(h / P);
   const px = new Uint8Array(iw * ih).fill(paper);
   const paint = ([x0, y0, x1, y1], v) => {
-    for (let y = Math.round((h - y1) / PX); y < Math.round((h - y0) / PX); y++) {
-      for (let x = Math.round(x0 / PX); x < Math.round(x1 / PX); x++) px[y * iw + x] = v;
+    for (let y = Math.round((h - y1) / P); y < Math.round((h - y0) / P); y++) {
+      for (let x = Math.round(x0 / P); x < Math.round(x1 / P); x++) px[y * iw + x] = v;
     }
   };
   paint([72, 500, 540, 502], 20); // a rule, 2 pt high
   for (let i = 0; i < 12; i++) paint([72 + i * 9, 696, 78 + i * 9, 706], 25); // printed letters
   for (const b of bars) paint(b, 10);
+  if (draw) {
+    const put = (x, y, v) => {
+      const i = Math.floor(x / P), j = Math.floor((h - y) / P);
+      if (i >= 0 && i < iw && j >= 0 && j < ih) px[j * iw + i] = v;
+    };
+    draw(put, P);
+  }
   return { iw, ih, data: Buffer.from(px).toString('latin1') };
 }
 
 // One page: scanned image (drawn first unless textFirst) and OCR content.
-function scanPage(ocr, { bars = [], textFirst = false, place = [612, 0, 0, 792, 0, 0], paper } = {}) {
+function scanPage(ocr, { bars = [], textFirst = false, place = [612, 0, 0, 792, 0, 0], paper, px, draw } = {}) {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
-  const { iw, ih, data } = scanImage({ bars, paper });
+  const { iw, ih, data } = scanImage({ bars, paper, px, draw });
   const im = pdf.add(`<< /Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} /ColorSpace /DeviceGray /BitsPerComponent 8 /Length ${data.length} >>\nstream\n${data}\nendstream`);
   const image = `q ${place.join(' ')} cm /Im1 Do Q\n`;
   const content = textFirst ? ocr + image : image + ocr;
@@ -167,4 +175,180 @@ test('the command line and SARIF report the scan the same way', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- realistic scans: banners, JPEG noise, skew, many bars
+
+// Deterministic noise.
+function rng(seed) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Paints v(x, y) at every pixel whose centre lies in page box b and inside(x, y).
+function fill(put, P, [x0, y0, x1, y1], inside, v) {
+  for (let y = Math.floor(y0 / P) * P + P / 2; y < y1; y += P) {
+    for (let x = Math.floor(x0 / P) * P + P / 2; x < x1; x += P) {
+      if (x >= x0 && y >= y0 && inside(x, y)) put(x, y, v(x, y));
+    }
+  }
+}
+
+// Scanner toner: luminance 0 to 0.15, and 3% of pixels speckles up to 0.4.
+const toner = (rand) => () => (rand() < 0.03 ? rand() * 102 : rand() * 38);
+
+// A bar [x0, y0, x1, y1] turned deg degrees about its centre, in toner, with
+// each edge moved in or out by up to one pixel row by row (ragged).
+function bar(put, P, [x0, y0, x1, y1], { deg = 0, seed = 1 } = {}) {
+  const rand = rng(seed);
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, hl = (x1 - x0) / 2, hw = (y1 - y0) / 2;
+  const c = Math.cos((deg * Math.PI) / 180), s = Math.sin((deg * Math.PI) / 180);
+  const jag = new Map();
+  const j = (k) => (jag.has(k) ? jag.get(k) : (jag.set(k, (rand() * 2 - 1) * P), jag.get(k)));
+  const r = hl + hw + 2 * P;
+  fill(put, P, [cx - r, cy - r, cx + r, cy + r], (x, y) => {
+    const u = (x - cx) * c + (y - cy) * s, v = (y - cy) * c - (x - cx) * s;
+    const ru = Math.round(v / P), rv = Math.round(u / P);
+    return u >= -hl + j(`l${ru}`) && u < hl + j(`r${ru}`) && v >= -hw + j(`b${rv}`) && v < hw + j(`t${rv}`);
+  }, toner(rand));
+}
+
+// A black heading banner with 20 white letter shapes in it, each two stems
+// and a top stroke, 8 by 16 pt: about 10% of the banner is white, so it is
+// over 85% dark, like a bar.
+const BANNER = [72, 712, 540, 744];
+function banner(put, P, letters = 20) {
+  fill(put, P, BANNER, () => true, () => 12);
+  const white = () => 235;
+  for (let k = 0; k < letters; k++) {
+    const lx = 90 + k * 20, ly = 720;
+    fill(put, P, [lx, ly, lx + 2, ly + 16], () => true, white);
+    fill(put, P, [lx + 6, ly, lx + 8, ly + 16], () => true, white);
+    fill(put, P, [lx, ly + 14, lx + 8, ly + 16], () => true, white);
+  }
+}
+const bannerOcr = ocrLine(92, 722, 'CONFIDENTIAL REPORT OF THE BOARD');
+
+const underBox = (r) => of(r, 'under-box');
+const leaksOf = (r) => r.findings.filter((f) => f.severity === 'leak');
+const inside = (outer, b, tol = 2.5) =>
+  b[0] >= outer[0] - tol && b[1] >= outer[1] - tol && b[2] <= outer[2] + tol && b[3] <= outer[3] + tol;
+
+test('a black heading banner with white letters in it is not a bar', async () => {
+  const r = await run(scanPage(bannerOcr + ocrLine(72, 300, 'Signed by the clerk.'), { draw: banner }));
+  assert.equal(underBox(r).length, 0, JSON.stringify(r.findings, null, 1));
+  assert.equal(leaksOf(r).length, 0);
+  const [f] = of(r, 'hidden');
+  assert.match(f.detail, /no black bars/);
+});
+
+test('a wide banner with one short word in it is not a bar either', async () => {
+  // Three letters leave under 1% of the banner white: their size gives them away.
+  const r = await run(scanPage(ocrLine(92, 722, 'TOP') + ocrLine(72, 300, 'Signed by the clerk.'), { draw: (put, P) => banner(put, P, 3) }));
+  assert.equal(underBox(r).length, 0, JSON.stringify(r.findings, null, 1));
+  assert.equal(leaksOf(r).length, 0);
+});
+
+test('a dark panel with small white print in it is not a bar', async () => {
+  // Marks 2 x 4 pt, too small to look like letters one by one, but 12% of the panel.
+  const draw = (put, P) => {
+    fill(put, P, BANNER, () => true, () => 12);
+    for (let x = 82; x < 530; x += 6) fill(put, P, [x, 720, x + 2, 724], () => true, () => 235), fill(put, P, [x, 730, x + 2, 734], () => true, () => 235);
+  };
+  const r = await run(scanPage(ocrLine(84, 722, 'small print in a panel') + ocrLine(72, 300, 'Signed by the clerk.'), { draw }));
+  assert.equal(underBox(r).length, 0, JSON.stringify(r.findings, null, 1));
+});
+
+test('a banner next to a real bar: only the bar is reported', async () => {
+  const r = await run(scanPage(bannerOcr + ocr('John Smith'), { bars: [BAR_A, BAR_B], draw: banner }));
+  const leaks = leaksOf(r);
+  assert.equal(leaks.length, 1, JSON.stringify(r.findings, null, 1));
+  assert.ok(near(leaks[0].rect, BAR_B));
+  assert.doesNotMatch(r.findings.filter((f) => f.check === 'under-box').map((f) => f.recovered).join('\n'), /CONFIDENTIAL/);
+});
+
+test('a bar with a few light specks of dust in it still counts', async () => {
+  const draw = (put) => {
+    for (const [x, y] of [[120, 608], [140, 606], [170, 610], [200, 604], [230, 608]]) put(x, y, 240);
+    put(186, 606, 240), put(188, 606, 240), put(186, 608, 240), put(188, 608, 240); // a 2 x 2 px speck
+  };
+  const r = await run(scanPage(ocr('John Smith'), { bars: [BAR_A, BAR_B], draw }));
+  const f = underBox(r);
+  assert.equal(leaksOf(r).length, 1, JSON.stringify(r.findings, null, 1));
+  const warn = f.find((x) => x.severity === 'warn');
+  assert.ok(warn && near(warn.rect, BAR_A), JSON.stringify(f));
+});
+
+test('a noisy bar with ragged edges, as JPEG scans make them, still counts', async () => {
+  const draw = (put, P) => {
+    bar(put, P, BAR_A, { seed: 7 });
+    bar(put, P, BAR_B, { seed: 9 });
+  };
+  const r = await run(scanPage(ocr('John Smith'), { draw }));
+  const leaks = leaksOf(r);
+  assert.equal(leaks.length, 1, JSON.stringify(r.findings, null, 1));
+  assert.ok(near(leaks[0].rect, BAR_B, 4), JSON.stringify(leaks[0].rect));
+  const warn = underBox(r).find((x) => x.severity === 'warn');
+  assert.match(warn.title, /nothing readable under 1 black bar/);
+});
+
+test('a long bar tilted 1.5 degrees by the scanner still counts, either way', async () => {
+  const LONG = [156, 400, 456, 416]; // 300 x 16 pt
+  for (const deg of [1.5, -1.5]) {
+    // At 150 dpi, noisy and ragged like the bars above.
+    const draw = (put, P) => bar(put, P, LONG, { deg, seed: 3 });
+    const r = await run(scanPage(ocrLine(260, 404, 'John Smith'), { draw, px: 72 / 150 }));
+    const leaks = leaksOf(r);
+    assert.equal(leaks.length, 1, `${deg}: ${JSON.stringify(r.findings, null, 1)}`);
+    assert.equal(leaks[0].recovered, 'John Smith');
+    // The outline is the tilted bar's bounding box: about 300 x 24 pt.
+    const [x0, y0, x1, y1] = leaks[0].rect;
+    assert.ok(inside([150, 392, 462, 424], leaks[0].rect), JSON.stringify(leaks[0].rect));
+    assert.ok(x1 - x0 > 295 && y1 - y0 > 20, JSON.stringify(leaks[0].rect));
+  }
+});
+
+test('tilted rules, letter clusters and steeply turned bars do not count', async () => {
+  const draw = (put, P) => {
+    bar(put, P, [100, 400, 500, 402], { deg: 1.5, seed: 4 }); // a rule, 2 pt thick
+    bar(put, P, [100, 200, 500, 203], { deg: -1, seed: 5 }); // a thicker rule
+    // A word of touching letters: a baseline with a stem every 4 pt, tilted.
+    const c = Math.cos(0.026), s = Math.sin(0.026);
+    fill(put, P, [100, 290, 260, 320], (x, y) => {
+      const u = (x - 100) * c + (y - 300) * s, v = (y - 300) * c - (x - 100) * s;
+      return u >= 0 && u < 150 && v >= 0 && v < 12 && (v < 2 || u % 4 < 2);
+    }, () => 15);
+    bar(put, P, [300, 100, 500, 116], { deg: 20, seed: 6 }); // not scanner skew
+  };
+  const ocrText = ocrLine(120, 401, 'John Smith') + ocrLine(120, 201, 'John Smith') + ocrLine(102, 302, 'John Smith') + ocrLine(360, 105, 'John Smith');
+  const r = await run(scanPage(ocrText, { draw }));
+  assert.equal(underBox(r).length, 0, JSON.stringify(r.findings, null, 1));
+  assert.equal(leaksOf(r).length, 0);
+});
+
+test('a 300 dpi page with 30 noisy, partly tilted bars is checked quickly', async (t) => {
+  const P = 612 / 2550; // 2550 x 3300 pixels
+  const boxes = [];
+  for (let k = 0; k < 15; k++) {
+    const y = 80 + k * 26;
+    boxes.push([80, y, 260, y + 16], [330, y, 520, y + 16]);
+  }
+  const draw = (put) => boxes.forEach((b, i) => bar(put, P, b, { deg: i % 3 === 0 ? (i % 2 ? 1 : -1) : 0, seed: i + 11 }));
+  const ocrText = boxes.map((b, i) => ocrLine(b[0] + 6, b[1] + 4, `Jane Doe ${4400 + i}`)).join('');
+  const bytes = scanPage(ocrText, { draw, px: P });
+  const t0 = performance.now();
+  const r = await run(bytes);
+  const ms = performance.now() - t0;
+  t.diagnostic(`audit of a 2550 x 3300 scan with 30 bars: ${ms.toFixed(0)} ms`);
+  const leaks = leaksOf(r);
+  assert.equal(leaks.length, 30, JSON.stringify(r.findings.map((f) => f.title)));
+  for (const [i, b] of boxes.entries()) {
+    const leak = leaks.find((f) => f.recovered === `Jane Doe ${4400 + i}`);
+    assert.ok(inside([b[0] - 4, b[1] - 6, b[2] + 4, b[3] + 6], leak.rect), `bar ${i}: ${JSON.stringify(leak.rect)}`);
+  }
+  assert.ok(ms < 3000, `${ms} ms`); // about 10x headroom for slow CI machines
 });
