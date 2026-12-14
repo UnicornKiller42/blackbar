@@ -177,23 +177,44 @@ function rectsFromPath(data, ctm, evenOdd = false) {
 // open end, a butt (0) or round (1) cap nothing (a round cap is left out, so
 // the end of the band is never overstated). A mitre join (0) between two
 // perpendicular segments fills the corner square, so each of them gets w/2
-// more there: the corners of a stroked rectangle. Curves are skipped. A
+// more there: the corners of a stroked rectangle. Curves of a stroke at
+// least minBand wide on the page are cut into short lines with flattenPath,
+// each with its own band; thinner curves are skipped. A
 // segment that runs slanted on the page gives an oriented band instead:
 // { box (its bounding box), thick (its true width on the page), quad (its
 // four corners as a flat [x0, y0, ... x3, y3] polygon) }, so a thin slanted
 // line (a diagram arrow) is as thin as it is drawn and a thick one (a marker
 // over rotated or scanned text) is tested against its own outline. Bands
-// thinner than minBand are not returned. At most maxBands.
+// thinner than minBand are not returned. At most maxBands: when that is
+// reached the result has cut set, and the caller reports it.
 // A dash pattern with a gap in it: its band does not hide what is under it.
 const isDashed = (arr) => (Array.isArray(arr) || ArrayBuffer.isView(arr)) ? Array.from(arr).some((v) => v > 0) : false;
 // Stroke bands thinner than this (in points) cannot hide 80% of any
 // readable glyph: rules, underlines and borders are not kept.
 const MIN_BAND = 2.5;
+const MAX_PAGE_BANDS = 200000;
 
-function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxBands = 2000 }) {
+function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxBands = 50000 }) {
   const out = [];
   if (!data || !(width > 0)) return out;
   const half = width / 2;
+  const k = Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])) || 1;
+  const thickOnPage = minBand > 0 && width * k >= minBand;
+  // The disc's width on the page: the line width at the CTM's least stretch.
+  const T = ctm[0] ** 2 + ctm[1] ** 2 + ctm[2] ** 2 + ctm[3] ** 2;
+  const shortest = Math.sqrt(Math.max(0, (T - Math.sqrt(Math.max(0, T * T - 4 * k ** 4))) / 2));
+  const discThick = width * shortest;
+  // Push a disc of radius half (a 12-gon inside it) at (cx, cy); true when
+  // maxBands is reached.
+  const disc = (cx, cy) => {
+    if (!(discThick >= minBand)) return false;
+    const r = half * Math.cos(Math.PI / 12);
+    const quad = [];
+    for (let a = 0; a < 12; a++) quad.push(...apply(ctm, cx + r * Math.cos((a * Math.PI) / 6), cy + r * Math.sin((a * Math.PI) / 6)));
+    const xs = quad.filter((_, q) => q % 2 === 0), ys = quad.filter((_, q) => q % 2 === 1);
+    out.push({ box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], thick: discThick * Math.cos(Math.PI / 12), quad });
+    return out.length >= maxBands;
+  };
   const subs = []; // { pts: [[x,y]...] with null for a curve break, closed }
   let cur = null;
   for (let i = 0; i < data.length; ) {
@@ -208,8 +229,20 @@ function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxB
     } else if (op === 2 || op === 3) {
       const n = op === 2 ? 6 : 4;
       const end = [data[i + n - 2], data[i + n - 1]];
+      const from = cur ? cur.pts[cur.pts.length - 1] : null;
+      if (thickOnPage && from) {
+        // A thick curve (a marker drawn freehand): cut into short lines
+        // that each get a band, as flattenPath cuts it for a fill. Flattened
+        // at the page's scale (k), so the pieces are as fine as drawn.
+        const piece = flattenPath([0, from[0], from[1], op, ...data.slice(i, i + n)], [k, 0, 0, k, 0, 0]);
+        const poly = piece?.[0];
+        if (poly) for (let q = 2; q < poly.length; q += 2) cur.pts.push([poly[q] / k, poly[q + 1] / k]);
+        else cur.pts.push(end);
+        i += n;
+        continue;
+      }
       i += n;
-      // A curve: no band, and no join across it.
+      // A thin curve: no band, and no join across it.
       if (cur) cur.pts.push(null, end);
       else subs.push((cur = { pts: [end], closed: false }));
     } else if (op === 4) {
@@ -250,6 +283,21 @@ function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxB
       if (!s) continue;
       const prev = k > 0 ? segs[k - 1] : closed ? segs[n - 1] : undefined;
       const next = k < n - 1 ? segs[k + 1] : closed ? segs[0] : undefined;
+      // Round caps at open ends, and the join where the line turns: a disc
+      // of radius half, which a round join paints and a mitre join (within
+      // the default limit of 10) paints and more. Fills the wedges between
+      // the bands of a freehand line. Bevel joins get none.
+      if (prev === undefined && cap === 1 && disc(s[0], s[1])) return ((out.cut = true), out);
+      if (next === undefined && cap === 1 && disc(s[2], s[3])) return ((out.cut = true), out);
+      if (next && (join === 1 || join === 0)) {
+        const [ux, uy] = dir(s), [vx, vy] = dir(next);
+        const cos = ux * vx + uy * vy;
+        // Turn of more than about a degree; a mitre within its limit:
+        // 1 / sin(half the angle between the segments) <= 10, where that
+        // sine is cos(half the turn).
+        const mitreOk = join === 1 || Math.sqrt((1 + cos) / 2) >= 0.1;
+        if (cos < 0.9998 && mitreOk && disc(s[2], s[3])) return ((out.cut = true), out);
+      }
       // prev / next undefined: an open end, gets the cap; null: a curve.
       const ext = (adj) => (adj === undefined ? (cap === 2 ? half : 0) : join === 0 && square(s, adj) ? half : 0);
       const e0 = ext(prev), e1 = ext(next);
@@ -289,13 +337,13 @@ function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxB
         const thick = across;
         if (!(thick >= minBand)) continue;
         out.push({ box: [x0, y0, x1, y1], thick, quad: tp.flat() });
-        if (out.length >= maxBands) return out;
+        if (out.length >= maxBands) return ((out.cut = true), out);
         continue;
       }
       const thick = horizontal ? y1 - y0 : x1 - x0;
       if (thick < minBand) continue;
       out.push({ box: [x0, y0, x1, y1], thick, horizontal });
-      if (out.length >= maxBands) return out;
+      if (out.length >= maxBands) return ((out.cut = true), out);
     }
   }
   return out;
@@ -452,6 +500,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const images = [];
   const shapes = [];
   const strokes = [];
+  // Bands of thick strokes kept per page. Each is indexed on its own, so a
+  // long scribble costs only the glyphs near it; past this the rest of the
+  // page's strokes are not banded and strokesCut says so.
+  let bandBudget = MAX_PAGE_BANDS;
+  let strokesCut = false;
 
   const fresh = () => ({
     ctm: IDENTITY,
@@ -793,7 +846,10 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             join: g.lineJoin,
             closeLast: paintOp.startsWith('close'),
             minBand: MIN_BAND,
+            maxBands: Math.max(1, bandBudget),
           });
+          bandBudget -= bands.length;
+          if (bands.cut) strokesCut = true;
           // Only what the clip lets through.
           const cl = clipBefore;
           if (cl && bands.length) {
@@ -908,5 +964,5 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         }
     }
   }
-  return { glyphs, runs, rects, images, shapes, strokes };
+  return { glyphs, runs, rects, images, shapes, strokes, strokesCut };
 }

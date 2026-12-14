@@ -941,44 +941,75 @@ function backdrop(p, r) {
 // own box, laid out in the glyph's own direction (run.m), inside the clip:
 // a thick marker drawn at a slant over text tilted with it, or over level
 // text, while a thick line that only clips the corners of letters does not.
-// Returns the band that hides the glyph, or null.
+// Bands of a freehand line (a polyline with a point every point or so, or
+// a curve cut into short lines) each hide only a sliver of a glyph, so the
+// grid is also tested against all of the stroke's thick bands at once: a
+// point counts when any band holds it (unionCovers).
+// bands are the stroke's bands near the glyph's run (see checkUnderBox).
+// Returns the bands that hide the glyph, or null.
 const STROKE_SHARE = 0.8;
 const STROKE_FONT = 0.6;
-function bandCovers(g, run, r) {
+function bandCovers(g, run, bands) {
   const [gx0, gy0, gx1, gy1] = g.box;
   const gw = gx1 - gx0, gh = gy1 - gy0;
-  if (!(gw > 0 && gh > 0)) return false;
-  for (const b of r.bands) {
+  if (!(gw > 0 && gh > 0)) return null;
+  const near = [];
+  for (const b of bands) {
     if (b.thick < STROKE_FONT * run.size) continue;
     const ox = Math.min(gx1, b.box[2]) - Math.max(gx0, b.box[0]);
     const oy = Math.min(gy1, b.box[3]) - Math.max(gy0, b.box[1]);
     if (ox <= 0 || oy <= 0) continue;
+    near.push(b);
     if (b.quad) {
-      if (slantCovers(g, run, b)) return b;
+      if (slantCovers(g, run, [b])) return [b];
       continue;
     }
     const across = b.horizontal ? oy / gh : ox / gw;
     const along = b.horizontal ? ox / gw : oy / gh;
-    if (across >= STROKE_SHARE && along > 0.5) return b;
+    if (across >= STROKE_SHARE && along > 0.5) return [b];
   }
-  return null;
+  if (near.length < 2) return null;
+  return unionCovers(g, run, near);
 }
 
-function slantCovers(g, run, b) {
-  if (!run.m || !(g.tw > 0) || !(run.yHi > run.yLo)) return false;
-  const polys = [b.quad];
-  let n = 0;
+const inBand = (b, x, y) =>
+  b.quad ? (!b.clip || contains(b.clip, x, y)) && insidePolys([b.quad], false, x, y) : contains(b.box, x, y);
+
+// The SAMPLES x SAMPLES grid over glyph g: in the glyph's own direction
+// (run.m) when known, else over its box.
+function glyphGrid(g, run) {
+  const pts = [];
+  const m = run.m;
+  const own = m && g.tw > 0 && run.yHi > run.yLo;
   for (let i = 0; i < SAMPLES; i++) {
-    const u = g.tx + (g.tw * (i + 0.5)) / SAMPLES;
     for (let j = 0; j < SAMPLES; j++) {
-      const v = run.yLo + ((run.yHi - run.yLo) * (j + 0.5)) / SAMPLES;
-      const m = run.m;
-      const x = m[0] * u + m[2] * v + m[4], y = m[1] * u + m[3] * v + m[5];
-      if (b.clip && !contains(b.clip, x, y)) continue;
-      if (insidePolys(polys, false, x, y)) n++;
+      if (own) {
+        const u = g.tx + (g.tw * (i + 0.5)) / SAMPLES;
+        const v = run.yLo + ((run.yHi - run.yLo) * (j + 0.5)) / SAMPLES;
+        pts.push([m[0] * u + m[2] * v + m[4], m[1] * u + m[3] * v + m[5]]);
+      } else {
+        pts.push([g.box[0] + ((g.box[2] - g.box[0]) * (i + 0.5)) / SAMPLES, g.box[1] + ((g.box[3] - g.box[1]) * (j + 0.5)) / SAMPLES]);
+      }
     }
   }
-  return n >= STROKE_SHARE * SAMPLES * SAMPLES;
+  return pts;
+}
+
+// Whether the union of bands holds at least STROKE_SHARE of glyph g's grid.
+// Returns the bands that hold a point, or null.
+function unionCovers(g, run, bands) {
+  const used = new Set();
+  let n = 0;
+  for (const [x, y] of glyphGrid(g, run)) {
+    const b = bands.find((b) => inBand(b, x, y));
+    if (b) n++, used.add(b);
+  }
+  return n >= STROKE_SHARE * SAMPLES * SAMPLES ? [...used] : null;
+}
+
+function slantCovers(g, run, bands) {
+  if (!run.m || !(g.tw > 0) || !(run.yHi > run.yLo)) return false;
+  return !!unionCovers(g, run, bands);
 }
 
 // Whether glyph g, hidden under box r, is printed again after r at the same
@@ -1034,6 +1065,18 @@ function shapeInDrawing(p, s) {
 }
 
 function checkUnderBox(p, out) {
+  // More stroke segments than the walker bands on one page: the rest were
+  // not checked, which is said rather than left out quietly.
+  if (p.strokesCut) {
+    out.push({
+      check: 'under-box',
+      severity: 'warn',
+      page: p.n,
+      title: `Too many stroked lines to check on page ${p.n}`,
+      detail: `Page ${p.n} draws more thick line segments than blackbar checks on one page, so text under the last of them was not checked for being hidden by a line.`,
+      fix: 'Check that page by eye, or flatten the drawing and run the check again.',
+    });
+  }
   // A rectangle filled through a shaped clip (a music note, a rounded box)
   // paints at most the clip's box: an icon's glyph beside it is not on it.
   // Light boxes over a form field are field backgrounds, and boxes with a
@@ -1072,7 +1115,22 @@ function checkUnderBox(p, out) {
   const coveredGlyphs = new Set();
   const textOnTop = new Map(); // rect -> glyphs drawn on top in the same colour
   const near = bandIndex(rects);
-  const hitBand = new Map(); // glyph -> the stroke band that hides it
+  const hitBand = new Map(); // glyph -> the stroke bands that hide it
+  // Each stroke's bands are indexed on their own, and looked up once per
+  // run: a long scribble whose box spans the page costs a run only the
+  // bands near it.
+  const bandNear = new Map(); // stroke -> near(box) over its bands
+  let lastRun = null, runBands = new Map();
+  const strokeNear = (r, run) => {
+    if (run !== lastRun) (lastRun = run), (runBands = new Map());
+    let list = runBands.get(r);
+    if (!list) {
+      if (!bandNear.has(r)) bandNear.set(r, bandIndex(r.bands));
+      list = bandNear.get(r)(run.box);
+      runBands.set(r, list);
+    }
+    return list;
+  };
 
   for (const run of p.runs) {
     if (run.ocHidden || run.annot) continue;
@@ -1086,7 +1144,7 @@ function checkUnderBox(p, out) {
       for (const r of candidates) {
         let band = null;
         if (r.stroke) {
-          band = bandCovers(g, run, r);
+          band = bandCovers(g, run, strokeNear(r, run));
           if (!band) continue;
         } else if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
         const after = r.idx > g.idx;
@@ -1147,7 +1205,7 @@ function checkUnderBox(p, out) {
     const what = r.stroke ? 'line' : r.shape ? 'shape' : 'box';
     // A stroked path's box spans the whole path (all of a thick frame), so
     // the viewer outlines only the bands that hide the text.
-    const bands = r.stroke ? [...new Set(list.map((g) => hitBand.get(g)).filter(Boolean))] : [];
+    const bands = r.stroke ? [...new Set(list.flatMap((g) => hitBand.get(g) || []))] : [];
     const marks = bands.length ? { rects: bands.map((b) => round2(b.box)) } : {};
     if (softMasked(r)) {
       out.push({
@@ -1198,7 +1256,7 @@ function checkUnderBox(p, out) {
   for (const [r, list] of textOnTop) {
     if (list.every((g) => g.space)) continue;
     const what = r.stroke ? 'line' : r.shape ? 'shape' : 'box';
-    const bands = r.stroke ? [...new Set(list.map((g) => hitBand.get(g)).filter(Boolean))] : [];
+    const bands = r.stroke ? [...new Set(list.flatMap((g) => hitBand.get(g) || []))] : [];
     const black = r.lum < DARK && isGrey(r.rgb);
     const white = r.lum > LIGHT && isGrey(r.rgb);
     out.push({

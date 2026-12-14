@@ -329,3 +329,84 @@ test('W in the same path as the stroke clips only after the stroke is painted', 
   assert.equal(f.length, 1, titles(r).join('; '));
   assert.equal(f[0].recovered, NAME);
 });
+
+// ---- freehand strokes: coverage over the union of a stroke's bands
+
+// A polyline with a point every 1 pt from x0 to x1 around height y,
+// wobbling by up to 0.3 pt, as a freehand marker tool draws it.
+const freehand = (x0, x1, y) => {
+  const pts = [];
+  for (let x = x0, k = 0; x <= x1; x += 1, k++) pts.push(`${f2(x)} ${f2(y + [0, 0.3, -0.2, 0.1][k % 4])}`);
+  return pts.map((p, k) => `${p} ${k ? 'l' : 'm'}`).join(' ');
+};
+
+test('a freehand polyline marker over a name is a leak, with the name recovered', async () => {
+  const r = await run(LINE + `q 12 w 1 J 0 G ${freehand(X, XE, 703)} S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('a glyph split between segments of a marker, none covering more than half, is a leak', async () => {
+  // Helvetica M at 12 pt runs from x 145 to 154.996. Split at its centre
+  // (each band 0.5 of it, up to rounding) and in three (0.3, 0.4, 0.3).
+  const mid = f2(145 + textWidth('M', 12) / 2);
+  for (const path of [`100 703 m ${mid} 703 l 200 703 l`, '100 703 m 148 703 l 152 703 l 200 703 l']) {
+    const r = await run(text(145, 700, 12, 'M') + `q 14 w 0 G ${path} S Q\n`);
+    const f = under(r);
+    assert.equal(f.length, 1, `${path}: ${titles(r).join('; ')}`);
+    assert.equal(f[0].recovered, 'M');
+  }
+});
+
+test('a thick marker drawn with curves (c) over a name is a leak', async () => {
+  const c = `q 14 w 1 J 0 G ${X} 703 m ${f2(X + 25)} 705 ${f2(XE - 25)} 701 ${XE} 703 c S Q\n`;
+  const r = await run(LINE + c);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('a scribble of more than 2000 segments whose tail covers text is a leak', async () => {
+  // 2400 zigzag segments well below the text, then up and along the name.
+  const zig = ['50 300 m'];
+  for (let k = 1; k <= 2400; k++) zig.push(`${f2(50 + (k % 400) * 1.2)} ${k % 2 ? 320 : 300} l`);
+  zig.push(`${XE} 320 l ${XE} 703 l ${X} 703 l`);
+  const r = await run(text(X, 700, 12, NAME) + `q 14 w 0 G ${zig.join(' ')} S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('controls: thin or skimming freehand lines and thin curves stay clean', async () => {
+  const cases = {
+    '3 pt freehand line through the text': `q 3 w 1 J 0 G ${freehand(X, XE, 703)} S Q\n`,
+    '6 pt freehand line through the text': `q 6 w 1 J 0 G ${freehand(X, XE, 703)} S Q\n`,
+    '12 pt freehand line skimming the letter tops': `q 12 w 1 J 0 G ${freehand(X, XE, 715)} S Q\n`,
+    '12 pt freehand line under the baseline': `q 12 w 1 J 0 G ${freehand(X, XE, 692)} S Q\n`,
+    '2 pt curve through the text': `q 2 w 0 G ${X} 703 m ${f2(X + 25)} 705 ${f2(XE - 25)} 701 ${XE} 703 c S Q\n`,
+  };
+  for (const [what, c] of Object.entries(cases)) {
+    const r = await run(LINE + c);
+    assert.deepEqual(under(r), [], `${what}: ${titles(r).join('; ')}`);
+  }
+});
+
+test('perf: 3000 glyphs under 30 thick 500-segment polylines are checked within 3 s', async () => {
+  let body = '';
+  for (let l = 0; l < 50; l++) body += text(40, 770 - l * 15, 9, 'abcdefghij'.repeat(6));
+  for (let s = 0; s < 30; s++) {
+    const y = 773 - s * 25;
+    const pts = [];
+    for (let k = 0; k <= 500; k++) pts.push(`${f2(40 + k * 1.06)} ${f2(y + [0, 0.4, -0.3, 0.2][k % 4])} ${k ? 'l' : 'm'}`);
+    body += `q 10 w 1 J 0 G ${pts.join(' ')} S Q\n`;
+  }
+  const bytes = onePage(body);
+  const t0 = performance.now();
+  const r = await audit(bytes, { pdfjs });
+  const ms = performance.now() - t0;
+  console.log(`perf: ${Math.round(ms)} ms`);
+  assert.ok(under(r).length > 0, 'the polylines over text are found');
+  assert.ok(ms < 3000, `took ${Math.round(ms)} ms`);
+});
