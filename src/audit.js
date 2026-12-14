@@ -475,8 +475,8 @@ async function pageWords(doc, n) {
 //
 // Re-reading every page of every earlier version is the slow part of the
 // audit. Most incremental saves in the wild only add a comment, a stamp or a
-// signature. When the file uses plain xref tables we can prove that from
-// the bytes: every object rewritten after the cut is identical apart from
+// signature. When the cross-reference data is readable (plain tables, xref
+// streams or both) we can prove that from the bytes: every object rewritten after the cut is identical apart from
 // its /Annots entry, nothing was freed, and the new objects were not
 // referenced before (so they are only reachable through /Annots). Text
 // extraction ignores annotations, so the earlier version has the same text
@@ -484,38 +484,226 @@ async function pageWords(doc, n) {
 
 const latin1 = (bytes) => new TextDecoder('latin1').decode(bytes);
 
-function readSections(src) {
+// Inflate with the platform's DecompressionStream; null on any error.
+async function inflate(data) {
+  if (typeof DecompressionStream !== 'function') return null;
+  try {
+    const out = new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate')));
+    return new Uint8Array(await out.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+// Undo a PNG predictor (10..15), one byte per pixel. null if malformed.
+function unpredict(data, columns) {
+  const row = columns + 1;
+  if (!(columns > 0) || data.length % row) return null;
+  const out = new Uint8Array((data.length / row) * columns);
+  for (let r = 0, o = 0; r < data.length; r += row, o += columns) {
+    const type = data[r];
+    for (let i = 0; i < columns; i++) {
+      const x = data[r + 1 + i];
+      const a = i ? out[o + i - 1] : 0;
+      const b = o ? out[o - columns + i] : 0;
+      const c = i && o ? out[o - columns + i - 1] : 0;
+      let v;
+      if (type === 0) v = x;
+      else if (type === 1) v = x + a;
+      else if (type === 2) v = x + b;
+      else if (type === 3) v = x + ((a + b) >> 1);
+      else if (type === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        v = x + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+      } else return null;
+      out[o + i] = v & 0xff;
+    }
+  }
+  return out;
+}
+
+// Dictionary and decoded data of the stream object at `at`. Only
+// FlateDecode (or no filter) with an optional PNG predictor.
+async function readStream(src, bytes, at, num) {
+  const head = /^(\d+)\s+(\d+)\s+obj\b/.exec(src.slice(at, at + 32));
+  if (!head || (num != null && +head[1] !== num)) return null;
+  const kw = src.indexOf('stream', at + head[0].length);
+  if (kw < 0) return null;
+  const dict = src.slice(at + head[0].length, kw);
+  if (dict.includes('endobj')) return null;
+  let start = kw + 6;
+  if (src[start] === '\r') start++;
+  if (src[start] === '\n') start++;
+  let end;
+  const len = /\/Length\s+(\d+)(\s+\d+\s+R)?/.exec(dict);
+  if (len && !len[2]) {
+    end = start + +len[1];
+    if (!/^\s*endstream/.test(src.slice(end, end + 32))) return null;
+  } else {
+    end = src.indexOf('endstream', start);
+    if (end < 0) return null;
+    if (src[end - 1] === '\n') end--;
+    if (src[end - 1] === '\r') end--;
+  }
+  let data = bytes.subarray(start, end);
+  const filter = /\/Filter\s*(\/\w+|\[[^\]]*\])/.exec(dict);
+  if (filter) {
+    if (!/^(\/FlateDecode|\[\s*\/FlateDecode\s*\])$/.test(filter[1])) return null;
+    data = await inflate(data);
+    if (!data) return null;
+  }
+  const pred = /\/Predictor\s+(\d+)/.exec(dict);
+  if (pred && +pred[1] > 1) {
+    if (!filter || +pred[1] < 10) return null;
+    const colors = /\/Colors\s+(\d+)/.exec(dict);
+    const bpc = /\/BitsPerComponent\s+(\d+)/.exec(dict);
+    if ((colors && +colors[1] !== 1) || (bpc && +bpc[1] !== 8)) return null;
+    const cols = /\/Columns\s+(\d+)/.exec(dict);
+    data = unpredict(data, cols ? +cols[1] : 1);
+    if (!data) return null;
+  }
+  return { dict, data };
+}
+
+const int = (dict, key) => {
+  const m = new RegExp(`/${key}\\s+(\\d+)(?!\\d)(?!\\s+\\d+\\s+R)`).exec(dict);
+  return m ? +m[1] : null;
+};
+
+// Entries of a cross-reference stream. Type 2 entries point into an
+// object stream: { stm, idx }.
+async function readXRefStream(src, bytes, at) {
+  const s = await readStream(src, bytes, at);
+  if (!s || !/\/Type\s*\/XRef\b/.test(s.dict)) return null;
+  const w = /\/W\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s*\]/.exec(s.dict);
+  const size = int(s.dict, 'Size');
+  if (!w || size == null) return null;
+  const [w0, w1, w2] = [+w[1], +w[2], +w[3]];
+  const rowLen = w0 + w1 + w2;
+  if (!rowLen || w0 > 4 || w1 > 6 || w2 > 4) return null;
+  let index = [0, size];
+  const im = /\/Index\s*\[([^\]]*)\]/.exec(s.dict);
+  if (im) {
+    index = im[1].trim().split(/\s+/).map(Number);
+    if (index.length % 2 || index.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  }
+  const field = (p, n, dflt) => {
+    if (!n) return dflt;
+    let v = 0;
+    for (let k = 0; k < n; k++) v = v * 256 + s.data[p + k];
+    return v;
+  };
+  const entries = new Map();
+  let p = 0;
+  for (let i = 0; i < index.length; i += 2) {
+    for (let k = 0; k < index[i + 1]; k++, p += rowLen) {
+      if (p + rowLen > s.data.length) return null;
+      const type = field(p, w0, 1);
+      const a = field(p + w0, w1, 0);
+      const b = field(p + w0 + w1, w2, 0);
+      const num = index[i] + k;
+      if (entries.has(num)) return null;
+      if (type === 0) entries.set(num, { free: true });
+      else if (type === 1) entries.set(num, { offset: a, gen: b, free: false });
+      else if (type === 2) entries.set(num, { stm: a, idx: b, gen: 0, free: false });
+      else return null;
+    }
+  }
+  return { entries, prev: int(s.dict, 'Prev') };
+}
+
+function readTable(src, at) {
+  const tEnd = src.indexOf('trailer', at);
+  if (tEnd < 0) return null;
+  const entries = new Map();
+  const lines = src.slice(at + 4, tEnd).trim().split(/\r\n|\r|\n/);
+  for (let i = 0; i < lines.length; ) {
+    const head = /^\s*(\d+)\s+(\d+)\s*$/.exec(lines[i++]);
+    if (!head) return null;
+    for (let k = 0; k < +head[2]; k++) {
+      const e = /^\s*(\d{10})\s+(\d{5})\s+([nf])/.exec(lines[i++] || '');
+      if (!e) return null;
+      entries.set(+head[1] + k, { offset: +e[1], gen: +e[2], free: e[3] === 'f' });
+    }
+  }
+  const trailer = src.slice(tEnd, src.indexOf('startxref', tEnd));
+  return { entries, prev: int(trailer, 'Prev'), xrefStm: int(trailer, 'XRefStm') };
+}
+
+async function readSections(src, bytes) {
   const m = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(src.slice(-1024));
   if (!m) return null;
   const sections = [];
   const visited = new Set();
   let at = +m[1];
   while (at != null) {
-    if (visited.has(at) || sections.length > 64 || src.slice(at, at + 4) !== 'xref') return null;
+    if (visited.has(at) || sections.length > 64 || at >= src.length) return null;
     visited.add(at);
-    const tEnd = src.indexOf('trailer', at);
-    if (tEnd < 0) return null;
-    const entries = new Map();
-    const lines = src.slice(at + 4, tEnd).trim().split(/\r\n|\r|\n/);
-    for (let i = 0; i < lines.length; ) {
-      const head = /^\s*(\d+)\s+(\d+)\s*$/.exec(lines[i++]);
-      if (!head) return null;
-      for (let k = 0; k < +head[2]; k++) {
-        const e = /^\s*(\d{10})\s+(\d{5})\s+([nf])/.exec(lines[i++] || '');
-        if (!e) return null;
-        entries.set(+head[1] + k, { offset: +e[1], gen: +e[2], free: e[3] === 'f' });
+    let sec;
+    if (src.startsWith('xref', at)) {
+      sec = readTable(src, at);
+      if (sec && sec.xrefStm != null) {
+        // Hybrid file: the table comes first, the stream fills the gaps. A
+        // number free in the table but used in the stream is read
+        // differently by different readers; mark it so it is never trusted.
+        const extra = sec.xrefStm < at ? await readXRefStream(src, bytes, sec.xrefStm) : null;
+        if (!extra) return null;
+        for (const [num, e] of extra.entries) {
+          const t = sec.entries.get(num);
+          if (!t) sec.entries.set(num, e);
+          else if (t.free && !e.free) sec.entries.set(num, { ...e, ambiguous: true });
+          else if (!t.free && !e.free) return null;
+        }
       }
+    } else {
+      sec = await readXRefStream(src, bytes, at);
     }
-    const trailer = src.slice(tEnd, src.indexOf('startxref', tEnd));
-    if (/\/XRefStm\b/.test(trailer)) return null; // hybrid file: half the table is elsewhere
-    sections.push({ at, entries });
-    const prev = /\/Prev\s+(\d+)/.exec(trailer);
-    at = prev ? +prev[1] : null;
+    if (!sec) return null;
+    sections.push({ at, entries: sec.entries });
+    at = sec.prev;
   }
   return sections; // newest first
 }
 
-function objectBody(src, num, entry) {
+const latestEntry = (list, num) => list.find((x) => x.entries.has(num))?.entries.get(num);
+
+// Objects of an object stream, decoded once per offset.
+async function objectStream(ctx, num, entry) {
+  const key = entry.offset;
+  if (!ctx.stms.has(key)) {
+    ctx.stms.set(key, (async () => {
+      const s = await readStream(ctx.src, ctx.bytes, entry.offset, num);
+      if (!s || !/\/Type\s*\/ObjStm\b/.test(s.dict)) return null;
+      const n = int(s.dict, 'N');
+      const first = int(s.dict, 'First');
+      if (n == null || first == null || first > s.data.length) return null;
+      const text = latin1(s.data);
+      const nums = text.slice(0, first).trim().split(/\s+/).map(Number);
+      if (nums.length < 2 * n || nums.some((x) => !Number.isInteger(x) || x < 0)) return null;
+      const objs = [];
+      for (let i = 0; i < n; i++) {
+        const from = first + nums[2 * i + 1];
+        const to = i + 1 < n ? first + nums[2 * i + 3] : text.length;
+        if (from > to || to > text.length) return null;
+        objs.push({ num: nums[2 * i], body: text.slice(from, to) });
+      }
+      return objs;
+    })());
+  }
+  return ctx.stms.get(key);
+}
+
+// Body of object `num` as seen through `list` (sections, newest first).
+async function objectBody(ctx, num, entry, list) {
+  if (entry.ambiguous) return null;
+  if (entry.stm != null) {
+    const holder = latestEntry(list, entry.stm);
+    if (!holder || holder.free || holder.ambiguous || holder.stm != null || holder.gen !== 0) return null;
+    const obj = (await objectStream(ctx, entry.stm, holder))?.[entry.idx];
+    return obj && obj.num === num ? obj.body : null;
+  }
+  const { src } = ctx;
   const head = new RegExp(`^${num}\\s+${entry.gen}\\s+obj\\b`).exec(src.slice(entry.offset, entry.offset + 32));
   if (!head) return null;
   const end = src.indexOf('endobj', entry.offset);
@@ -523,28 +711,47 @@ function objectBody(src, num, entry) {
 }
 
 const withoutAnnots = (body) => body.replace(/\/Annots\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/g, '').replace(/\s+/g, ' ').trim();
+const refsIn = (text, set) => {
+  for (const x of text.matchAll(/(\d+)\s+\d+\s+R\b/g)) set.add(+x[1]);
+  return set;
+};
 
-function onlyAddsAnnotations(src, sections, cut) {
+async function onlyAddsAnnotations(ctx, sections, cut) {
   if (!sections) return false;
   const after = sections.filter((x) => x.at >= cut);
   const before = sections.filter((x) => x.at < cut);
   if (!after.length || !before.length) return false;
-  const latest = (list, num) => list.find((x) => x.entries.has(num))?.entries.get(num);
   const changed = new Set(after.flatMap((x) => [...x.entries.keys()]));
   let refs = null; // object numbers referenced in the earlier version
   for (const num of changed) {
     if (num === 0) continue;
-    const now = latest(after, num);
-    if (now.free) return false;
-    const was = latest(before, num);
-    const newBody = objectBody(src, num, now);
+    const now = latestEntry(after, num);
+    const was = latestEntry(before, num);
+    if (now.free) {
+      if (!now.ambiguous && (!was || (was.free && !was.ambiguous))) continue; // free before and after
+      return false;
+    }
+    const newBody = await objectBody(ctx, num, now, sections);
     if (newBody == null) return false;
     if (!was || was.free) {
-      refs ??= new Set([...src.slice(0, cut).matchAll(/(\d+)\s+\d+\s+R\b/g)].map((x) => +x[1]));
+      if (was?.ambiguous) return false;
+      if (!refs) {
+        refs = refsIn(ctx.src.slice(0, cut), new Set());
+        // References inside the earlier version's object streams.
+        const stms = new Set();
+        for (const s of before) for (const e of s.entries.values()) if (e.stm != null) stms.add(e.stm);
+        for (const stm of stms) {
+          const holder = latestEntry(before, stm);
+          if (!holder || holder.free || holder.stm != null) return false;
+          const objs = await objectStream(ctx, stm, holder);
+          if (!objs) return false;
+          for (const o of objs) refsIn(o.body, refs);
+        }
+      }
       if (refs.has(num)) return false;
       continue;
     }
-    const oldBody = objectBody(src, num, was);
+    const oldBody = await objectBody(ctx, num, was, before);
     if (oldBody == null || withoutAnnots(oldBody) !== withoutAnnots(newBody)) return false;
   }
   return true;
@@ -559,12 +766,13 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
   earlier = earlier.slice(-MAX_REVISIONS);
   if (!earlier.length) return 1;
 
-  let src = null;
+  let ctx = null;
   let sections = null;
   if (!info?.IsLinearized) {
-    src = latin1(bytes.subarray(0, last));
+    const head = bytes.subarray(0, last);
+    ctx = { src: latin1(head), bytes: head, stms: new Map() };
     try {
-      sections = readSections(src);
+      sections = await readSections(ctx.src, head);
     } catch {
       sections = null;
     }
@@ -575,7 +783,13 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
   let loaded = 0;
   const seen = new Set(); // recovered text already reported (page|text)
   for (let r = 0; r < earlier.length; r++) {
-    if (onlyAddsAnnotations(src, sections, earlier[r])) {
+    let same = false;
+    try {
+      same = await onlyAddsAnnotations(ctx, sections, earlier[r]);
+    } catch {
+      same = false;
+    }
+    if (same) {
       loaded++;
       continue;
     }
