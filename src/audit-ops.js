@@ -138,8 +138,9 @@ function fontInfo(page, id, cache) {
  * @returns {{ glyphs, runs, rects, images }}
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, glyphs:[i...] }
- *   rect:  { box, idx, rgb, lum, opaque, alpha, ocHidden, annot }
- *          (alpha: fill opacity, 0 for patterns / soft masks)
+ *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot }
+ *          (alpha: fill opacity, 0 for patterns / soft masks;
+ *           masked: solid and fully opaque, but drawn under a soft mask)
  *   image: { box, idx, annot }
  */
 export function walkOperatorList(opList, { OPS, page, ocConfig }) {
@@ -168,6 +169,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   let g = fresh();
   const stack = [];
   const oc = []; // marked-content stack: true if hidden
+  const groups = []; // group stack: true for a soft mask's own content
+  let inMask = 0; // > 0 while walking a mask definition (never painted)
   let annot = null;
   const annotStack = [];
   let tm = IDENTITY;
@@ -254,10 +257,17 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       case 'paintFormXObjectEnd':
         restore();
         break;
-      case 'beginGroup':
+      case 'beginGroup': {
+        // pdf.js inlines an SMask's form before the setGState that uses it,
+        // in a group with an smask option. That content defines the mask.
+        const isMask = !!args?.[0]?.smask;
+        groups.push(isMask);
+        if (isMask) inMask++;
         save();
         break;
+      }
       case 'endGroup':
+        if (groups.pop()) inMask--;
         restore();
         break;
       case 'beginAnnotation': {
@@ -281,7 +291,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       case 'setGState':
         for (const [k, v] of args?.[0] || []) {
           if (k === 'ca') g.alpha = v;
-          else if (k === 'SMask') g.smask = !!v;
+          // pdf.js passes false for /SMask /None, true for a real mask.
+          else if (k === 'SMask') g.smask = !!v && v !== 'None' && v?.name !== 'None';
           else if (k === 'Font' && Array.isArray(v)) {
             g.font = v[0]?.loadedName ?? g.font;
             g.size = v[1] ?? g.size;
@@ -374,21 +385,22 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         break;
       case 'showText':
       case 'showSpacedText':
+        if (inMask) break;
         showGlyphs(args?.[0], i);
         break;
       case 'nextLineShowText':
         moveText(0, -g.leading);
-        showGlyphs(args?.[0], i);
+        if (!inMask) showGlyphs(args?.[0], i);
         break;
       case 'nextLineSetSpacingShowText':
         g.ws = args[0];
         g.cs = args[1];
         moveText(0, -g.leading);
-        showGlyphs(args?.[2], i);
+        if (!inMask) showGlyphs(args?.[2], i);
         break;
       case 'constructPath': {
         const paintOp = name[args?.[0]];
-        if (!FILL_OPS.has(paintOp)) break;
+        if (!FILL_OPS.has(paintOp) || inMask) break;
         const data = Array.isArray(args[1]) ? args[1][0] : args[1];
         for (const box of rectsFromPath(data, g.ctm)) {
           rects.push({
@@ -398,6 +410,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             lum: luminance(g.rgb),
             opaque: g.fillOk && g.alpha >= 0.99 && !g.smask,
             alpha: g.fillOk && !g.smask ? g.alpha : 0,
+            masked: g.smask && g.fillOk && g.alpha >= 0.99,
             ocHidden: ocHidden(),
             annot,
           });
@@ -405,10 +418,10 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         break;
       }
       default:
-        if (IMAGE_OPS.has(op)) {
+        if (IMAGE_OPS.has(op) && !inMask) {
           const box = bboxOf(g.ctm, 0, 0, 1, 1);
           if (op === 'paintSolidColorImageMask') {
-            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, ocHidden: ocHidden(), annot });
+            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, ocHidden: ocHidden(), annot });
           } else {
             images.push({ box, idx: i, annot, ocHidden: ocHidden() });
           }

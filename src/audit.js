@@ -118,20 +118,24 @@ const colourDiff = (a, b) => Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1
 const isGrey = (c) => colourDiff(c, [c[0], c[0], c[0]]) < 0.06;
 
 // Text drawn on top of a filled box in (nearly) the box's own colour: black
-// on black, or the colour of a dark coloured highlight-style box.
-function sameColourOnTop(run, r) {
+// on black, white on white, or a coloured box. A light box filling most of
+// the page is the page background: white text there is left to checkHidden.
+function sameColourOnTop(run, r, view) {
   if (!(run.alpha > 0)) return false;
   const fills = run.mode % 4 === 0 || run.mode % 4 === 2;
   if (!fills) return false;
   if (r.lum < DARK && Math.abs(run.lum - r.lum) < 0.1 && isGrey(r.rgb) && isGrey(run.rgb)) return true;
-  return r.lum <= LIGHT && colourDiff(run.rgb, r.rgb) < 0.06;
+  if (colourDiff(run.rgb, r.rgb) >= 0.06) return false;
+  return r.lum <= LIGHT || coverage(view, r.box) < 0.9;
 }
 
 // A dark box that lets what is under it show through (fill opacity below 1).
 const seeThrough = (r) => !r.opaque && r.alpha > 0 && r.lum < DARK;
+// A solid dark box drawn under a soft mask: it may or may not hide the text.
+const softMasked = (r) => !r.opaque && r.masked && r.lum < DARK;
 
 function checkUnderBox(p, out) {
-  const rects = p.rects.filter((r) => (r.opaque || seeThrough(r)) && !r.ocHidden && !r.annot);
+  const rects = p.rects.filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot);
   if (!rects.length) return new Set();
   const covered = new Map(); // rect -> glyphs
   const coveredGlyphs = new Set();
@@ -139,7 +143,8 @@ function checkUnderBox(p, out) {
 
   for (const run of p.runs) {
     if (run.ocHidden || run.annot) continue;
-    const candidates = rects.filter((r) => overlaps(r.box, run.box));
+    // Opaque boxes first, so a glyph is credited to the box that surely hides it.
+    const candidates = rects.filter((r) => overlaps(r.box, run.box)).sort((a, b) => b.opaque - a.opaque);
     if (!candidates.length) continue;
     for (const gi of run.glyphs) {
       const g = p.glyphs[gi];
@@ -151,7 +156,7 @@ function checkUnderBox(p, out) {
           coveredGlyphs.add(gi);
           break;
         }
-        if (r.opaque && sameColourOnTop(run, r)) {
+        if (r.opaque && sameColourOnTop(run, r, p.view)) {
           if (!textOnTop.has(r)) textOnTop.set(r, []);
           textOnTop.get(r).push(g);
           coveredGlyphs.add(gi);
@@ -165,6 +170,19 @@ function checkUnderBox(p, out) {
     if (list.every((g) => g.space)) continue;
     const recovered = textOf(list);
     const chars = list.filter((g) => !g.space).length;
+    if (softMasked(r)) {
+      out.push({
+        check: 'under-box',
+        severity: 'warn',
+        page: p.n,
+        rect: round2(r.box),
+        title: `Text under a soft-masked box on page ${p.n}`,
+        detail: `The box is drawn under a soft mask, so coverage could not be proven: the ${plural(chars, 'character')} under it may show through. Either way, the text is still in the file. Anyone can select it, copy it or search for it.`,
+        fix: FIX_REMOVE,
+        recovered,
+      });
+      continue;
+    }
     const thin = !r.opaque;
     out.push({
       check: 'under-box',
@@ -182,12 +200,17 @@ function checkUnderBox(p, out) {
   for (const [r, list] of textOnTop) {
     if (list.every((g) => g.space)) continue;
     const black = r.lum < DARK && isGrey(r.rgb);
+    const white = r.lum > LIGHT && isGrey(r.rgb);
     out.push({
       check: 'under-box',
       severity: 'leak',
       page: p.n,
       rect: round2(r.box),
-      title: black ? `Black text on a black box on page ${p.n}` : `Text in the same colour as its box on page ${p.n}`,
+      title: black
+        ? `Black text on a black box on page ${p.n}`
+        : white
+          ? `White text on a white box on page ${p.n}`
+          : `Text in the same colour as its box on page ${p.n}`,
       detail: `The text is printed in the same colour as the box, so it cannot be seen, but it is still in the file. Anyone can select it, copy it or search for it.`,
       fix: FIX_REMOVE,
       recovered: textOf(list),
