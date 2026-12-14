@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to blackbar are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- Earlier versions are now settled from the raw bytes for files that use xref streams, object streams or a hybrid layout, so a save that only added a comment or signature is skipped without being re-read. Revisions in these files are checked faster.
+- A dark box drawn under a soft mask is reported as a warning, since it may not cover the text fully.
+- Text in the same colour as the box it sits on, such as white text under a white box, is reported once as a cover-up under Text under boxes.
+- An image pasted over text now counts as a box. An opaque one is a leak; one that is partly transparent, soft-masked, unreadable or fills the whole page gives a warning. A new sample file shows a black image pasted over a name and an account number.
+- Filled-in form fields, sticky notes and text-box comments that sit under a black box or an unapplied redaction mark are reported as leaks, with their text shown as recovered. A black square annotation over a field is caught too.
+- Text drawn fully outside its clipping path is reported as hidden text.
+- The command line can print a SARIF 2.1.0 log with `--format sarif` or write one with `--sarif <file>`, and the GitHub Action can pass it to code scanning. Inside GitHub Actions each finding also shows as an annotation on the run and the pull request.
+- How it works has a new section, Redacting properly in common tools, with the steps and the most common mistake for Adobe Acrobat, macOS Preview, LibreOffice and Microsoft Word.
+
+### Changed
+
+- Large documents are checked up to twice as fast. A 300-page file went from 2.5 to 1.3 seconds, with the same results.
+- The How it works link stays reachable on narrow phone screens as a small ? button.
+- README and How it works describe what each check catches today and list plainly what blackbar can't catch.
+- A redaction mark with no text under it no longer says it was never applied, since some tools apply marks and keep them.
+
+### Fixed
+
+- Fewer false alarms on ordinary PDFs made by macOS and WebKit: paragraphs printed across page breaks, white text on rounded, gradient or half-transparent dark fills, transparent signatures over text, and the "Untitled" title macOS writes.
+- Fewer false alarms on forms and comments saved with macOS PDFKit: fields that draw their own text over a dark band, blue pen lines counted as black ink, and redaction marks that had already been applied.
+- A thin black pen line through a word is no longer reported as a redaction, since the word stays readable.
+
+## [0.1.0] - 2026-12-14
+
+### Added
+
+- A web page that checks a redacted PDF in the browser, without uploading it, and outlines each finding on the page.
+- Seven checks: text under boxes, unapplied redactions, earlier versions, hidden text, metadata, attachments and box widths.
+- See-through dark boxes and text printed in its box's own colour are caught, and a damaged earlier version is skipped instead of stopping the check.
+- Several PDFs can be checked at once, listed worst first, and each result can be downloaded as a Markdown report with the file's SHA-256.
+- A command-line check for scripts and CI (Node 22 or later), and a GitHub Action.
+- How it works, an explainer with one section per check.
+- Sample PDFs with made-up text in `examples/`.

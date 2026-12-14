@@ -12,6 +12,8 @@ A black rectangle drawn over text hides it from the eye, not from the file. The 
 
 For the steps to redact properly in Acrobat, Preview, LibreOffice and Word, see [Redacting properly in common tools](https://unicornkiller42.github.io/blackbar/how-it-works.html#tools).
 
+What changed between versions is listed in [CHANGELOG.md](CHANGELOG.md).
+
 ## What it checks
 
 | Check | What it looks for | Result if found |
