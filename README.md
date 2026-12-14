@@ -55,6 +55,16 @@ npx github:UnicornKiller42/blackbar --json --quiet ./outgoing/ > blackbar.jsonl
 
 Folders are searched for PDFs. The exit code is 0 when nothing at or above `--fail-on` (default `leak`) was found, 1 when something was, and 2 when a file couldn't be read. Recovered text is left out unless you pass `--show-recovered`. Run with `--help` for all options.
 
+### GitHub Action
+
+```yaml
+- uses: actions/checkout@v4
+- uses: UnicornKiller42/blackbar@main
+  with:
+    path: outgoing/
+    fail-on: leak
+```
+
 ## Run it locally
 
 Any static file server works, for example:
