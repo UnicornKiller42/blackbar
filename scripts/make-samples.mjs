@@ -172,6 +172,21 @@ export function boxOverText() {
   return pdf.bytes(trailerFor(b));
 }
 
+// A solid black image pasted over each secret, the way a screenshot tool or
+// a "stamp" of a black rectangle does it. The text stays underneath.
+export function imageOverText() {
+  const pdf = new Pdf();
+  const b = basics(pdf);
+  const black = '\x00'.repeat(2 * 2 * 3);
+  const img = pdf.add(stream('/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8', black));
+  const r = reportPage('keep');
+  let content = r.content;
+  for (const [x, y, w, h] of r.boxes) content += `q ${f2(w)} 0 0 ${f2(h)} ${f2(x)} ${f2(y)} cm /Im1 Do Q\n`;
+  const p = page(pdf, b, content, { resources: `/XObject << /Im1 ${img} 0 R >> ` });
+  finish(pdf, b, [p.page]);
+  return pdf.bytes(trailerFor(b));
+}
+
 const rectOf = ([x, y, w, h]) => `[${f2(x)} ${f2(y)} ${f2(x + w)} ${f2(y + h)}]`;
 const quadOf = ([x, y, w, h]) =>
   `[${f2(x)} ${f2(y + h)} ${f2(x + w)} ${f2(y + h)} ${f2(x)} ${f2(y)} ${f2(x + w)} ${f2(y)}]`;
@@ -522,6 +537,7 @@ export const SAMPLES = {
   'metadata.pdf': metadata,
   'attachment.pdf': attachment,
   'case-file.pdf': caseFile,
+  'image-over-text.pdf': imageOverText,
 };
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

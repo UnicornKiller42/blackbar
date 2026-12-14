@@ -22,6 +22,7 @@ const EXPECTED = {
   'metadata.pdf':      [P, P, P, P, W, P, W],
   'attachment.pdf':    [P, P, P, P, P, W, W],
   'case-file.pdf':     [L, L, L, L, W, W, W],
+  'image-over-text.pdf': [L, P, P, P, P, P, N],
 };
 
 for (const [name, want] of Object.entries(EXPECTED)) {
@@ -55,6 +56,18 @@ test('case-file.pdf has three pages and leaks on each', async () => {
   assert.equal(r.pageCount, 3);
   const pages = new Set(r.findings.filter((f) => f.severity === 'leak').map((f) => f.page));
   assert.deepEqual([...pages].sort(), [1, 2, 3]);
+});
+
+test('image-over-text.pdf reports each pasted black image as a box', async () => {
+  const r = await run(sample('image-over-text.pdf'));
+  const f = of(r, 'under-box');
+  assert.equal(f.length, 2);
+  for (const x of f) {
+    assert.equal(x.severity, 'leak');
+    assert.equal(x.title, 'Text under a black box on page 1');
+    assert.match(x.detail, /image pasted over the text/);
+  }
+  assert.deepEqual(f.map((x) => x.recovered), ['Morgan Teller', '4417 2209 1183']);
 });
 
 test('the input bytes are not detached or changed', async () => {

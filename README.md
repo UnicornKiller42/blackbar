@@ -14,28 +14,43 @@ A black rectangle drawn over text hides it from the eye, not from the file. The 
 
 | Check | What it looks for | Result if found |
 | --- | --- | --- |
-| Text under boxes | Text that is still in the page under a dark filled rectangle or a solid image pasted over it | Leak |
-| Unapplied redactions | Redaction marks and black annotations drawn over live text, never applied | Leak |
-| Earlier versions | Older copies of the file saved inside it by incremental saves, with text that the final version removed | Leak |
-| Hidden text | White text, tiny text, text off the page, text in hidden layers | Leak or warning |
+| Text under boxes | Text still in the page under a filled rectangle or a pasted image drawn after it | Leak, or warning when coverage can't be proven |
+| Unapplied redactions | Redaction marks never applied, and dark annotations sitting over live text | Leak, or warning for a mark with no text under it |
+| Earlier versions | Older copies of the file kept by incremental saves, with words the final version removed | Leak |
+| Hidden text | White, invisible, tiny or off-page text, and text in switched-off layers | Leak, or warning for OCR text on a scan |
 | Metadata | Author, title, subject, keywords and XMP fields | Warning |
-| Attachments | Files embedded in the PDF | Warning |
-| Box widths | How many characters each proper redaction box fits. A short box over a name can narrow down who it is | Warning |
+| Attachments | Files embedded in the PDF or pinned to a page | Warning |
+| Box widths | How many characters each proper redaction box fits | Warning |
+
+In more detail:
+
+- **Text under boxes.** A character counts as covered when more than half of it lies inside a box drawn after it. Boxes are filled rectangles in any colour, including ones placed through form XObjects or rotated pages. It also catches dark boxes that are not fully opaque, black text on a black box, and text in the same colour as the box it sits on (white on white is reported here once, as a cover-up, not again as hidden text). An image pasted over text counts as a box: an opaque one is a leak, and it is called a black box when all its pixels are dark. An image that is partly transparent or soft-masked, whose pixels could not be read, or that fills the whole page (as some scanners store pages) gives a warning instead. So does a dark box drawn under a soft mask. Content that only defines a soft mask is never painted, so it is not counted as a box or as text.
+- **Unapplied redactions.** Every Redact annotation is reported: a leak if there is text under it, a warning if not. Square, circle, polygon, ink, highlight, free-text and stamp annotations are reported as leaks when they are dark and sit over text. Annotations flagged hidden are ignored.
+- **Earlier versions.** The file is cut at each end-of-file marker and the twelve most recent earlier versions are compared, page by page, with the final text. A save that only added annotations (a comment, a stamp, a signature) is recognised from the cross-reference data and skipped without being re-read. This works for classic xref tables, xref streams, object streams and hybrid files; anything it can't prove is re-read in full.
+- **Hidden text.** Text drawn in white or near-white with nothing under it, text set to draw nothing, text smaller than 2 points, text mostly outside the visible page (after cropping, for example), and text in an optional-content layer that is switched off. Invisible text on top of an image is treated as OCR and given as a warning, since it holds every word the scanner read, including ones blacked out later.
+- **Metadata.** Author, title, subject and keywords whenever they are filled in; creator and producer only when they look like they name a person (a user folder, an e-mail address, a "by" credit). The same for the XMP block.
+- **Attachments.** Lists each embedded file by name. It does not open them.
+- **Box widths.** For each dark, opaque box with no text under it, it divides the box width by the typical character width on the same line. It never guesses words; it only says how many characters fit, so you can decide whether to make the boxes a uniform size.
 
 You can drop several PDFs at once; they are listed worst first. Each result can be downloaded as a Markdown report with the file's SHA-256, for your records. Recovered text is left out of the report unless you switch it on.
 
-The box-width check never guesses words. It only says how many characters a box fits, so you can decide whether to make the boxes a uniform size.
+## What it can't catch
 
-## What it doesn't check
-
-- **Scanned pages.** If the page is a picture, blackbar can't see what's under a box that was drawn into the picture itself. It will still find boxes drawn on top of a scan, and the invisible OCR text that many scanners add.
+- **Scanned pages with no text layer.** If a page is only a picture, there is no text to leak, and also nothing to compare against: a box painted into the image itself is just more pixels. If no page in the file has any text, the two text checks show as not applicable. Boxes drawn on top of a scan and the invisible OCR text that scanners add are still found.
+- **Pictures and drawings under a box.** The checks look for text. Text that was turned into vector outlines or rasterised before being covered is no longer text, so copy and search can't get it and blackbar does not report it. But the shapes or pixels can still sit under the box, and anyone who deletes the box in an editor sees them. The same goes for photos, signatures and charts under a box.
+- **Annotations as boxes.** Boxes that are annotations are judged only by the Unapplied redactions check, from their colour or appearance. Viewers draw, print and flatten annotations differently (some hide them when printing, some ignore the stored appearance), and blackbar does not try to predict what a given viewer shows. Line, polyline, link and form-field annotations are not treated as covers.
+- **Odd box shapes.** Only axis-aligned rectangles count as boxes. Rounded or tilted shapes, boxes filled with a pattern or gradient, boxes drawn only with a thick outline, and stencil or repeated images are not treated as covers.
+- **Other places text can hide.** It does not read comment and sticky-note text, form field values, bookmarks, alternate text in tagged PDFs, page thumbnails or scripts. Text hidden by a clipping path, or light grey text on white, is not reported. Text printed in the same colour as an image under it is not reported.
+- **Older versions beyond the text.** Earlier versions are compared by their words only, up to the twelve most recent. Images, metadata or attachments that changed between versions are not compared, and an earlier version that is too damaged to open is skipped. Linearised ("fast web view") files are not checked for annotation-only saves and are always re-read.
+- **Encrypted files.** A file that needs a password to open is refused with a plain message. Remove the password and check it again. Files that open without a password but carry owner restrictions are checked normally.
+- **Glyph positions.** The box-width check does not read the fine character spacing that research has shown can still identify a removed name.
 - **What the remaining words give away.** Context can reveal a redacted name. That needs a human reader.
 
-"No leaks found by these checks" is the strongest result it gives, never "safe".
+"No leaks found by these checks" is the strongest result it gives, and it never promises more than that.
 
 ## How it works
 
-blackbar reads the PDF with [pdf.js](https://github.com/mozilla/pdf.js), the library Firefox uses to show PDFs. It walks each page's drawing commands to find dark filled rectangles and compares them with the positions of every piece of text. It reads annotations, optional-content layers, metadata and attachments through pdf.js. For earlier versions it cuts the file at each end-of-file marker, opens each older version, and compares its text with the final one.
+blackbar reads the PDF with [pdf.js](https://github.com/mozilla/pdf.js), the library Firefox uses to show PDFs. It walks each page's drawing commands to find filled rectangles and placed images, reads the pixels of images that are drawn over text, and compares all of them with the position of every character. It reads annotations, optional-content layers, metadata and attachments through pdf.js. For earlier versions it cuts the file at each end-of-file marker, first checks from the raw bytes whether the newer part only added annotations, and otherwise opens the older version and compares its words with the final one.
 
 There is no server. The page works offline once loaded.
 
