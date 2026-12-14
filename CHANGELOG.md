@@ -36,6 +36,9 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - Fewer false alarms on ordinary PDFs made by macOS and WebKit: paragraphs printed across page breaks, white text on rounded, gradient or half-transparent dark fills, transparent signatures over text, and the "Untitled" title macOS writes.
 - Fewer false alarms on forms and comments saved with macOS PDFKit: fields that draw their own text over a dark band, blue pen lines counted as black ink, and redaction marks that had already been applied.
 - A thin black pen line through a word is no longer reported as a redaction, since the word stays readable.
+- A scan stored as several images, such as two half-page images or a stack of strips, is now read as a scan, so black bars painted into it are found and the OCR words under them are reported. Before, such pages only got the general OCR warning.
+- Black text printed on top of a black bar in a scanned page, which cannot be seen but is still in the file, is now reported as a leak.
+- An image whose decoded pixels come back in a shape blackbar does not expect now gives a warning for that image instead of failing the whole check.
 
 ## [0.1.0] - 2026-12-14
 

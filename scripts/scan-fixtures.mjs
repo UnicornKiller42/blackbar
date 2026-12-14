@@ -122,11 +122,20 @@ export function scanImageObject(px, iw, ih, format = 'gray8') {
   } else if (format === 'jpeg') {
     dict = '/BitsPerComponent 8 /Filter /DCTDecode';
     data = jpegGrey(px, iw, ih);
+  } else if (format === 'rgb8') {
+    const rgb = new Uint8Array(px.length * 3);
+    for (let i = 0; i < px.length; i++) rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = px[i];
+    dict = '/BitsPerComponent 8 /Filter /FlateDecode';
+    data = deflateSync(rgb);
+  } else if (format === 'gray8-decode') {
+    // Levels stored inverted (0 is white) with /Decode [1 0].
+    dict = '/BitsPerComponent 8 /Decode [1 0] /Filter /FlateDecode';
+    data = deflateSync(px.map((v) => 255 - v));
   } else {
     throw new Error(`unknown scan format ${format}`);
   }
   const s = latin1(data);
-  return `<< /Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} /ColorSpace /DeviceGray ${dict} /Length ${s.length} >>\nstream\n${s}\nendstream`;
+  return `<< /Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} /ColorSpace /Device${format === 'rgb8' ? 'RGB' : 'Gray'} ${dict} /Length ${s.length} >>\nstream\n${s}\nendstream`;
 }
 
 // Invisible (3 Tr) OCR lines.
@@ -166,4 +175,56 @@ export function longScan(n = 120, opts) {
   const pages = [];
   for (let k = 0; k < n; k++) pages.push(k % 3 === 0 ? { bars: [BAR_A, BAR_B], under: ['Jane Doe', ''] } : {});
   return scannedPdf(pages, opts);
+}
+
+// ---------------------------------------------------------------- odd layouts
+
+// Grey pixels px (w x h) turned upside down, mirrored, or a quarter turn
+// (the result is h x w: pixel (x, y) is px at column y, row h - 1 - x), to
+// be placed with a matching flipped, mirrored or turned matrix.
+export const flipRows = (px, w, h) => {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) out.set(px.subarray((h - 1 - y) * w, (h - y) * w), y * w);
+  return out;
+};
+export const mirror = (px, w, h) => {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[y * w + x] = px[y * w + w - 1 - x];
+  return out;
+};
+export const quarterTurn = (px, w, h) => {
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < w; y++) for (let x = 0; x < h; x++) out[y * h + x] = px[(h - 1 - x) * w + y];
+  return out;
+};
+
+/**
+ * One page with any number of images and any content around them.
+ * images: [{ px, iw, ih, format, place, smask }] (place: the cm matrix;
+ * smask: give the image a fully opaque /SMask, so pdf.js hands it over as
+ * RGBA). ocr: content drawn after the images (before them if textFirst).
+ * media, crop, rotate: the page's MediaBox, CropBox and /Rotate.
+ */
+export function scanLayout({ images, ocr = '', textFirst = false, media = [0, 0, 612, 792], crop, rotate }) {
+  const pdf = new Pdf();
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const refs = images.map(({ px, iw, ih, format = 'gray8', smask }) => {
+    let body = scanImageObject(px, iw, ih, format);
+    if (smask) {
+      const a = latin1(deflateSync(new Uint8Array(iw * ih).fill(255)));
+      const m = pdf.add(`<< /Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ${a.length} >>\nstream\n${a}\nendstream`);
+      body = body.replace('/Subtype /Image', `/Subtype /Image /SMask ${m} 0 R`);
+    }
+    return pdf.add(body);
+  });
+  const draw = images.map(({ place }, k) => `q ${place.join(' ')} cm /Im${k} Do Q\n`).join('');
+  const content = textFirst ? ocr + draw : draw + ocr;
+  const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  const pagesNum = pdf.next + 1;
+  const boxes = `/MediaBox [${media.join(' ')}]${crop ? ` /CropBox [${crop.join(' ')}]` : ''}${rotate ? ` /Rotate ${rotate}` : ''}`;
+  const xobjects = refs.map((n, k) => `/Im${k} ${n} 0 R`).join(' ');
+  const pg = pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R ${boxes} /Resources << /Font << /F1 ${font} 0 R >> /XObject << ${xobjects} >> >> /Contents ${c} 0 R >>`);
+  pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
+  const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesNum} 0 R >>`);
+  return pdf.bytes(`/Root ${cat} 0 R`);
 }
