@@ -11,9 +11,10 @@ import { Pdf, text } from './make-samples.mjs';
 const latin1 = (b) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('latin1');
 
 // Grey pixels (0 black .. 255 white) of a w x h page scan at iw x ih pixels.
-// bars: page boxes [x0, y0, x1, y1] painted near-black. A thin rule and a
-// row of printed letter-sized blobs are drawn too.
-export function scanPixels({ iw, ih, w = 612, h = 792, bars = [], paper = 232 }) {
+// bars: page boxes [x0, y0, x1, y1] painted near-black, or in grey level
+// tones[i] if given. A thin rule and a row of printed letter-sized blobs are
+// drawn too.
+export function scanPixels({ iw, ih, w = 612, h = 792, bars = [], tones = [], paper = 232 }) {
   const px = new Uint8Array(iw * ih).fill(paper);
   const sx = iw / w, sy = ih / h;
   const paint = ([x0, y0, x1, y1], v) => {
@@ -23,7 +24,7 @@ export function scanPixels({ iw, ih, w = 612, h = 792, bars = [], paper = 232 })
   };
   paint([72, 500, 540, 502], 20);
   for (let i = 0; i < 12; i++) paint([72 + i * 9, 696, 78 + i * 9, 706], 25);
-  for (const b of bars) paint(b, 10);
+  bars.forEach((b, i) => paint(b, tones[i] ?? 10));
   return px;
 }
 
@@ -132,17 +133,17 @@ export function scanImageObject(px, iw, ih, format = 'gray8') {
 const ocrLine = (x, y, s) => text(x, y, 10, s, '3 Tr ');
 
 /**
- * A scanned PDF of US Letter pages. pages: [{ bars, under }] where bars are
- * page boxes painted black and under[i] is the OCR text drawn under bars[i]
- * (default: none). Every page also gets body OCR lines away from the bars.
+ * A scanned PDF of US Letter pages. pages: [{ bars, tones, under }] where
+ * bars are page boxes painted black (or in grey level tones[i]) and under[i]
+ * is the OCR text drawn under bars[i] (default: none). Every page also gets body OCR lines away from the bars.
  */
 export function scannedPdf(pages, { iw = 850, ih = 1100, format = 'gray8' } = {}) {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
   const pagesNum = pdf.reserve();
   const kids = [];
-  for (const [k, { bars = [], under = [] }] of pages.entries()) {
-    const im = pdf.add(scanImageObject(scanPixels({ iw, ih, bars }), iw, ih, format));
+  for (const [k, { bars = [], tones = [], under = [] }] of pages.entries()) {
+    const im = pdf.add(scanImageObject(scanPixels({ iw, ih, bars, tones }), iw, ih, format));
     let ocr = ocrLine(72, 740, `Page ${k + 1}. The court finds as follows.`);
     for (let y = 300; y > 80; y -= 14) ocr += ocrLine(72, y, 'The parties agree that the motion was filed on time and served.');
     bars.forEach((b, i) => {

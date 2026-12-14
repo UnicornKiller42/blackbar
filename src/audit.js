@@ -262,6 +262,21 @@ const BAR_LIGHT = 0.6; // a cell this light or lighter is paper, not toner
 const BAR_HOLES = 0.03; // most share of a bar that may be light cells it encloses
 const BAR_HOLE_PT = 5; // pt: an enclosed light patch this long is a letter, not a speck
 const BAR_TRIM = 0.05; // share of cells a box may leave out at each end (ragged edges)
+// Grey bars (flat fills between black and the paper's tone):
+const GREY_PAPER = 0.9; // the paper's tone is this percentile of cell tones
+const GREY_GAP = 0.2; // a grey cell is at least this much darker than the paper
+const GREY_JOIN = 0.06; // neighbouring cells this close in tone belong to one fill
+const GREY_FLAT = 0.05; // most standard deviation of the pixels in a fill
+const GREY_HOLE = 0.15; // an enclosed cell this far off the fill's tone is a hole
+const GREY_RING = 0.6; // least share of paper in a ring around a fill...
+const GREY_RING_PT = [2, 5]; // ...this far (pt) out from its box
+const GREY_SHORT = 8; // pt, shortest side of a grey bar (a thin rule blurred by JPEG is grey too)
+const GREY_LONG = 24; // pt, longest side of a grey bar (a letter or two printed as flat grey is not one)
+// White-out (words in the OCR layer over blank paper):
+const WHITE_INK = 0.1; // a pixel this much darker than the paper is ink
+const WHITE_PAD = 0.3; // blank margin needed around a word, as a share of its height
+const WHITE_WORDS = 2; // fewest real words over blank paper to report
+const WHITE_SHARE = 0.25; // most share of a page's OCR words that may be over blank paper
 
 // Luminance at pixel (x, y) of pdf.js image data, or null if unreadable.
 function lumReader(img) {
@@ -278,8 +293,52 @@ function lumReader(img) {
   };
 }
 
-// Black bars painted into a scan, as page boxes: { bars }. null if the image
-// is not a scan (under SCAN_PAGE of the page, mostly dark, or unreadable).
+// The cell grid of a scan (see scanOf): cells s x s pixels, step apart
+// samples in each. Returns { dark, light, tone, hist, darkCells }: which
+// cells are dark (below DARK) or light (BAR_LIGHT or lighter), each cell's
+// mean tone (0..255), a histogram of the tones, and how many cells are dark.
+// Kept apart from scanOf so this loop, which reads every sampled pixel, is
+// compiled on its own.
+function sampleCells(img, lum, s, step, gw, gh) {
+  const { width: w, height: h, kind, data } = img;
+  const ch = kind === 2 ? 3 : 4; // bytes a pixel for kinds 2 and 3
+  const scale = kind === 1 ? 1 : 1 / 255;
+  const n = gw * gh;
+  const dark = new Uint8Array(n);
+  const light = new Uint8Array(n);
+  const tone = new Uint8Array(n);
+  const hist = new Uint32Array(256);
+  let darkCells = 0;
+  for (let cy = 0; cy < gh; cy++) {
+    for (let cx = 0; cx < gw; cx++) {
+      let sum = 0, cnt = 0;
+      const xa = cx * s, xb = Math.min(w, (cx + 1) * s);
+      for (let y = cy * s; y < Math.min(h, (cy + 1) * s); y += step) {
+        if (kind === 1) {
+          for (let x = xa; x < xb; x += step) sum += lum(x, y), cnt++;
+        } else {
+          // lumReader inlined: this loop reads every scan pixel sampled.
+          for (let x = xa, o = (y * w + xa) * ch; x < xb; x += step, o += step * ch) {
+            sum += 0.2126 * data[o] + 0.7152 * data[o + 1] + 0.0722 * data[o + 2];
+            cnt++;
+          }
+        }
+      }
+      if (!cnt) continue;
+      const i = cy * gw + cx;
+      const mean = (sum / cnt) * scale;
+      hist[(tone[i] = (mean * 255 + 0.5) | 0)]++;
+      if (mean < DARK) dark[i] = 1, darkCells++;
+      else if (mean >= BAR_LIGHT) light[i] = 1;
+    }
+  }
+  return { dark, light, tone, hist, darkCells };
+}
+
+// Black and grey bars painted into a scan, as page boxes, and OCR words over
+// blank paper in it (model: the page model, for its OCR layer). null if the
+// image is not a scan (under SCAN_PAGE of the page, mostly dark, or
+// unreadable).
 // The image is cut into a grid of cells (one per pixel for small images, at
 // most SCAN_GRID on the long side); a cell is dark when the mean luminance
 // of the pixels sampled in it is below DARK, so JPEG noise and stray light
@@ -303,42 +362,43 @@ function lumReader(img) {
 //   or a few specks of dust (JPEG noise is darker than BAR_LIGHT). Light
 //   paper in the corners of a tilted bar's bounding box touches the edge,
 //   so it is not a hole.
-function scanOf(img, im, view) {
+// Grey bars are found the same way on regions of grey cells: cells at least
+// GREY_GAP darker than the paper (the GREY_PAPER percentile of cell tones)
+// but not dark, whose own samples are flat, joined to neighbours within
+// GREY_JOIN in tone, so a fill of one tone stays one region. On top of the
+// solidity and tilt rules, a grey bar must be:
+// - at least GREY_SHORT x GREY_LONG pt: a thin rule smeared by JPEG, or a
+//   letter or two printed as a flat grey blob, is smaller;
+// - a flat fill: all its sampled pixels within GREY_FLAT standard
+//   deviation. Photos, halftone dots and text are far rougher;
+// - on paper: on GREY_RING of a ring GREY_RING_PT out from its box, cells
+//   are smooth and lighter than the fill. A smooth patch of a photo, or the
+//   in-between grey edge of a black bar, has darker or rough surroundings;
+// - free of letters: cells off its tone by GREY_HOLE or more that it
+//   encloses are holes on the BAR_HOLES and BAR_HOLE_PT rules, so a shaded
+//   table header with text in it is no bar.
+// Returns { bars, grey, blank }: grey[k] says whether bars[k] is grey, and
+// blank lists the OCR words over blank paper (see blankWords).
+function scanOf(img, im, view, model) {
   if (coverage(view, im.box) < SCAN_PAGE) return null;
   const lum = lumReader(img);
   if (!lum) return null;
-  const { width: w, height: h, kind, data } = img;
-  const ch = kind === 2 ? 3 : 4; // bytes a pixel for kinds 2 and 3
-  const scale = kind === 1 ? 1 : 1 / 255;
+  const { width: w, height: h } = img;
   const s = Math.max(1, Math.ceil(Math.max(w, h) / SCAN_GRID));
   const gw = Math.ceil(w / s), gh = Math.ceil(h / s);
   const step = Math.max(1, Math.floor(s / 2)); // up to 4 samples a cell
   const n = gw * gh;
-  const dark = new Uint8Array(n);
-  const light = new Uint8Array(n);
-  let darkCells = 0;
-  for (let cy = 0; cy < gh; cy++) {
-    for (let cx = 0; cx < gw; cx++) {
-      let sum = 0, cnt = 0;
-      const xa = cx * s, xb = Math.min(w, (cx + 1) * s);
-      for (let y = cy * s; y < Math.min(h, (cy + 1) * s); y += step) {
-        if (kind === 1) {
-          for (let x = xa; x < xb; x += step) sum += lum(x, y), cnt++;
-        } else {
-          // lumReader inlined: this loop reads every scan pixel sampled.
-          for (let x = xa, o = (y * w + xa) * ch; x < xb; x += step, o += step * ch) {
-            sum += 0.2126 * data[o] + 0.7152 * data[o + 1] + 0.0722 * data[o + 2];
-            cnt++;
-          }
-        }
-      }
-      if (!cnt) continue;
-      const mean = (sum / cnt) * scale;
-      if (mean < DARK) dark[cy * gw + cx] = 1, darkCells++;
-      else if (mean >= BAR_LIGHT) light[cy * gw + cx] = 1;
+  const { dark, light, tone, hist, darkCells } = sampleCells(img, lum, s, step, gw, gh);
+  if (darkCells > SCAN_DARK * n) return null;
+  // The paper's tone: a high percentile of the cells' tones.
+  let paper = 255;
+  for (let t = 0, acc = 0; t < 256; t++) {
+    acc += hist[t];
+    if (acc >= GREY_PAPER * n) {
+      paper = t;
+      break;
     }
   }
-  if (darkCells > SCAN_DARK * n) return null;
   const m = im.ctm;
   // Page box of cells [x0, x1) x [y0, y1); rows count from the top.
   const pageBox = (x0, y0, x1, y1) => {
@@ -386,13 +446,122 @@ function scanOf(img, im, view) {
     // barBox's box is never much bigger than the bounding box: rule out early.
     if (Math.min(bw, bh) < BAR_SHORT || Math.max(bw, bh) < BAR_LONG) continue;
     if (!barBox(cells, count, gw, [ax, ay, bx, by], cellArea, us, vs, sorted)) continue;
-    const [holes, patch] = enclosedLight(id, x0, y0, x1, y1, gw, label, light, outside, stack);
+    const [holes, patch] = enclosedLight(id, x0, y0, x1, y1, gw, label, (i) => light[i], outside, stack);
     if (holes > BAR_HOLES * count || Math.max(patch[0] * Math.hypot(ax, ay), patch[1] * Math.hypot(bx, by)) >= BAR_HOLE_PT) continue;
-    bars.push(box);
+    bars.push({ box, grey: false });
+  }
+  if (paper >= 0.5 * 255) {
+    const grid = { w, h, s, step, gw, gh, n, lum, tone, dark, paper, pageBox, cell: [ax, ay, bx, by], cellArea };
+    const scratch = { grey: light, label, outside, stack, cells, us, vs, sorted };
+    for (const box of greyBars(grid, scratch, region)) bars.push({ box, grey: true });
   }
   // Top to bottom, then left to right, as the page reads.
-  bars.sort((a, b) => b[3] - a[3] || a[0] - b[0]);
-  return { bars };
+  bars.sort((a, b) => b.box[3] - a.box[3] || a.box[0] - b.box[0]);
+  const blank = blankWords(img, im, model, paper / 255, { tone, s, gw });
+  return { bars: bars.map((b) => b.box), grey: bars.map((b) => b.grey), blank };
+}
+
+// Grey bars in a scan, as page boxes (see scanOf). grid: the cell grid
+// scanOf built and what it knows about it; scratch: its scratch arrays
+// (grey takes the place of light, which black bars no longer need); region:
+// the last region number used for black bars.
+function greyBars({ w, h, s, step, gw, gh, n, lum, tone, dark, paper, pageBox, cell, cellArea }, { grey, label, outside, stack, cells, us, vs, sorted }, region) {
+  const [ax, ay, bx, by] = cell;
+  const found = [];
+  // Variance of cell i's samples, in levels squared: only grey cells and the
+  // cells around them need it, so it is read again from the pixels then.
+  let spread = null; // variance of each cell's samples + 1 (0: not read yet)
+  const spreadOf = (i) => {
+    spread ??= new Float32Array(n);
+    if (spread[i]) return spread[i] - 1;
+    const cx = i % gw, cy = (i / gw) | 0;
+    const xa = cx * s, xb = Math.min(w, (cx + 1) * s);
+    let sum = 0, sq = 0, cnt = 0;
+    for (let y = cy * s; y < Math.min(h, (cy + 1) * s); y += step) {
+      for (let x = xa; x < xb; x += step) {
+        const v = lum(x, y) * 255;
+        sum += v, sq += v * v, cnt++;
+      }
+    }
+    const mean = cnt ? sum / cnt : 0;
+    const v = cnt ? Math.max(0, sq / cnt - mean * mean) : 0;
+    spread[i] = v + 1;
+    return v;
+  };
+  // The same rules as black bars, on regions of flat grey cells of one tone.
+  const greyHi = paper - GREY_GAP * 255, greyLo = DARK * 255;
+  const join = GREY_JOIN * 255, flat = GREY_FLAT * 255;
+  const smooth = (2 * flat) ** 2; // most variance of a flat cell's samples
+  // The ring is GREY_RING_PT[0] to [1] pt out from a fill's box (in cells):
+  // past the mixed cells along its edge, before the next line of text.
+  const cellPt = Math.min(Math.hypot(ax, ay), Math.hypot(bx, by));
+  const r0 = Math.max(1, Math.round(GREY_RING_PT[0] / cellPt));
+  const r1 = Math.max(r0 + 1, Math.round(GREY_RING_PT[1] / cellPt));
+  let greyCells = 0;
+  for (let i = 0; i < n; i++) {
+    const t = tone[i];
+    grey[i] = !dark[i] && t >= greyLo && t <= greyHi && spreadOf(i) <= smooth ? 1 : 0;
+    greyCells += grey[i];
+  }
+  for (let start = 0; greyCells && start < n; start++) {
+    if (!grey[start] || label[start]) continue;
+    const id = ++region;
+    let top = 0, count = 0;
+    let x0 = gw, y0 = gh, x1 = -1, y1 = -1;
+    stack[top++] = start;
+    label[start] = id;
+    while (top) {
+      const i = stack[--top];
+      const x = i % gw, y = (i / gw) | 0;
+      cells[count++] = i;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+      // Neighbours join when grey, unlabelled and within join in tone.
+      const lo = tone[i] - join, hi = tone[i] + join;
+      let j = i - 1;
+      if (x > 0 && grey[j] && !label[j] && tone[j] >= lo && tone[j] <= hi) label[j] = id, (stack[top++] = j);
+      j = i + 1;
+      if (x < gw - 1 && grey[j] && !label[j] && tone[j] >= lo && tone[j] <= hi) label[j] = id, (stack[top++] = j);
+      j = i - gw;
+      if (y > 0 && grey[j] && !label[j] && tone[j] >= lo && tone[j] <= hi) label[j] = id, (stack[top++] = j);
+      j = i + gw;
+      if (y < gh - 1 && grey[j] && !label[j] && tone[j] >= lo && tone[j] <= hi) label[j] = id, (stack[top++] = j);
+    }
+    if (count < 4) continue;
+    const boxCells = (x1 - x0 + 1) * (y1 - y0 + 1);
+    if (boxCells > BAR_MAX * n) continue;
+    const box = pageBox(x0, y0, x1 + 1, y1 + 1);
+    const bw = box[2] - box[0], bh = box[3] - box[1];
+    if (Math.min(bw, bh) < GREY_SHORT || Math.max(bw, bh) < GREY_LONG) continue;
+    // Flat: the spread of all its samples, between cells and inside them.
+    let st = 0, stt = 0, rr = 0;
+    for (let k = 0; k < count; k++) {
+      const i = cells[k];
+      st += tone[i], stt += tone[i] * tone[i], rr += spreadOf(i);
+    }
+    const mt = st / count;
+    if (Math.sqrt(Math.max(0, stt / count - mt * mt) + rr / count) > flat) continue;
+    if (!barBox(cells, count, gw, [ax, ay, bx, by], cellArea, us, vs, sorted)) continue;
+    // Paper all round it: not a patch of a photo or the grey edge of a black shape.
+    let ring = 0, paperish = 0;
+    const pale = mt + join;
+    for (let y = Math.max(0, y0 - r1); y <= Math.min(gh - 1, y1 + r1); y++) {
+      for (let x = Math.max(0, x0 - r1); x <= Math.min(gw - 1, x1 + r1); x++) {
+        if (x >= x0 - r0 && x <= x1 + r0 && y >= y0 - r0 && y <= y1 + r0) continue;
+        ring++;
+        const i = y * gw + x;
+        if (tone[i] >= pale && spreadOf(i) <= smooth) paperish++;
+      }
+    }
+    if (!ring || paperish < GREY_RING * ring) continue;
+    const off = GREY_HOLE * 255;
+    const [holes, patch] = enclosedLight(id, x0, y0, x1, y1, gw, label, (i) => Math.abs(tone[i] - mt) > off, outside, stack);
+    if (holes > BAR_HOLES * count || Math.max(patch[0] * Math.hypot(ax, ay), patch[1] * Math.hypot(bx, by)) >= BAR_HOLE_PT) continue;
+    found.push(box);
+  }
+  return found;
 }
 
 // Whether a region is bar-shaped. cells: its first count cell indices in a
@@ -446,13 +615,14 @@ function barBox(cells, count, gw, [ax, ay, bx, by], cellArea, us, vs, sorted) {
   return inside * cellArea >= BAR_SOLID * len * wid;
 }
 
-// Light cells inside region id's bounding box [x0, x1] x [y0, y1] (grid gw
-// wide) that the region encloses: light that cannot reach the edge of the
-// box without crossing one of its cells. Returns [holes, [w, h]]: how many
+// Hole cells (isHole(i): light ones for a black bar, ones off the fill's
+// tone for a grey bar) inside region id's bounding box [x0, x1] x [y0, y1]
+// (grid gw wide) that the region encloses: holes that cannot reach the edge
+// of the box without crossing one of its cells. Returns [holes, [w, h]]: how many
 // of them are at least 2 cells in from the box's edge, and the most cells
 // any patch of connected ones spans across and down. outside and stack are scratch
 // space; outside marks cells id (reached from the edge) and -id (a patch).
-function enclosedLight(id, x0, y0, x1, y1, gw, label, light, outside, stack) {
+function enclosedLight(id, x0, y0, x1, y1, gw, label, isHole, outside, stack) {
   let top = 0;
   const push = (i) => {
     if (label[i] !== id && outside[i] !== id) outside[i] = id, (stack[top++] = i);
@@ -468,7 +638,7 @@ function enclosedLight(id, x0, y0, x1, y1, gw, label, light, outside, stack) {
     if (y < y1) push(i + gw);
   }
   let holes = 0, pw = 0, ph = 0;
-  const hole = (i) => light[i] && label[i] !== id && outside[i] !== id && outside[i] !== -id;
+  const hole = (i) => isHole(i) && label[i] !== id && outside[i] !== id && outside[i] !== -id;
   for (let y = y0 + 1; y < y1; y++) {
     for (let x = x0 + 1; x < x1; x++) {
       const start = y * gw + x;
@@ -494,6 +664,107 @@ function enclosedLight(id, x0, y0, x1, y1, gw, label, light, outside, stack) {
     }
   }
   return [holes, [pw, ph]];
+}
+
+// OCR words over blank paper in a scan: a sign the image was edited after
+// text recognition ran (white-out, an eraser tool, a pasted white patch).
+// The OCR layer is the text drawn before the scan or invisible on top of it,
+// as in checkScan. It is split into words at spaces; a word counts when it
+// holds a real word (wordsIn) and every pixel in its box, grown on every
+// side by WHITE_PAD of its height, is within WHITE_INK of the paper's tone
+// or lighter: no ink at all, so OCR misaligned by a few points over printed
+// text never counts. Reported only with WHITE_WORDS or more such words, and
+// only when at most WHITE_SHARE of the page's OCR words look blank on the
+// cell grid (grid: scanOf's cell tones; checked before the pixels, so it is quick): a
+// layer mostly over blank paper does not line up with the image at all.
+// Returns [{ box, text }] (consecutive words of a line joined), or null.
+function blankWords(img, im, model, paper, grid) {
+  const lum = lumReader(img);
+  const m = im.ctm;
+  const det = m ? m[0] * m[3] - m[1] * m[2] : 0;
+  if (!lum || !det) return null;
+  const { width: w, height: h } = img;
+  const words = [];
+  let total = 0;
+  for (const run of model.runs) {
+    if (run.ocHidden || run.annot || !overlaps(run.box, im.box)) continue;
+    if (!(run.idx < im.idx || run.mode % 4 === 3 || !(run.alpha > 0))) continue;
+    let cur = [];
+    const flush = () => {
+      const text = cur.length ? textOf(cur) : '';
+      const n = text ? wordsIn(text).length : 0;
+      if (n) words.push({ glyphs: cur, text, n, run: run.idx }), (total += n);
+      cur = [];
+    };
+    for (const gi of run.glyphs) {
+      const g = model.glyphs[gi];
+      if (g.space) flush();
+      else cur.push(g);
+    }
+    flush();
+  }
+  if (total < WHITE_WORDS) return null;
+  const ink = paper - WHITE_INK;
+  // Pixel box [xa, ya, xb, yb] (inclusive) of page box b, or null if b
+  // reaches off the image.
+  const pixelBox = ([x0, y0, x1, y1]) => {
+    let pa = Infinity, pb = -Infinity, qa = Infinity, qb = -Infinity;
+    for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) {
+      const dx = x - m[4], dy = y - m[5];
+      const u = (m[3] * dx - m[2] * dy) / det, v = (m[0] * dy - m[1] * dx) / det;
+      if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+      const px = u * w, py = (1 - v) * h;
+      pa = Math.min(pa, px), pb = Math.max(pb, px), qa = Math.min(qa, py), qb = Math.max(qb, py);
+    }
+    return [Math.floor(pa), Math.floor(qa), Math.min(w - 1, Math.ceil(pb)), Math.min(h - 1, Math.ceil(qb))];
+  };
+  // First on the cell grid (a cell's mean is darker than ink only if some
+  // pixel in it is): words that may be over blank paper.
+  const { tone, s, gw } = grid;
+  const inkLevel = ink * 255;
+  const maybe = [];
+  let count = 0;
+  for (const [k, wd] of words.entries()) {
+    const box = wd.glyphs.reduce((b, g) => union(b, g.box), null);
+    const pad = WHITE_PAD * Math.min(box[2] - box[0], box[3] - box[1]);
+    const px = pixelBox([box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad]);
+    if (!px) continue;
+    let clear = true;
+    for (let cy = (px[1] / s) | 0; clear && cy <= (px[3] / s) | 0; cy++) {
+      for (let cx = (px[0] / s) | 0; cx <= (px[2] / s) | 0; cx++) {
+        if (tone[cy * gw + cx] < inkLevel) {
+          clear = false;
+          break;
+        }
+      }
+    }
+    if (!clear) continue;
+    maybe.push({ k, wd, box, px });
+    // A layer mostly over blank paper does not line up with the image.
+    if ((count += wd.n) > WHITE_SHARE * total) return null;
+  }
+  if (count < WHITE_WORDS) return null;
+  // Then pixel by pixel.
+  const found = [];
+  count = 0;
+  for (const { k, wd, box, px } of maybe) {
+    let clear = true;
+    for (let y = px[1]; clear && y <= px[3]; y++) {
+      for (let x = px[0]; x <= px[2]; x++) {
+        if (lum(x, y) < ink) {
+          clear = false;
+          break;
+        }
+      }
+    }
+    if (!clear) continue;
+    count += wd.n;
+    const last = found[found.length - 1];
+    if (last && last.k === k - 1 && last.run === wd.run) last.box = union(last.box, box), (last.text += ` ${wd.text}`), (last.k = k);
+    else found.push({ box, text: wd.text, run: wd.run, k });
+  }
+  if (count < WHITE_WORDS) return null;
+  return found.map(({ box, text }) => ({ box, text }));
 }
 
 // Words in OCR text under a bar. OCR run over a black bar, or over the edges
@@ -557,7 +828,7 @@ async function readPage(pdfjs, page, n, ocConfig) {
       const img = await imagePixels(page, im);
       im.pixels = pixelStats(img);
       if (im.pixels?.transparent) im.clear = clearGlyphs(model, im, img);
-      else if (pageSized && im.alpha >= 0.99 && !im.smask) im.scan = scanOf(img, im, view);
+      else if (pageSized && im.alpha >= 0.99 && !im.smask) im.scan = scanOf(img, im, view, model);
     }
     im.inline = null;
   }
@@ -692,23 +963,44 @@ function checkUnderBox(p, out) {
   return coveredGlyphs;
 }
 
-// ---- black bars painted into a scan
+// ---- black and grey bars painted into a scan, and white-out
 
 const SCAN_FIX =
   'Run text recognition again on the redacted scan, or remove the text layer, so it only holds what is visible. Then save as a new file.';
 
-// OCR words under the black bars of each scan on page p (see scanOf). The
-// OCR layer is the text drawn before the scan (under it) or invisible on top
-// of it; visible text on top of a bar can be seen anyway. A glyph counts as
-// under a bar on the same rule as under a box: more than half of it inside.
-// A bar with real words under it is a leak: the text was recognised before
-// the bar was painted in. Bars with only OCR noise under them are listed
-// together as a warning. Bars with no text under them are not reported.
-// Glyphs found under a bar are added to coveredGlyphs.
+// "black bar", "grey bar" or "bar" for bars whose grey flags are greys.
+const barWord = (greys) => (greys.every((g) => !g) ? 'black bar' : greys.every(Boolean) ? 'grey bar' : 'bar');
+
+// OCR words under the black and grey bars of each scan on page p (see
+// scanOf). The OCR layer is the text drawn before the scan (under it) or
+// invisible on top of it; visible text on top of a bar can be seen anyway. A
+// glyph counts as under a bar on the same rule as under a box: more than
+// half of it inside. A bar with real words under it is a leak: the text was
+// recognised before the bar was painted in. Bars with only OCR noise under
+// them are listed together as a warning. Bars with no text under them are
+// not reported. Glyphs found under a bar are added to coveredGlyphs. OCR
+// words over blank paper (see blankWords) are a leak too.
 function checkScan(p, out, coveredGlyphs) {
   for (const im of p.images) {
-    const bars = im.scan?.bars;
-    if (!bars?.length || im.annot || im.ocHidden) continue;
+    if (!im.scan || im.annot || im.ocHidden) continue;
+    const blank = im.scan.blank;
+    if (blank?.length) {
+      const n = blank.reduce((k, x) => k + wordsIn(x.text).length, 0);
+      out.push({
+        check: 'under-box',
+        severity: 'leak',
+        page: p.n,
+        rect: round2(blank.reduce((b, x) => union(b, x.box), null)),
+        rects: blank.map((x) => round2(x.box)),
+        title: `Words in the text layer over a blank area of the scan on page ${p.n}`,
+        detail: `This page is a scanned image with an OCR layer, the invisible text added so the page can be searched. The layer holds ${plural(n, 'readable word')} where the scan shows blank paper, with no ink at all. Text recognition read them before they were removed from the image, most likely with white-out or an eraser tool, so the words are still in the file. ${IN_FILE}`,
+        fix: SCAN_FIX,
+        recovered: blank.map((x) => x.text).join('\n'),
+      });
+    }
+    const bars = im.scan.bars;
+    if (!bars.length) continue;
+    const greys = im.scan.grey || bars.map(() => false);
     const under = bars.map(() => []); // per bar: per run, its glyphs
     for (const run of p.runs) {
       if (run.ocHidden || run.annot || !overlaps(run.box, im.box)) continue;
@@ -726,33 +1018,36 @@ function checkScan(p, out, coveredGlyphs) {
       }
       for (const [k, list] of got) under[k].push(list);
     }
+    im.scan.hit = under.map((u) => u.length > 0);
     const noise = [];
     bars.forEach((bar, k) => {
       const text = under[k].map(textOf).filter(Boolean).join(' ');
       if (!text) return;
       const words = wordsIn(text);
-      if (!words.length) return void noise.push({ bar, text });
+      if (!words.length) return void noise.push({ bar, text, grey: greys[k] });
+      const kind = barWord([greys[k]]);
       out.push({
         check: 'under-box',
         severity: 'leak',
         page: p.n,
         rect: round2(bar),
-        title: `Words under a black bar in a scanned page on page ${p.n}`,
-        detail: `This page is a scanned image, and the black bar is painted into it. The text under the bar comes from the page's OCR layer, the invisible text added so the page can be searched, and it holds ${plural(words.length, 'readable word')}. Text recognition ran before the bar was painted in, so the words are still in the file. ${IN_FILE}`,
+        title: `Words under a ${kind} in a scanned page on page ${p.n}`,
+        detail: `This page is a scanned image, and the ${kind} is painted into it. The text under the bar comes from the page's OCR layer, the invisible text added so the page can be searched, and it holds ${plural(words.length, 'readable word')}. Text recognition ran before the bar was painted in, so the words are still in the file. ${IN_FILE}`,
         fix: SCAN_FIX,
         recovered: text,
       });
     });
     if (!noise.length) continue;
     const n = noise.length;
+    const kind = barWord(noise.map((x) => x.grey));
     out.push({
       check: 'under-box',
       severity: 'warn',
       page: p.n,
       rect: round2(noise[0].bar),
       rects: noise.map((x) => round2(x.bar)),
-      title: `Scanned page: nothing readable under ${plural(n, 'black bar')} on page ${p.n}`,
-      detail: `This page is a scanned image with black bars painted into it. The text under ${n === 1 ? 'the bar' : 'these bars'} comes from the page's OCR layer, and it is only stray characters, no words: text recognition most likely read the ${n === 1 ? 'bar' : 'bars'} themselves. Nothing readable is left, but the OCR layer is still in the file.`,
+      title: `Scanned page: nothing readable under ${plural(n, kind)} on page ${p.n}`,
+      detail: `This page is a scanned image with ${kind}s painted into it. The text under ${n === 1 ? 'the bar' : 'these bars'} comes from the page's OCR layer, and it is only stray characters, no words: text recognition most likely read the ${n === 1 ? 'bar' : 'bars'} themselves. Nothing readable is left, but the OCR layer is still in the file.`,
       fix: `Check the recovered characters. If any of them give something away, ${SCAN_FIX.charAt(0).toLowerCase()}${SCAN_FIX.slice(1)}`,
       recovered: noise.map((x) => x.text).join('\n'),
     });
@@ -1121,7 +1416,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     return neighbours.some((q) => shownLines(q).has(text));
   };
   const groups = new Map(); // category -> { runs, box }
-  let scanned = false; // OCR over a scan whose pixels were read, with no black bars found
+  let scanned = false; // OCR over a scan whose pixels were read, with no black or grey bars found
   let nearRects = null, nearShapes = null; // built on first use
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
@@ -1145,8 +1440,10 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     if (mode === 3 || mode === 7) {
       const [cx, cy] = center(run.box);
       const under = p.images.filter((im) => contains(im.box, cx, cy));
-      // OCR over a scan with black bars: the bars were checked (checkScan).
-      if (under.some((im) => im.scan?.bars.length)) continue;
+      // OCR over a scan with black bars, or grey bars with text under them:
+      // the bars were checked (checkScan). A grey fill with no text under
+      // it may well be an empty shaded table cell, so the warning stays.
+      if (under.some((im) => im.scan?.bars.some((b, k) => !im.scan.grey[k] || im.scan.hit?.[k]))) continue;
       if (under.some((im) => im.scan)) scanned = true;
       add(under.length ? 'ocr' : 'invisible', run);
       continue;
@@ -1228,7 +1525,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
         page: p.n,
         rect: round2(gr.box),
         title: `Invisible OCR text over a scanned image on page ${p.n}`,
-        detail: `This page is a scanned image with ${plural(gr.lines.length, 'line')} of invisible text on top, which scanners add so the page can be searched. That is normal, but the text layer holds every word that was readable when it was scanned, including anything blacked out afterwards.${scanned ? ' blackbar found no black bars painted into the scan, but it cannot spot other marks, such as grey bars or white-out.' : ''}`,
+        detail: `This page is a scanned image with ${plural(gr.lines.length, 'line')} of invisible text on top, which scanners add so the page can be searched. That is normal, but the text layer holds every word that was readable when it was scanned, including anything blacked out afterwards.${scanned ? ' blackbar found no black bars painted into the scan and no grey bars over its text. It cannot spot other marks, such as blurring, and finds white-out only where the text layer still holds words over blank paper.' : ''}`,
         fix: 'Check the recovered text for anything you redacted. If it is there, redact with a tool that also removes the text layer, or scan the redacted paper again.',
         recovered: gr.lines.join('\n'),
       });
