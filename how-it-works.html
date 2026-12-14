@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="How redactions in PDFs leak, what each of blackbar's seven checks looks for, and how to fix each leak properly.">
+<meta name="theme-color" content="#fbfaf7">
+<title>How redactions leak · blackbar</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="doc.css">
+</head>
+<body class="doc">
+<header class="topbar">
+  <a class="wordmark" href="index.html">blackbar</a>
+  <span class="filename">How redactions leak</span>
+  <span class="topbar-spacer"></span>
+  <a class="btn btn-primary" href="index.html">Check a PDF</a>
+</header>
+
+<main class="doc-main">
+<article class="article">
+
+<header class="article-head">
+  <p class="label">Explainer</p>
+  <h1>How redactions leak</h1>
+  <p class="lede">A black box on a PDF page hides words from the eye, not from the file. This page explains why, walks through the seven ways blackbar checks for leftover text, and says how to fix each one properly. It is written for the person who has to publish the document, not for PDF engineers.</p>
+</header>
+
+<nav class="toc" aria-labelledby="toc-title">
+  <p class="label" id="toc-title">On this page</p>
+  <ol>
+    <li><a href="#page">What a PDF page really is</a></li>
+    <li><a href="#under-box">Text under boxes</a></li>
+    <li><a href="#unapplied">Unapplied redactions</a></li>
+    <li><a href="#revisions">Earlier versions</a></li>
+    <li><a href="#hidden">Hidden text</a></li>
+    <li><a href="#metadata">Metadata</a></li>
+    <li><a href="#attachments">Attachments</a></li>
+    <li><a href="#widths">Box widths</a></li>
+    <li><a href="#limits">What blackbar can't check</a></li>
+    <li><a href="#workflow">A safe-ish workflow</a></li>
+  </ol>
+</nav>
+
+<section id="page" aria-labelledby="page-title">
+  <h2 id="page-title">What a PDF page really is</h2>
+  <p>A PDF page is not a picture. It is a short list of drawing instructions that the reader app follows from top to bottom: "set this font, write these letters here", "fill a rectangle there in black". Each instruction draws on top of what came before, like layers of paint.</p>
+  <p>The important consequence is that <strong>text and boxes are separate things</strong>. When someone draws a black rectangle over a name, the page now says "write the name" and then "draw a black box on top". Both instructions are still in the file. The screen shows the box, but copy, search, text-to-speech, screen readers and any program that reads the text get the name.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 150" role="img" aria-labelledby="fig-layers">
+      <title id="fig-layers">A page shown as three separate layers: the blank page, a layer of text lines, and a layer with one black box.</title>
+      <rect class="d-page" x="20" y="40" width="110" height="96"/>
+      <rect class="d-page d-sheet" x="95" y="24" width="110" height="96"/>
+      <g class="d-text">
+        <rect x="107" y="40" width="80" height="5"/>
+        <rect x="107" y="54" width="86" height="5"/>
+        <rect x="107" y="68" width="62" height="5"/>
+        <rect x="107" y="82" width="78" height="5"/>
+      </g>
+      <rect class="d-page d-sheet" x="170" y="8" width="110" height="96"/>
+      <rect class="d-box" x="200" y="49" width="44" height="9"/>
+      <text class="d-label" x="20" y="148">page</text>
+      <text class="d-label" x="95" y="132">text</text>
+      <text class="d-label" x="170" y="116">box, drawn last</text>
+    </svg>
+    <figcaption>The reader app paints these layers in order. The box covers the text on screen, but the text layer is still complete underneath.</figcaption>
+  </figure>
+  <p>A real redaction removes the words from the text layer (and anything else that shows them) and then, usually, draws the box as a marker. blackbar reads the file the way a program would, not the way a person looks at it, and reports anything a program can still get out.</p>
+</section>
+
+<section id="under-box" class="check-section" aria-labelledby="under-box-title">
+  <p class="label">Check 1 · Leak</p>
+  <h2 id="under-box-title">Text under boxes</h2>
+  <h3>The leak</h3>
+  <p>The most common failure: a black rectangle was drawn over the text, and nothing was removed. It happens when the box comes from a shape tool, a highlighter set to black, or a box added in a word processor before the PDF was made. Anyone can drag across the box, copy, and paste the words into an email.</p>
+  <p>Variations of the same mistake: a box that is slightly see-through, so the words show faintly on screen, and black text printed on a black box, which looks the same as a redaction.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 130" role="img" aria-labelledby="fig-under">
+      <title id="fig-under">Left: a page where a black box covers part of a line. Right: the same page as the file stores it, where the full line runs through the box outline.</title>
+      <rect class="d-page" x="20" y="10" width="120" height="104"/>
+      <g class="d-text">
+        <rect x="32" y="26" width="92" height="5"/>
+        <rect x="32" y="42" width="30" height="5"/>
+        <rect x="96" y="42" width="28" height="5"/>
+        <rect x="32" y="58" width="80" height="5"/>
+        <rect x="32" y="74" width="88" height="5"/>
+      </g>
+      <rect class="d-box" x="64" y="38" width="30" height="13"/>
+      <rect class="d-page" x="180" y="10" width="120" height="104"/>
+      <g class="d-text">
+        <rect x="192" y="26" width="92" height="5"/>
+        <rect x="192" y="42" width="30" height="5"/>
+        <rect x="256" y="42" width="28" height="5"/>
+        <rect x="192" y="58" width="80" height="5"/>
+        <rect x="192" y="74" width="88" height="5"/>
+      </g>
+      <rect class="d-leaktext" x="224" y="42" width="30" height="5"/>
+      <rect class="d-outline" x="224" y="38" width="30" height="13"/>
+      <text class="d-label" x="20" y="126">what you see</text>
+      <text class="d-label" x="180" y="126">what the file holds</text>
+    </svg>
+    <figcaption>The words under the box are still in the text layer.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>It walks each page's drawing instructions, notes every dark filled rectangle, and compares it with the position of every character. A character that is mostly inside a box drawn after it is reported as a leak, with the number of characters affected. The same goes for text printed in the same colour as the box it sits on, and for dark boxes that are not fully opaque.</p>
+  <h3>How to fix it</h3>
+  <p>Go back to the source and redact with a tool that removes the text, such as Acrobat's Redact, followed by Apply. Then save as a new file and check that file again. Drawing a bigger or blacker box does not help.</p>
+</section>
+
+<section id="unapplied" class="check-section" aria-labelledby="unapplied-title">
+  <p class="label">Check 2 · Leak</p>
+  <h2 id="unapplied-title">Unapplied redactions</h2>
+  <h3>The leak</h3>
+  <p>Proper redaction tools usually work in two steps. First you <em>mark</em> the areas to redact; then you <em>apply</em> the marks, which removes the content for good. A file saved between the two steps contains marks that look like redactions in some viewers, while the text underneath is untouched. Other viewers show the text with only an outline around it.</p>
+  <p>A related case: black comment shapes (a filled square, a thick highlight, a scribble) placed over the text as annotations. Annotations float above the page. They can be hidden, moved or deleted by anyone, and the text below them can be copied straight through.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 130" role="img" aria-labelledby="fig-unapplied">
+      <title id="fig-unapplied">A page with intact text lines. A dashed redaction mark floats above one line, lifted off the page, and has not been applied.</title>
+      <rect class="d-page" x="40" y="22" width="130" height="96"/>
+      <g class="d-text">
+        <rect x="54" y="38" width="100" height="5"/>
+        <rect x="54" y="54" width="30" height="5"/>
+        <rect x="120" y="54" width="34" height="5"/>
+        <rect x="54" y="70" width="90" height="5"/>
+        <rect x="54" y="86" width="96" height="5"/>
+      </g>
+      <rect class="d-leaktext" x="86" y="54" width="32" height="5"/>
+      <line class="d-guide" x1="86" y1="50" x2="196" y2="18"/>
+      <line class="d-guide" x1="118" y1="63" x2="232" y2="31"/>
+      <rect class="d-mark" x="196" y="18" width="36" height="13"/>
+      <text class="d-label" x="196" y="48">redaction mark,</text>
+      <text class="d-label" x="196" y="62">not applied</text>
+      <text class="d-label" x="40" y="128">page text, untouched</text>
+    </svg>
+    <figcaption>A mark or a black annotation sits on top of the page. Until it is applied, the words below it stay in the file.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>It reads every annotation on every page. Each redaction mark that has not been applied is reported: as a leak if there is text under it, and as a warning if there is not (images or drawings there are still untouched). Dark annotations of the shape, highlight, ink, text-box and stamp kinds that sit over text are reported as leaks too.</p>
+  <h3>How to fix it</h3>
+  <p>Apply the redactions (in Acrobat, Redact and then Apply). Delete any black comment shapes and redact that text with the redaction tool instead. Save as a new file and check it again.</p>
+</section>
+
+<section id="revisions" class="check-section" aria-labelledby="revisions-title">
+  <p class="label">Check 3 · Leak</p>
+  <h2 id="revisions-title">Earlier versions</h2>
+  <h3>The leak</h3>
+  <p>To save time, many PDF editors do not rewrite the whole file when you press Save. They add your changes to the end of it. This is called an incremental save. The original version, with the text you redacted, is still in the file before the new part. A reader app shows only the newest version, but anyone who cuts the file at the earlier end-of-file marker can open the old one.</p>
+  <p>This leak can follow a perfectly good redaction. The redaction tool did its job; the way the file was saved undid it.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 140" role="img" aria-labelledby="fig-revisions">
+      <title id="fig-revisions">One file holding two stacked versions. The older version at the back still has the full line; the newer version in front shows a black box where the line was.</title>
+      <rect class="d-file" x="70" y="6" width="180" height="128"/>
+      <rect class="d-page d-sheet" x="92" y="18" width="104" height="86"/>
+      <g class="d-text">
+        <rect x="104" y="32" width="80" height="5"/>
+        <rect x="104" y="46" width="80" height="5"/>
+        <rect x="104" y="60" width="66" height="5"/>
+      </g>
+      <rect class="d-leaktext" x="104" y="46" width="80" height="5"/>
+      <rect class="d-page d-sheet" x="124" y="40" width="104" height="86"/>
+      <g class="d-text">
+        <rect x="136" y="54" width="80" height="5"/>
+        <rect x="136" y="82" width="66" height="5"/>
+        <rect x="136" y="96" width="74" height="5"/>
+      </g>
+      <rect class="d-box" x="136" y="65" width="80" height="11"/>
+      <text class="d-label" x="10" y="30">version 1</text>
+      <text class="d-label" x="10" y="44">(still inside)</text>
+      <text class="d-label" x="256" y="90">version 2</text>
+      <text class="d-label" x="256" y="104">(what you see)</text>
+    </svg>
+    <figcaption>An incremental save puts the new version after the old one, in the same file.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>It looks for every end-of-file marker in the file, opens each earlier version on its own (up to the twelve most recent), and compares its words, page by page, with the current version. Words that were in an earlier version and are gone from the final one are reported as a leak. Saves that only added comments or signatures are recognised and skipped where the file's structure allows it.</p>
+  <h3>How to fix it</h3>
+  <p>Save a clean copy: use Save As to a new file name rather than Save, or a "remove hidden information" or "sanitise" command, which writes the file from scratch. Then check the new file. A new file should show no earlier versions at all.</p>
+</section>
+
+<section id="hidden" class="check-section" aria-labelledby="hidden-title">
+  <p class="label">Check 4 · Leak or warning</p>
+  <h2 id="hidden-title">Hidden text</h2>
+  <h3>The leak</h3>
+  <p>Some text is in the file but drawn so that nobody sees it. It can come from templates, from copy-and-paste, from cropping, or from someone "hiding" text instead of removing it. The common forms are:</p>
+  <ul>
+    <li><strong>White text</strong> on a white page.</li>
+    <li><strong>Invisible text</strong>, set to draw nothing at all.</li>
+    <li><strong>Tiny text</strong>, smaller than 2 points, which looks like a dot.</li>
+    <li><strong>Text outside the page</strong>, often left behind when a page was cropped. Cropping only changes what is shown.</li>
+    <li><strong>Text in a hidden layer.</strong> PDFs can have layers that are switched off; their content is still in the file.</li>
+  </ul>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 130" role="img" aria-labelledby="fig-hidden">
+      <title id="fig-hidden">A page with a white line shown as a dashed outline, a tiny dot of text, and a line running off the right edge of the page.</title>
+      <rect class="d-page" x="40" y="12" width="140" height="104"/>
+      <g class="d-text">
+        <rect x="54" y="28" width="110" height="5"/>
+        <rect x="54" y="60" width="104" height="5"/>
+        <rect x="54" y="92" width="60" height="5"/>
+      </g>
+      <rect class="d-outline" x="54" y="43" width="96" height="7"/>
+      <rect class="d-leaktext" x="134" y="93" width="4" height="2"/>
+      <rect class="d-text-off" x="150" y="76" width="96" height="5"/>
+      <rect class="d-leaktext" x="181" y="76" width="65" height="5"/>
+      <text class="d-label" x="196" y="50">white text</text>
+      <text class="d-label" x="196" y="70">off the page</text>
+      <text class="d-label" x="196" y="104">tiny text</text>
+      <line class="d-guide" x1="152" y1="47" x2="192" y2="47"/>
+      <line class="d-guide" x1="140" y1="94" x2="192" y2="101"/>
+    </svg>
+    <figcaption>None of this shows on screen or on paper, and all of it can be copied or searched.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>For every piece of text it checks the colour, the drawing mode, the size, the position against the page edges, and whether its layer is switched on. Each form above is reported as a leak, because nobody looking at the page could know the text is there.</p>
+  <p>One form is only a warning: invisible text on top of a scanned image. Scanners and OCR software add it on purpose so the page can be searched. It is normal, but it contains every word that was recognised on the scan, including words a box was later drawn over. blackbar shows that text (behind the "Show recovered text" switch) so you can look for anything you meant to redact.</p>
+  <h3>How to fix it</h3>
+  <p>Delete the hidden text, delete the hidden layer, or use a "remove hidden information" command, then save as a new file. For cropped pages, remove the cropped-away content rather than just the crop. For scans whose text layer still holds redacted words, redact with a tool that also removes the text layer, or redact the paper and scan it again.</p>
+</section>
+
+<section id="metadata" class="check-section" aria-labelledby="metadata-title">
+  <p class="label">Check 5 · Warning</p>
+  <h2 id="metadata-title">Metadata</h2>
+  <h3>The leak</h3>
+  <p>Every PDF can carry document properties: author, title, subject, keywords, and the program that made it. They travel with the file and show in any reader under File, Properties. They often name the person or office that wrote the original, or carry the original working title. Many files also hold a second copy of the same fields in a block called XMP, which some tools forget to clear.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 120" role="img" aria-labelledby="fig-metadata">
+      <title id="fig-metadata">A page with a properties card attached to it, listing an author and a title field.</title>
+      <rect class="d-page" x="40" y="10" width="110" height="96"/>
+      <g class="d-text">
+        <rect x="52" y="26" width="84" height="5"/>
+        <rect x="52" y="40" width="30" height="5"/>
+        <rect x="52" y="54" width="76" height="5"/>
+      </g>
+      <rect class="d-box" x="84" y="37" width="40" height="11"/>
+      <rect class="d-card" x="170" y="28" width="120" height="60"/>
+      <text class="d-label" x="180" y="46">Author</text>
+      <rect class="d-leaktext" x="226" y="40" width="54" height="5"/>
+      <text class="d-label" x="180" y="64">Title</text>
+      <rect class="d-leaktext" x="226" y="58" width="44" height="5"/>
+      <text class="d-label" x="180" y="80">Keywords</text>
+      <line class="d-guide" x1="150" y1="58" x2="170" y2="58"/>
+    </svg>
+    <figcaption>The page is redacted; the properties that travel with it are not.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>It reads the document properties and the XMP block. Author, title, subject and keywords are reported whenever they are filled in. The program fields (creator and producer) are reported only when they seem to name a person, such as a user folder, an e-mail address or a "by" credit. This is a warning, not a leak: a title may be harmless. You decide.</p>
+  <h3>How to fix it</h3>
+  <p>Clear the fields in File, Properties, or use a "remove hidden information" command that also strips XMP metadata, then save as a new file.</p>
+</section>
+
+<section id="attachments" class="check-section" aria-labelledby="attachments-title">
+  <p class="label">Check 6 · Warning</p>
+  <h2 id="attachments-title">Attachments</h2>
+  <h3>The leak</h3>
+  <p>A PDF can carry other files inside it: a spreadsheet, an email, the original word-processor document. They can be attached to the whole document or pinned to a page as a small icon. Whatever is inside them is published with the PDF, and none of it was redacted.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 120" role="img" aria-labelledby="fig-attachments">
+      <title id="fig-attachments">A redacted page with a second, smaller file tucked behind it.</title>
+      <rect class="d-page d-sheet" x="150" y="30" width="70" height="80"/>
+      <g class="d-text">
+        <rect x="160" y="44" width="50" height="4"/>
+        <rect x="160" y="56" width="50" height="4"/>
+        <rect x="160" y="68" width="40" height="4"/>
+      </g>
+      <rect class="d-leaktext" x="160" y="56" width="50" height="4"/>
+      <rect class="d-page d-sheet" x="60" y="10" width="110" height="96"/>
+      <g class="d-text">
+        <rect x="72" y="26" width="84" height="5"/>
+        <rect x="72" y="54" width="76" height="5"/>
+        <rect x="72" y="68" width="80" height="5"/>
+      </g>
+      <rect class="d-box" x="72" y="37" width="70" height="11"/>
+      <text class="d-label" x="228" y="70">attached file,</text>
+      <text class="d-label" x="228" y="84">not redacted</text>
+    </svg>
+    <figcaption>An embedded file goes wherever the PDF goes.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>It lists every embedded file, both the ones attached to the document and the ones pinned to a page, with its file name. It does not open or check the attachments themselves, which is why this is a warning: you need to decide whether each one should go out.</p>
+  <h3>How to fix it</h3>
+  <p>If an attachment is not meant to be published, remove it (in Acrobat, from the Attachments panel, or with "remove hidden information"), then save as a new file. If it is meant to go out, redact and check it as a document of its own.</p>
+</section>
+
+<section id="widths" class="check-section" aria-labelledby="widths-title">
+  <p class="label">Check 7 · Warning</p>
+  <h2 id="widths-title">Box widths</h2>
+  <h3>The leak</h3>
+  <p>Even a perfect redaction, with the text truly removed, leaves a box of a certain width. In most fonts, letters have different widths: an "i" is narrow, an "M" is wide. So a box that fits a short surname is narrower than one that fits a long one. If a reader already has a short list of likely names, the width alone can rule some of them out.</p>
+  <p>Research has shown that this goes further than most people expect. In a 2023 paper, Bland, Iyer and Levchenko looked at eleven popular redaction tools and found that the exact positions of the characters, down to horizontal shifts smaller than a pixel, can often still be recovered from the file, even when the text under the box has been removed. Those shifts, in the redacted characters and in the text around them, carry information about the words that were taken out. The authors report that they could use them to recover redacted first and last names in hundreds of real-world redactions. The paper is <a href="https://petsymposium.org/popets/2023/popets-2023-0069.php" rel="noreferrer">Story Beyond the Eye: Glyph Positions Break PDF Text Redaction</a> (Proceedings on Privacy Enhancing Technologies, 2023).</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 110" role="img" aria-labelledby="fig-widths">
+      <title id="fig-widths">A line of text with a black box in it. Below the box, tick marks divide its width into about nine character spaces.</title>
+      <g class="d-text">
+        <rect x="20" y="30" width="80" height="6"/>
+        <rect x="200" y="30" width="100" height="6"/>
+      </g>
+      <rect class="d-box" x="106" y="26" width="88" height="14"/>
+      <g class="d-tick">
+        <line x1="106" y1="52" x2="194" y2="52"/>
+        <line x1="106" y1="48" x2="106" y2="56"/>
+        <line x1="115.8" y1="50" x2="115.8" y2="54"/>
+        <line x1="125.6" y1="50" x2="125.6" y2="54"/>
+        <line x1="135.3" y1="50" x2="135.3" y2="54"/>
+        <line x1="145.1" y1="50" x2="145.1" y2="54"/>
+        <line x1="154.9" y1="50" x2="154.9" y2="54"/>
+        <line x1="164.7" y1="50" x2="164.7" y2="54"/>
+        <line x1="174.4" y1="50" x2="174.4" y2="54"/>
+        <line x1="184.2" y1="50" x2="184.2" y2="54"/>
+        <line x1="194" y1="48" x2="194" y2="56"/>
+      </g>
+      <text class="d-label" x="150" y="74" text-anchor="middle">fits about 9 characters</text>
+    </svg>
+    <figcaption>blackbar measures the box against the average character width on the same line, and says how many characters fit. Nothing more.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>For every dark box with nothing readable underneath, it finds the text on the same line, takes the typical width of one character there, and divides. The result is a warning such as "fits about 9 characters, spaces included".</p>
+  <p>blackbar deliberately stops there. <strong>It never guesses which words were under a box</strong>, and it does not try the kind of recovery described in the paper. Guessing would need a list of candidate names, and the tool would then print a likely name next to your redaction, which is exactly what you are trying to prevent. A character count is enough for you to judge whether the length matters. It also does not read the fine positioning data the paper describes, so a box that blackbar passes can still carry that kind of detail.</p>
+  <h3>How to fix it</h3>
+  <p>If the length could give something away, make every box the same width, or cover the whole line or paragraph. For names that matter a great deal, remember that the surrounding text can still carry positioning detail; the paper's authors released open-source code to repair vulnerable redactions, and covering more of the line also leaves less to measure.</p>
+</section>
+
+<section id="limits" aria-labelledby="limits-title">
+  <h2 id="limits-title">What blackbar can't check</h2>
+  <p><strong>Scanned pages.</strong> If a page is a photo or scan, blackbar can't see inside the picture. A box that was drawn into the image itself, before scanning or in an image editor, is just more pixels. blackbar will still find boxes drawn on top of a scan, and the invisible OCR text that scanners add, but it cannot tell whether the pixels under a box still show the original.</p>
+  <p><strong>Pictures under a box.</strong> The checks above look for text. If a box was drawn over a photo, a signature or a chart, the image underneath may still be complete in the file, and blackbar does not report it.</p>
+  <p><strong>What the remaining words give away.</strong> A job title, a date, a pronoun or a quote can identify the person whose name you removed. Only a careful human reader can judge that.</p>
+  <p>That is why the best result blackbar gives is "No leaks found by these checks". It never calls a file safe.</p>
+</section>
+
+<section id="workflow" aria-labelledby="workflow-title">
+  <h2 id="workflow-title">A safe-ish workflow</h2>
+  <p>No checklist makes a document risk-free. This order deals with the leaks blackbar looks for; box widths and what the remaining words reveal still need your judgment.</p>
+  <ol class="steps">
+    <li><strong>Redact with a real redaction tool,</strong> one that removes the content, not a shape or highlighter tool.</li>
+    <li><strong>Apply the redactions.</strong> Marking is not redacting.</li>
+    <li><strong>Remove hidden information:</strong> metadata, attachments, hidden layers, comments and hidden text. In Acrobat this is "Remove hidden information" or "Sanitize"; other tools have their own names for it.</li>
+    <li><strong>Save as a new file,</strong> with Save As and a new name, so no earlier version comes along.</li>
+    <li><strong>Check the new file with blackbar,</strong> and read the warnings, not just the leaks.</li>
+    <li><strong>Publish</strong> that exact file, not an earlier copy.</li>
+  </ol>
+  <p class="cta"><a class="btn btn-primary" href="index.html">Check a PDF with blackbar</a> <span class="cta-note">It runs on this device. Nothing is uploaded.</span></p>
+</section>
+
+</article>
+</main>
+
+<footer class="statusbar">
+  <span class="status-text"><a href="index.html">Back to blackbar</a></span>
+  <span class="status-local">Processed on this device</span>
+</footer>
+</body>
+</html>

@@ -133,6 +133,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .btn-primary { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 .btn-primary:hover { background: #2a2a2e; }
 .chip:hover { border-color: var(--ink-3); }
+a.btn { text-decoration: none; }
 
 @media (hover: none) {
   .btn-quiet:hover { background: transparent; color: var(--ink-2); }
@@ -193,6 +194,10 @@ body.is-empty .workspace { grid-template-columns: 1fr; }
   gap: 8px;
 }
 .samples .label { margin-right: 4px; }
+
+.empty-more { font-size: 12px; }
+.empty-more a { color: var(--ink-2); text-decoration-color: var(--hair); text-underline-offset: 2px; }
+.empty-more a:hover { color: var(--ink); text-decoration-color: var(--ink-3); }
 
 /* ---------- Checks panel ---------- */
 
@@ -550,6 +555,10 @@ body.is-dragging .drop-veil { display: flex; }
   .check-row { min-height: 44px; }
   .file-row { min-height: 40px; }
   .file-list { max-height: none; }
+}
+
+@media (max-width: 480px) {
+  .topbar-doc { display: none; }
 }
 
 @media (max-width: 340px) {
