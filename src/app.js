@@ -5,7 +5,7 @@
 // The engine comes first so any polyfills it installs are in place before
 // pdf.js evaluates.
 import { audit } from './audit.js';
-import { Viewer } from './viewer.js';
+import { Viewer, markRects } from './viewer.js';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 
 if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
@@ -48,6 +48,19 @@ export function orderedChecks(report) {
   });
 }
 
+// Plain sentences under the verdict line: what the result means and what to
+// do next, for someone who has never used blackbar.
+export const VERDICT_TEXT = {
+  leak: 'Hidden text can still be copied out of this file; click a finding below to see where it is on the page and what it says, then fix the source file and check again.',
+  leakScan: "The scan's text layer (the searchable text a scanner adds) still holds words under a black bar, so anyone can copy them out; click the finding below to see where and what, then fix the source file and check again.",
+  warn: 'No leak was found, but blackbar can\'t judge some spots on its own; open each warning below to see what it found and why, and decide for yourself before you publish.',
+  warnScan: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the black bars, but it is still in the file, so read the warning below before you publish.",
+  pass: "No hidden text could be copied out from under boxes, earlier versions, hidden text, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
+};
+
+const isScanLeak = (f) => /black bar in a scanned page/i.test(f.title || '');
+const isScanNoise = (f) => /^Scanned page: nothing readable/i.test(f.title || '');
+
 // The one-line verdict. The strongest positive is "No leaks found by these checks".
 export function verdictFor(report) {
   const findings = report.findings || [];
@@ -59,23 +72,30 @@ export function verdictFor(report) {
     let line = plural(leaks.length, 'leak');
     if (pages.size) line += ` on ${plural(pages.size, 'page')}`;
     if (offPage) line += pages.size ? ' and in the file data' : ' in the file data';
-    const sub = warns.length
-      ? `Plus ${plural(warns.length, 'warning')} to review. Fix the leaks in the source file, then check again.`
-      : 'Fix them in the source file, then check the new file again.';
+    let sub = leaks.every(isScanLeak) ? VERDICT_TEXT.leakScan : VERDICT_TEXT.leak;
+    if (warns.length) sub += ` There ${warns.length === 1 ? 'is' : 'are'} also ${plural(warns.length, 'warning')} to look at.`;
     return { tone: 'leak', line, sub };
   }
   if (warns.length) {
     return {
       tone: 'warn',
       line: `No leaks, ${plural(warns.length, 'warning')} to review`,
-      sub: 'A warning is worth a look before publishing; it is not a confirmed leak.',
+      sub: warns.every(isScanNoise) ? VERDICT_TEXT.warnScan : VERDICT_TEXT.warn,
     };
   }
-  return {
-    tone: 'pass',
-    line: 'No leaks found by these checks',
-    sub: "In scanned images these checks only look for black bars, and they can't judge what the visible words themselves reveal.",
-  };
+  return { tone: 'pass', line: 'No leaks found by these checks', sub: VERDICT_TEXT.pass };
+}
+
+/** The label above a finding's recovered text: where the text was found. */
+export function recoveredLabel(f) {
+  const many = Array.isArray(f?.rects) && f.rects.length > 1;
+  if (f?.check === 'under-box') {
+    if (/\bbars?\b/i.test(f.title || '') || Array.isArray(f.rects)) return `Text found under the ${many ? 'bars' : 'bar'}:`;
+    return 'Text found under the box:';
+  }
+  if (f?.check === 'unapplied') return 'Text found under the redaction mark:';
+  if (f?.check === 'revisions') return 'Text found in the earlier version:';
+  return 'Text found in the file:';
 }
 
 export function statusLine(report, ms) {
@@ -342,6 +362,7 @@ function init() {
   let entries = [];     // the files of a batch (empty for a single file)
   let selectedId = null;
   let userPicked = false;
+  let quietFocus = -1;  // a finding focused from its outline: don't scroll the page again
 
   // ---- status -------------------------------------------------------------
   function setStatus(text, tone = '') {
@@ -430,9 +451,11 @@ function init() {
   });
 
   // ---- recovered text toggle ---------------------------------------------
-  el.showRecovered.addEventListener('change', () => {
-    el.body.classList.toggle('show-recovered', el.showRecovered.checked);
-  });
+  function setShowRecovered(on) {
+    el.showRecovered.checked = on;
+    el.body.classList.toggle('show-recovered', on);
+  }
+  el.showRecovered.addEventListener('change', () => setShowRecovered(el.showRecovered.checked));
 
   // ---- export ---------------------------------------------------------------
   function reportText() {
@@ -704,14 +727,16 @@ function init() {
     el.checksHead.hidden = false;
 
     const findings = r.findings || [];
+    // Open the checks that hold the worst findings, so they are in view.
+    const openStatus = v.tone === 'leak' ? 'leak' : 'warn';
     const items = orderedChecks(r).map((c) => {
       const mine = findings.map((f, i) => [f, i]).filter(([f]) => f.check === c.id);
-      return renderCheck(c, mine);
+      return renderCheck(c, mine, c.status === openStatus);
     });
     el.checks.replaceChildren(...items);
   }
 
-  function renderCheck(c, list) {
+  function renderCheck(c, list, expanded) {
     const li = document.createElement('li');
     li.className = 'check';
     li.dataset.check = c.id;
@@ -722,7 +747,6 @@ function init() {
     row.type = 'button';
     row.className = 'check-row';
     row.setAttribute('aria-controls', bodyId);
-    const expanded = c.status === 'leak';
     row.setAttribute('aria-expanded', String(expanded));
 
     const glyph = span('glyph', GLYPH[c.status] || GLYPH.na);
@@ -776,8 +800,16 @@ function init() {
     head.append(chip, span('finding-title', f.title || ''));
     if (f.page != null) {
       head.type = 'button';
-      head.title = `Show on page ${f.page}`;
-      head.addEventListener('click', () => viewer.showFinding(index));
+      const outlines = markRects(f).length;
+      const where = outlines > 1 ? `its ${outlines} outlines` : outlines ? 'its outline' : 'the page';
+      head.title = `Show ${where} on page ${f.page}`;
+      head.append(span('visually-hidden', `. Shows ${where} on page ${f.page}.`));
+      // Clicking or tabbing to a finding brings its outline(s) into view.
+      head.addEventListener('click', () => showOnPage(index));
+      head.addEventListener('focus', () => {
+        if (quietFocus === index) { quietFocus = -1; return; }
+        showOnPage(index);
+      });
     }
     li.append(head);
 
@@ -804,12 +836,47 @@ function init() {
     }
 
     if (typeof f.recovered === 'string' && f.recovered.length) {
+      const box = document.createElement('div');
+      box.className = 'recovered-box';
+      const textId = `recovered-${index}`;
+      const label = span('recovered-label', recoveredLabel(f));
+      label.id = `${textId}-label`;
+      const reveal = document.createElement('button');
+      reveal.type = 'button';
+      reveal.className = 'btn btn-quiet btn-small recovered-reveal';
+      reveal.textContent = 'Show it';
+      reveal.setAttribute('aria-describedby', label.id);
+      reveal.addEventListener('click', () => {
+        setShowRecovered(true);
+        setStatus('Recovered text is shown. Turn off Show recovered text to hide it again.');
+        pre.focus({ preventScroll: true });
+      });
       const pre = document.createElement('p');
       pre.className = 'recovered';
+      pre.id = textId;
+      pre.tabIndex = -1;
+      pre.setAttribute('aria-labelledby', label.id);
       pre.textContent = f.recovered;
-      li.append(pre);
+      box.append(label, reveal, pre);
+      li.append(box);
     }
     return li;
+  }
+
+  /** Mark a finding as the current one in the list and outline it on the page. */
+  function markCurrent(index) {
+    for (const x of el.checks.querySelectorAll('.finding.is-current')) x.classList.remove('is-current');
+    el.checks.querySelector(`.finding[data-index="${index}"]`)?.classList.add('is-current');
+  }
+
+  // A mouse click focuses the button and then clicks it: show it once.
+  let lastShown = { index: -1, at: 0 };
+  function showOnPage(index) {
+    const now = performance.now();
+    if (lastShown.index === index && now - lastShown.at < 400) return;
+    lastShown = { index, at: now };
+    markCurrent(index);
+    viewer.showFinding(index);
   }
 
   function setExpanded(li, open) {
@@ -826,9 +893,13 @@ function init() {
     const li = el.checks.querySelector(`.check[data-check="${CSS.escape(f.check)}"]`);
     if (!li) return;
     setExpanded(li, true);
+    markCurrent(index);
     const target = li.querySelector(`.finding-head[data-index="${index}"]`);
     if (target) {
+      // The page is already showing this outline: focus without scrolling it.
+      quietFocus = index;
       target.focus({ preventScroll: true });
+      if (document.activeElement !== target) quietFocus = -1;
       target.scrollIntoView({ block: 'nearest' });
     }
   }

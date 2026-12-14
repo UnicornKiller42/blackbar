@@ -17,6 +17,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 - Scanned pages with a text layer are checked for black bars painted into the image. Each bar is outlined on its own, and only the OCR words under a bar are reported: real words are a leak, stray OCR characters give a "nothing readable under N black bars" warning.
 - Black bar detection on scans copes with real scanner output: bars with JPEG noise and ragged edges, and bars tilted up to 3 degrees by scanner skew, are found. A black heading banner with white letters in it is no longer taken for a bar. A 300 dpi page with 30 bars is still checked in well under half a second.
+- Each verdict now has one plain sentence saying what it means and what to do, clicking a finding jumps to its outline(s), recovered text is labelled, and a "Scanned page" sample shows how scans are read.
 
 ### Changed
 

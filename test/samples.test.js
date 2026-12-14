@@ -23,6 +23,7 @@ const EXPECTED = {
   'attachment.pdf':    [P, P, P, P, P, W, W],
   'case-file.pdf':     [L, L, L, L, W, W, W],
   'image-over-text.pdf': [L, P, P, P, P, P, N],
+  'scanned.pdf':       [L, P, P, P, P, P, N],
 };
 
 for (const [name, want] of Object.entries(EXPECTED)) {
@@ -68,6 +69,25 @@ test('image-over-text.pdf reports each pasted black image as a box', async () =>
     assert.match(x.detail, /image pasted over the text/);
   }
   assert.deepEqual(f.map((x) => x.recovered), ['Morgan Teller', '4417 2209 1183']);
+});
+
+test('scanned.pdf: one bar hides a name the text layer still holds, the other only OCR noise', async () => {
+  const r = await run(sample('scanned.pdf'));
+  assert.equal(r.pageCount, 1);
+  const f = of(r, 'under-box');
+  assert.equal(f.length, 2);
+  const leak = f.find((x) => x.severity === 'leak');
+  assert.equal(leak.title, 'Words under a black bar in a scanned page on page 1');
+  assert.equal(leak.recovered, S.SCAN_NAME);
+  assert.equal(S.SCAN_NAME, 'Jane Doe');
+  const warn = f.find((x) => x.severity === 'warn');
+  assert.equal(warn.title, 'Scanned page: nothing readable under 1 black bar on page 1');
+  assert.equal(warn.recovered, '..1=1=');
+  assert.equal(warn.rects.length, 1);
+  // Neither outline is the page-sized scan itself.
+  for (const x of f) assert.ok((x.rect[2] - x.rect[0]) * (x.rect[3] - x.rect[1]) < 0.05 * 612 * 792, x.title);
+  // The page's other OCR text is not reported.
+  assert.doesNotMatch(r.findings.map((x) => x.recovered || '').join('\n'), /hearing|court/);
 });
 
 test('the input bytes are not detached or changed', async () => {

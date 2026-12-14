@@ -7,7 +7,7 @@ const MAX_CANVAS_PIXELS = 4096 * 4096; // hard cap per page canvas
 const MAX_CSS_SCALE = 1.6;            // don't blow small pages up too far
 const MIN_CSS_SCALE = 0.3;
 const PAGE_GUTTER = 48;               // horizontal padding inside the desk
-const PULSE_MS = 200;
+const PULSE_MS = 600;
 
 /**
  * Convert a rect in PDF user space ([x0, y0, x1, y1], origin bottom-left)
@@ -344,7 +344,7 @@ export class Viewer {
     for (const m of this.pagesEl.querySelectorAll(`.mark[data-index="${index}"]`)) m.classList.add('is-current');
   }
 
-  /** Scroll to a finding's page (and box, if it has one) and pulse its outline once. */
+  /** Scroll to a finding's page (and box, if it has one) and pulse its outlines once. */
   async showFinding(index) {
     const f = this.findings[index];
     if (!f || f.page == null) return;
@@ -352,10 +352,12 @@ export class Viewer {
     if (!slot) return;
     this.setCurrent(index);
     try { await this.preparePage(slot); } catch { /* still scroll to the page */ }
-    const mark = slot.el.querySelector(`.mark[data-index="${index}"]`);
-    if (mark) {
-      mark.scrollIntoView({ block: 'center', inline: 'nearest' });
-      this.pulse(mark);
+    // A finding can have several outlines (the bars of a scan): bring the
+    // first into view and pulse them all, so the eye finds every one.
+    const marks = [...slot.el.querySelectorAll(`.mark[data-index="${index}"]`)];
+    if (marks.length) {
+      marks[0].scrollIntoView({ block: 'center', inline: 'nearest' });
+      for (const mark of marks) this.pulse(mark);
     } else {
       slot.el.scrollIntoView({ block: 'start' });
     }

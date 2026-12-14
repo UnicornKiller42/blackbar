@@ -248,6 +248,83 @@ export function ocrScan() {
   return pdf.bytes(trailerFor(b));
 }
 
+// RunLength-encode a latin1 string (the PDF RunLengthDecode filter). The
+// scan below is mostly flat paper, so this keeps the sample small without
+// depending on a zlib build.
+function runLength(data) {
+  let out = '';
+  let i = 0;
+  while (i < data.length) {
+    let run = 1;
+    while (run < 128 && i + run < data.length && data[i + run] === data[i]) run++;
+    if (run > 1) {
+      out += String.fromCharCode(257 - run) + data[i];
+      i += run;
+      continue;
+    }
+    let j = i + 1;
+    while (j < data.length && j - i < 128 && !(j + 1 < data.length && data[j] === data[j + 1])) j++;
+    out += String.fromCharCode(j - i - 1) + data.slice(i, j);
+    i = j;
+  }
+  return out + String.fromCharCode(128);
+}
+
+// A scanned page: one page-sized grey image with the printed lines and two
+// black bars burnt into its pixels, and an invisible OCR text layer on top.
+// Under one bar the OCR layer holds only stray characters (it read the bar
+// itself); under the other it still holds the name that was blacked out.
+export const SCAN_NAME = 'Jane Doe';
+export function scanned() {
+  const PT = 2; // page points per image pixel
+  const iw = W / PT;
+  const ih = H / PT;
+  const px = new Uint8Array(iw * ih).fill(228);
+  const paint = (x0, y0, x1, y1, v) => {
+    for (let y = Math.round((H - y1) / PT); y < Math.round((H - y0) / PT); y++) {
+      for (let x = Math.round(x0 / PT); x < Math.round(x1 / PT); x++) px[y * iw + x] = v;
+    }
+  };
+  let ocr = '';
+  const bars = [];
+  // One printed line: grey blobs for the letters in the image, the same words
+  // as invisible text on top. {bar} parts are painted over with a black bar,
+  // and the OCR layer keeps `under` there.
+  const printed = (y, size, parts) => {
+    let x = 72;
+    for (const p of parts) {
+      if (typeof p === 'string') {
+        ocr += text(x, y, size, p, '3 Tr ');
+        for (const ch of p) {
+          const w = textWidth(ch, size);
+          if (ch !== ' ') paint(x + 0.5, y, x + w - 0.5, y + size * 0.7, 70);
+          x += w;
+        }
+      } else {
+        ocr += text(x + 4, y, size, p.under, '3 Tr ');
+        bars.push([x, y - 4, x + p.width, y + size + 2]);
+        x += p.width;
+      }
+    }
+  };
+  printed(712, 16, ['Statement of the hearing']);
+  printed(676, 10, ['The hearing opened at nine and the clerk read the charges.']);
+  printed(658, 10, ['Reference number: ', { width: 120, under: '..1=1=' }]);
+  printed(640, 10, ['Both parties were present with their counsel.']);
+  printed(604, 10, ['The witness, ', { width: 90, under: SCAN_NAME }, ', confirmed the times.']);
+  printed(586, 10, ['The court adjourned until the following week.']);
+  for (const [x0, y0, x1, y1] of bars) paint(x0, y0, x1, y1, 12);
+
+  const pdf = new Pdf();
+  const b = basics(pdf, { producer: 'blackbar sample scanner' });
+  const data = runLength(Buffer.from(px).toString('latin1'));
+  const img = pdf.add(stream(`/Type /XObject /Subtype /Image /Width ${iw} /Height ${ih} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /RunLengthDecode`, data));
+  const content = `q ${W} 0 0 ${H} 0 0 cm /Im1 Do Q\n${ocr}`;
+  const p = page(pdf, b, content, { resources: `/XObject << /Im1 ${img} 0 R >> ` });
+  finish(pdf, b, [p.page]);
+  return pdf.bytes(trailerFor(b));
+}
+
 const XMP = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
 <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -538,6 +615,7 @@ export const SAMPLES = {
   'attachment.pdf': attachment,
   'case-file.pdf': caseFile,
   'image-over-text.pdf': imageOverText,
+  'scanned.pdf': scanned,
 };
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

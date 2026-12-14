@@ -196,7 +196,8 @@ test('newer finding types: verdict counts leaks and warnings apart', opts, () =>
   const v = app.verdictFor(NEW_TYPES);
   assert.equal(v.tone, 'leak');
   assert.equal(v.line, '4 leaks on 2 pages');
-  assert.match(v.sub, /^Plus 3 warnings to review\./);
+  assert.ok(v.sub.startsWith(app.VERDICT_TEXT.leak));
+  assert.match(v.sub, / There are also 3 warnings to look at\.$/);
   const md = app.buildReportText({ name: 'x.pdf', sha256: SHA, date: DATE, report: NEW_TYPES });
   assert.ok(md.includes('- Verdict: **4 leaks on 2 pages**'));
   assert.ok(md.includes('| Unapplied redactions | ! Warning | 1 |'), 'a check with only warnings is not listed as passed');
