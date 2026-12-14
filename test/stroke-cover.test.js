@@ -1,5 +1,5 @@
 // Covers drawn as thick stroked lines, not filled boxes: a marker line
-// (m l S, or a flat re S) with a large line width in near black over a name,
+// (m l S, or a flat re S) with a large line width in black or grey over a name,
 // or a thick stroked box whose border band hides text. A glyph counts as
 // covered when a band hides at least 80% of its height. Underlines, table
 // rules and borders, strikethroughs and a 3 pt line through 12 pt text leave
@@ -14,9 +14,10 @@ function onePage(content) {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
   const gs = pdf.add('<< /Type /ExtGState /CA 0.4 >>');
+  const dash = pdf.add('<< /Type /ExtGState /D [[3 3] 0] >>');
   const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
   const pg = pdf.add(
-    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R >> >> /Contents ${c} 0 R >>`,
+    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R /Dash ${dash} 0 R >> >> /Contents ${c} 0 R >>`,
   );
   pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
   const cat = pdf.add('<< /Type /Catalog /Pages 5 0 R >>');
@@ -130,6 +131,7 @@ test('controls: a frame around a word, a dashed or see-through marker, and white
   const cases = {
     'frame around the line': `q 0 G 14 w 50 680 450 40 re S Q\n`,
     'dashed marker': through(14, '[6 3] 0 d'),
+    'marker dashed through ExtGState /D': through(14, '/Dash gs'),
     'see-through marker': through(14, '/Half gs'),
   };
   for (const [what, c] of Object.entries(cases)) {
@@ -157,5 +159,44 @@ test('controls: thin diagonal lines across text (diagram arrows) stay clean', as
   for (const [what, c] of Object.entries(cases)) {
     const r = await run(LINE + c);
     assert.deepEqual(under(r), [], `${what}: ${titles(r).join('; ')}`);
+  }
+});
+
+test('a marker dashed through ExtGState /D reaches the walker as a dash', async () => {
+  // /D [[3 3] 0] in an ExtGState used with gs, not the d operator. The same
+  // line undashed is a leak, so a clean result means the dash was seen.
+  assert.equal(under(await run(LINE + through(14))).length, 1);
+  const r = await run(LINE + through(14, '/Dash gs'));
+  assert.deepEqual(under(r), [], titles(r).join('; '));
+});
+
+// Grey markers count on the same terms as grey filled boxes: an opaque fill
+// of any tone drawn over text hides it, and text drawn on top of it after
+// it is in plain view.
+test('a dark grey marker line over a name is a leak, as a box of that grey is', async () => {
+  const box = await run(LINE + `q 0.3 g ${X} 696 ${f2(XE - X)} 14 re f Q\n`);
+  assert.equal(under(box).length, 1, titles(box).join('; '));
+  const r = await run(LINE + through(14, '0.3 G'));
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Text under a filled line on page 1');
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('a mid grey marker line over a name is a leak', async () => {
+  const r = await run(LINE + through(14, '0.5 G'));
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('controls: a light grey line behind text and white text on a grey line stay clean', async () => {
+  // Drawn first, like a highlight: the black text on top of it reads.
+  const behind = await run(through(14, '0.85 G') + LINE);
+  assert.deepEqual(under(behind), [], titles(behind).join('; '));
+  for (const grey of ['0.3', '0.5']) {
+    const r = await run(through(14, `${grey} G`) + text(72, 700, 12, `Signed by ${NAME} today.`, '1 g '));
+    assert.deepEqual(under(r), [], `${grey}: ${titles(r).join('; ')}`);
   }
 });

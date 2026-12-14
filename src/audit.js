@@ -1026,11 +1026,16 @@ function checkUnderBox(p, out) {
       if (s.lum >= DARK && fields.some((f) => coverage(s.box, f) > 0.5)) continue;
       rects.push({ ...s, shape: true });
     }
-    // Thick near-black stroked lines and box outlines (a marker line drawn
-    // over a name): a glyph counts only when a band hides most of its height
-    // (see bandCovers), so underlines, rules and strikethroughs do not.
+    // Thick opaque stroked lines and box outlines (a marker line drawn over
+    // a name): a glyph counts only when a band hides most of its height (see
+    // bandCovers), so underlines, rules and strikethroughs do not. Any tone
+    // counts, as for filled boxes: a grey marker drawn over text hides it as
+    // a grey box does, and text drawn on top of either afterwards is in view.
+    // A light one over a form field is the field's background, as for boxes.
     for (const s of p.strokes || []) {
-      if (s.opaque && !s.ocHidden && !s.annot && !blendShows(s) && s.lum < DARK) rects.push({ ...s, stroke: true });
+      if (!s.opaque || s.ocHidden || s.annot || blendShows(s)) continue;
+      if (s.lum >= DARK && fields.some((f) => coverage(s.box, f) > 0.5)) continue;
+      rects.push({ ...s, stroke: true });
     }
   }
   // A scan with black bars in it is checked bar by bar (checkScan).
