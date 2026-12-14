@@ -41,6 +41,40 @@ const center = (b) => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
 const normRect = (r) => [Math.min(r[0], r[2]), Math.min(r[1], r[3]), Math.max(r[0], r[2]), Math.max(r[1], r[3])];
 const round2 = (b) => b && b.map((v) => Math.round(v * 100) / 100);
 
+// Items bucketed into horizontal bands by their box, so a query only looks at
+// items near it instead of every item on the page. near(box) returns the
+// items whose box overlaps it, in their original order (same result as
+// items.filter((it) => overlaps(it.box, box))).
+const BAND = 24;
+const bandsOf = (b) => {
+  const lo = Math.floor(b?.[1] / BAND), hi = Math.floor(b?.[3] / BAND);
+  return Number.isFinite(lo) && Number.isFinite(hi) && lo <= hi ? [lo, hi] : null;
+};
+function bandIndex(items) {
+  const bands = new Map();
+  const wide = []; // items spanning many bands (page backgrounds) or with an odd box
+  items.forEach((it, i) => {
+    const r = bandsOf(it.box);
+    if (!r || r[1] - r[0] > 8) return void wide.push(i);
+    for (let k = r[0]; k <= r[1]; k++) {
+      if (!bands.has(k)) bands.set(k, []);
+      bands.get(k).push(i);
+    }
+  });
+  // keep(item) must be false for items whose box shares no band with box.
+  return (box, keep = (it) => overlaps(it.box, box)) => {
+    const r = bandsOf(box);
+    if (!r || r[1] - r[0] > 64) return items.filter(keep);
+    const seen = new Set(wide);
+    const ids = [...wide];
+    for (let k = r[0]; k <= r[1]; k++) for (const i of bands.get(k) || []) if (!seen.has(i)) seen.add(i), ids.push(i);
+    ids.sort((a, b) => a - b);
+    const out = [];
+    for (const i of ids) if (keep(items[i])) out.push(items[i]);
+    return out;
+  };
+}
+
 const median = (xs) => {
   if (!xs.length) return 0;
   const s = [...xs].sort((a, b) => a - b);
@@ -275,11 +309,12 @@ function checkUnderBox(p, out) {
   const covered = new Map(); // rect -> glyphs
   const coveredGlyphs = new Set();
   const textOnTop = new Map(); // rect -> glyphs drawn on top in the same colour
+  const near = bandIndex(rects);
 
   for (const run of p.runs) {
     if (run.ocHidden || run.annot) continue;
     // Opaque boxes first, so a glyph is credited to the box that surely hides it.
-    const candidates = rects.filter((r) => overlaps(r.box, run.box)).sort((a, b) => b.opaque - a.opaque);
+    const candidates = near(run.box).sort((a, b) => b.opaque - a.opaque);
     if (!candidates.length) continue;
     // Invisible text over an image is OCR, left to checkHidden.
     const invisible = run.mode % 4 === 3;
@@ -580,6 +615,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     return neighbours.some((q) => shownLines(q).has(text));
   };
   const groups = new Map(); // category -> { runs, box }
+  let nearRects = null, nearShapes = null; // built on first use
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
     const gr = groups.get(cat);
@@ -611,9 +647,12 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     if (fills && (run.lum > LIGHT || run.alpha === 0)) {
       const [cx, cy] = center(run.box);
       const beneath = (r) => r.idx < run.idx && !r.annot && paintsColour(r) && contains(r.box, cx, cy);
+      const at = [cx, cy, cx, cy];
+      nearRects ??= bandIndex(p.rects);
+      nearShapes ??= bandIndex(p.shapes);
       const onColour =
-        p.rects.some(beneath) ||
-        p.shapes.some(beneath) ||
+        nearRects(at, beneath).length > 0 ||
+        nearShapes(at, beneath).length > 0 ||
         p.images.some((im) => im.idx < run.idx && !im.annot && contains(im.box, cx, cy));
       if (!onColour) {
         add(run.alpha === 0 ? 'invisible' : 'white', run);
@@ -711,17 +750,20 @@ function checkWidths(p, out, pageMedianOf) {
   }
   let reported = 0;
   let empty = 0;
+  // Computed once per page, not once per box.
+  const inkGlyphs = boxes.length ? p.glyphs.filter((g) => !g.space && !p.runs[g.run].ocHidden) : [];
+  let textRuns = null;
   for (const r of boxes) {
     const [x0, y0, x1, y1] = r.box;
     const h = y1 - y0;
     const w = x1 - x0;
     // Proper redaction: nothing readable underneath.
-    const under = p.glyphs.some((g) => !g.space && coverage(g.box, r.box) > 0.5 && !p.runs[g.run].ocHidden);
+    const under = inkGlyphs.some((g) => overlaps(g.box, r.box) && coverage(g.box, r.box) > 0.5);
     if (under) continue;
     empty++;
     // Text on the same line, of a similar height.
-    const lineRuns = p.runs.filter((run) => {
-      if (run.ocHidden || run.annot || run.size < 2 || !clean(run.str)) return false;
+    textRuns ??= p.runs.filter((run) => !(run.ocHidden || run.annot || run.size < 2 || !clean(run.str)));
+    const lineRuns = textRuns.filter((run) => {
       const ov = Math.min(run.box[3], y1) - Math.max(run.box[1], y0);
       const rh = run.box[3] - run.box[1];
       return ov > 0.5 * Math.min(rh, h) && h >= 0.5 * rh && h <= 2.5 * rh;
@@ -1063,7 +1105,7 @@ async function onlyAddsAnnotations(ctx, sections, cut) {
   return true;
 }
 
-async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
+async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords) {
   let eofs = findEOFs(bytes);
   // Text after the last marker is ignored; the last marker is the current file.
   const last = eofs.length ? eofs[eofs.length - 1] : bytes.length;
@@ -1084,6 +1126,7 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
     }
   }
   // Per-page text of the current version, to skip pages that did not change.
+  const finalWords = await getFinalWords();
   const finalText = finalWords.map((ws) => ws.map((x) => x.w).join(' '));
 
   let loaded = 0;
@@ -1315,7 +1358,13 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     }
 
     const pages = [];
-    const finalWords = [];
+    // Words per page of the current version, only needed (and only read) when
+    // the file has earlier versions to compare against.
+    const finalWords = async () => {
+      const words = [];
+      for (let n = 1; n <= doc.numPages; n++) words.push(await pageWords(doc, n));
+      return words;
+    };
     for (let n = 1; n <= doc.numPages; n++) {
       let p;
       try {
@@ -1324,7 +1373,6 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
         throw new Error(`Page ${n} of this PDF could not be read${err?.message ? `: ${err.message}` : '.'}`);
       }
       pages.push(p);
-      finalWords.push(await pageWords(doc, n));
       tick();
     }
 
