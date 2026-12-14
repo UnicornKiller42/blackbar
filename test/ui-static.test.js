@@ -1,0 +1,131 @@
+// Static checks of the UI shell: no network references, offline cache list
+// matches real files, and the check order matches the engine contract.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const read = (p) => readFileSync(join(root, p), 'utf8');
+
+const CONTRACT_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths'];
+const UI_FILES = ['index.html', 'style.css', 'src/app.js', 'src/viewer.js', 'sw.js', 'favicon.svg', 'manifest.webmanifest'];
+
+test('UI files exist', () => {
+  for (const f of UI_FILES) assert.ok(existsSync(join(root, f)), `${f} is missing`);
+});
+
+test('index.html references only local files that exist', () => {
+  const html = read('index.html');
+  const refs = [...html.matchAll(/\b(?:src|href)\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(refs.length >= 4, 'expected stylesheet, script, icon and manifest references');
+  for (const ref of refs) {
+    assert.ok(!/^[a-z][a-z0-9+.-]*:/i.test(ref) && !ref.startsWith('//'), `non-local reference: ${ref}`);
+    assert.ok(!ref.startsWith('/'), `root-absolute reference breaks subfolder hosting: ${ref}`);
+    assert.ok(existsSync(join(root, ref.split(/[?#]/)[0])), `referenced file missing: ${ref}`);
+  }
+});
+
+test('no http(s) URLs or absolute home paths in UI files', () => {
+  for (const f of UI_FILES) {
+    const text = read(f);
+    // The SVG namespace is an identifier, not a request.
+    const stripped = text.replaceAll('http://www.w3.org/2000/svg', '');
+    assert.ok(!/https?:\/\//i.test(stripped), `${f} contains an http(s) URL`);
+    assert.ok(!/\/Users\/|\/home\//.test(text), `${f} contains an absolute home path`);
+  }
+});
+
+test('no web fonts, CDN imports or remote CSS', () => {
+  const css = read('style.css');
+  assert.ok(!/@import/i.test(css), 'style.css uses @import');
+  assert.ok(!/@font-face/i.test(css), 'style.css declares a web font');
+  for (const m of css.matchAll(/url\(([^)]*)\)/g)) {
+    assert.match(m[1].trim(), /^["']?data:/, `style.css loads ${m[1]}`);
+  }
+  for (const f of ['src/app.js', 'src/viewer.js']) {
+    for (const m of read(f).matchAll(/^\s*import\s[^'"]*['"]([^'"]+)['"]/gm)) {
+      assert.ok(m[1].startsWith('./') || m[1].startsWith('../'), `${f} imports non-local ${m[1]}`);
+    }
+  }
+});
+
+test('app imports the engine as ./audit.js and pdf.js from vendor', () => {
+  const app = read('src/app.js');
+  assert.match(app, /import\s*\{\s*audit\s*\}\s*from\s*'\.\/audit\.js'/);
+  assert.match(app, /from\s*'\.\.\/vendor\/pdfjs\/pdf\.min\.mjs'/);
+  assert.match(app, /vendor\/pdfjs\/pdf\.worker\.min\.mjs/);
+});
+
+test('UI never persists document content', () => {
+  for (const f of ['src/app.js', 'src/viewer.js', 'sw.js']) {
+    const text = read(f).replace(/\/\/.*$/gm, '');
+    for (const api of ['localStorage', 'sessionStorage', 'indexedDB', 'document.cookie']) {
+      assert.ok(!text.includes(api), `${f} uses ${api}`);
+    }
+  }
+  // The service worker must only ever cache GET requests to its own origin.
+  const sw = read('sw.js');
+  assert.match(sw, /req\.method !== 'GET'/);
+  assert.match(sw, /url\.origin !== self\.location\.origin/);
+});
+
+test('sw.js precache list matches files that exist, with a versioned cache name', () => {
+  const sw = read('sw.js');
+  assert.match(sw, /const CACHE_VERSION = '[^']+'/);
+  assert.match(sw, /blackbar-\$\{CACHE_VERSION\}/);
+  const block = sw.match(/const PRECACHE = \[([\s\S]*?)\];/);
+  assert.ok(block, 'PRECACHE list not found');
+  const entries = [...block[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  for (const e of entries) {
+    const file = e === './' ? 'index.html' : e;
+    assert.ok(existsSync(join(root, file)), `precached file missing: ${e}`);
+  }
+  for (const needed of ['./', 'index.html', 'style.css', 'src/app.js', 'src/viewer.js', 'src/audit.js',
+    'vendor/pdfjs/pdf.min.mjs', 'vendor/pdfjs/pdf.worker.min.mjs', 'favicon.svg', 'manifest.webmanifest']) {
+    assert.ok(entries.includes(needed), `${needed} is not precached`);
+  }
+});
+
+test('app.js check order matches the contract ids', () => {
+  const app = read('src/app.js');
+  const m = app.match(/export const CHECK_ORDER = \[([^\]]*)\]/);
+  assert.ok(m, 'CHECK_ORDER not found');
+  const ids = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+  assert.deepEqual(ids, CONTRACT_ORDER);
+  for (const id of CONTRACT_ORDER) assert.ok(app.includes(`'${id}'`) || app.includes(`${id}:`), `no info for ${id}`);
+});
+
+test('copy follows the brief', () => {
+  const html = read('index.html');
+  assert.ok(html.includes('Drop a redacted PDF to check it before you publish.'));
+  assert.ok(html.includes("It's checked on this device. Nothing is uploaded."));
+  assert.ok(html.includes('Processed on this device'));
+  assert.ok(html.includes('Show recovered text'));
+  for (const s of ['examples/good.pdf', 'examples/box-over-text.pdf', 'examples/old-revision.pdf']) {
+    assert.ok(html.includes(`data-sample="${s}"`), `sample chip ${s} missing`);
+  }
+  assert.ok(read('src/app.js').includes("'examples/case-file.pdf'"));
+  // Never call a file "safe".
+  for (const f of ['index.html', 'src/app.js']) {
+    assert.ok(!/\bsafe\b/i.test(read(f).replace(/\/\/.*$/gm, '')), `${f} says "safe"`);
+  }
+  // Recovered text is hidden until the toggle is on.
+  const toggle = html.match(/<input[^>]*id="show-recovered"[^>]*>/)[0];
+  assert.ok(!/checked/.test(toggle), 'recovered-text toggle must default to off');
+  assert.match(read('style.css'), /\.recovered\s*\{[^}]*display:\s*none/);
+});
+
+test('file input accepts PDFs and the manifest is valid local JSON', () => {
+  const html = read('index.html');
+  assert.match(html, /<input[^>]*type="file"[^>]*accept="application\/pdf/);
+  const manifest = JSON.parse(read('manifest.webmanifest'));
+  assert.equal(manifest.name, 'blackbar');
+  for (const icon of manifest.icons) assert.ok(existsSync(join(root, icon.src)), `icon missing: ${icon.src}`);
+});
+
+test('motion respects prefers-reduced-motion', () => {
+  assert.match(read('style.css'), /@media \(prefers-reduced-motion: reduce\)/);
+  assert.match(read('src/viewer.js'), /prefers-reduced-motion: reduce/);
+});

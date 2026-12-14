@@ -1,0 +1,412 @@
+// Walks a pdf.js operator list and rebuilds what was drawn, in PDF user space:
+// every glyph (with its box, colour, render mode and draw order), every filled
+// rectangle, and every image. The checks in audit.js work on this model.
+//
+// pdf.js 6 notes:
+// - constructPath args are [paintOp, [pathData], minMax]. pathData is a flat
+//   Float32Array of DrawOPS: 0 moveTo x y, 1 lineTo x y, 2 curveTo (6 nums),
+//   3 quadraticCurveTo (4 nums), 4 closePath. Coordinates are in the current
+//   user space (before the CTM).
+// - Colours arrive as setFillRGBColor ["#rrggbb"]; gray and CMYK are
+//   converted by the worker before they reach us (numbers are handled too).
+// - setTextMatrix gets a single 6-element array; transform gets 6 numbers.
+// - showText glyphs carry unicode, width (glyph units) and isSpace; numbers
+//   in the glyph array are TJ adjustments.
+
+export const IDENTITY = [1, 0, 0, 1, 0, 0];
+
+// Apply m1, then m2.
+export function mul(m1, m2) {
+  return [
+    m1[0] * m2[0] + m1[1] * m2[2],
+    m1[0] * m2[1] + m1[1] * m2[3],
+    m1[2] * m2[0] + m1[3] * m2[2],
+    m1[2] * m2[1] + m1[3] * m2[3],
+    m1[4] * m2[0] + m1[5] * m2[2] + m2[4],
+    m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+  ];
+}
+
+const apply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+
+function bboxOf(m, x0, y0, x1, y1) {
+  const pts = [apply(m, x0, y0), apply(m, x1, y0), apply(m, x0, y1), apply(m, x1, y1)];
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+export const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+function parseColor(args) {
+  const a = args?.[0];
+  if (typeof a === 'string' && /^#[0-9a-f]{6}$/i.test(a)) {
+    return [1, 3, 5].map((i) => parseInt(a.slice(i, i + 2), 16) / 255);
+  }
+  if (args?.length === 1 && typeof a === 'number') return [a, a, a].map((v) => (v > 1 ? v / 255 : v));
+  if (args?.length === 3 && args.every((v) => typeof v === 'number')) {
+    return args.map((v) => (v > 1 ? v / 255 : v));
+  }
+  if (args?.length === 4 && args.every((v) => typeof v === 'number')) {
+    const [c, m, y, k] = args;
+    return [(1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k)];
+  }
+  return null;
+}
+
+const FILL_OPS = new Set(['fill', 'eoFill', 'fillStroke', 'eoFillStroke', 'closeFillStroke', 'closeEOFillStroke']);
+const IMAGE_OPS = new Set([
+  'paintImageXObject', 'paintInlineImageXObject', 'paintInlineImageXObjectGroup',
+  'paintImageXObjectRepeat', 'paintImageMaskXObject', 'paintImageMaskXObjectGroup',
+  'paintImageMaskXObjectRepeat', 'paintSolidColorImageMask',
+]);
+
+// Split DrawOPS path data into axis-aligned rectangles (in user space after
+// the CTM). Subpaths with curves or non-rectangular shapes are skipped.
+function rectsFromPath(data, ctm) {
+  const out = [];
+  if (!data) return out;
+  let pts = [];
+  let curved = false;
+  const flush = () => {
+    if (!curved && pts.length >= 4 && pts.length <= 6) {
+      const tp = pts.map(([x, y]) => apply(ctm, x, y));
+      const xs = tp.map((p) => p[0]);
+      const ys = tp.map((p) => p[1]);
+      const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+      const eps = Math.max(0.5, (x1 - x0 + y1 - y0) * 0.002);
+      const onCorner = tp.every(
+        ([x, y]) => (Math.abs(x - x0) < eps || Math.abs(x - x1) < eps) && (Math.abs(y - y0) < eps || Math.abs(y - y1) < eps),
+      );
+      if (onCorner && x1 - x0 > 0.5 && y1 - y0 > 0.5) out.push([x0, y0, x1, y1]);
+    }
+    pts = [];
+    curved = false;
+  };
+  for (let i = 0; i < data.length; ) {
+    const op = data[i++];
+    if (op === 0) {
+      flush();
+      pts.push([data[i++], data[i++]]);
+    } else if (op === 1) {
+      pts.push([data[i++], data[i++]]);
+    } else if (op === 2) {
+      curved = true;
+      i += 6;
+    } else if (op === 3) {
+      curved = true;
+      i += 4;
+    } else if (op === 4) {
+      // closePath: drop a repeated closing point
+      const a = pts[0], b = pts[pts.length - 1];
+      if (pts.length > 1 && a && b && Math.abs(a[0] - b[0]) < 1e-3 && Math.abs(a[1] - b[1]) < 1e-3) pts.pop();
+    } else {
+      break;
+    }
+  }
+  flush();
+  return out;
+}
+
+function fontInfo(page, id, cache) {
+  if (cache.has(id)) return cache.get(id);
+  let info = { fm: 0.001, ascent: 0.8, descent: -0.2, vertical: false };
+  try {
+    if (page.commonObjs.has(id)) {
+      const f = page.commonObjs.get(id);
+      const fm = f?.fontMatrix?.[0];
+      info = {
+        fm: typeof fm === 'number' && fm !== 0 ? fm : 0.001,
+        ascent: f?.ascent > 0 && f.ascent < 1.5 ? f.ascent : 0.8,
+        descent: f?.descent < 0 && f.descent > -1 ? f.descent : -0.2,
+        vertical: !!f?.vertical,
+      };
+    }
+  } catch {
+    // keep defaults
+  }
+  cache.set(id, info);
+  return info;
+}
+
+/**
+ * @returns {{ glyphs, runs, rects, images }}
+ *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
+ *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, glyphs:[i...] }
+ *   rect:  { box, idx, rgb, lum, opaque, ocHidden, annot }
+ *   image: { box, idx, annot }
+ */
+export function walkOperatorList(opList, { OPS, page, ocConfig }) {
+  const name = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k]));
+  const fonts = new Map();
+  const glyphs = [];
+  const runs = [];
+  const rects = [];
+  const images = [];
+
+  const fresh = () => ({
+    ctm: IDENTITY,
+    rgb: [0, 0, 0],
+    fillOk: true, // solid colour (not a pattern / transparent)
+    alpha: 1,
+    smask: false,
+    font: null,
+    size: 0,
+    cs: 0,
+    ws: 0,
+    hs: 1,
+    leading: 0,
+    rise: 0,
+    mode: 0,
+  });
+  let g = fresh();
+  const stack = [];
+  const oc = []; // marked-content stack: true if hidden
+  let annot = null;
+  const annotStack = [];
+  let tm = IDENTITY;
+  let tx = 0, ty = 0, lx = 0, ly = 0;
+
+  const ocHidden = () => oc.some(Boolean);
+  const save = () => stack.push({ ...g });
+  const restore = () => {
+    if (stack.length) g = stack.pop();
+  };
+
+  const moveText = (x, y) => {
+    lx += x;
+    ly += y;
+    tx = lx;
+    ty = ly;
+  };
+
+  const showGlyphs = (arr, idx) => {
+    if (!Array.isArray(arr) || !g.font || g.size === 0) return;
+    const fi = fontInfo(page, g.font, fonts);
+    const size = g.size;
+    const m = mul(tm, g.ctm);
+    const run = {
+      idx,
+      str: '',
+      box: null,
+      mode: g.mode,
+      rgb: g.rgb,
+      lum: luminance(g.rgb),
+      alpha: g.fillOk ? g.alpha : 0,
+      size: Math.abs(size) * Math.hypot(m[2], m[3]),
+      ocHidden: ocHidden(),
+      annot,
+      glyphs: [],
+    };
+    const runIndex = runs.length;
+    let M = 0;
+    const yLo = ty + g.rise + fi.descent * Math.abs(size);
+    const yHi = ty + g.rise + fi.ascent * Math.abs(size);
+    for (const gl of arr) {
+      if (typeof gl === 'number') {
+        M -= (gl * size) / 1000;
+        continue;
+      }
+      if (!gl) continue;
+      const spacing = g.cs + (gl.isSpace ? g.ws : 0);
+      const adv = (gl.width || 0) * size * fi.fm + spacing;
+      const x0 = tx + M * g.hs;
+      const x1 = x0 + ((gl.width || 0) * size * fi.fm) * g.hs;
+      const box = bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
+      const ch = gl.unicode ?? '';
+      glyphs.push({ ch, box, idx, run: runIndex, space: !!gl.isSpace || /^\s*$/.test(ch), adv: Math.abs(box[2] - box[0]) });
+      run.glyphs.push(glyphs.length - 1);
+      run.str += ch;
+      run.box = run.box
+        ? [Math.min(run.box[0], box[0]), Math.min(run.box[1], box[1]), Math.max(run.box[2], box[2]), Math.max(run.box[3], box[3])]
+        : box;
+      M += adv;
+    }
+    if (fi.vertical) ty -= M;
+    else tx += M * g.hs;
+    if (run.glyphs.length) runs.push(run);
+  };
+
+  const { fnArray, argsArray } = opList;
+  for (let i = 0; i < fnArray.length; i++) {
+    const op = name[fnArray[i]];
+    const args = argsArray[i];
+    switch (op) {
+      case 'save':
+        save();
+        break;
+      case 'restore':
+        restore();
+        break;
+      case 'transform':
+        g.ctm = mul(args, g.ctm);
+        break;
+      case 'paintFormXObjectBegin':
+        save();
+        if (args?.[0]) g.ctm = mul(args[0], g.ctm);
+        break;
+      case 'paintFormXObjectEnd':
+        restore();
+        break;
+      case 'beginGroup':
+        save();
+        break;
+      case 'endGroup':
+        restore();
+        break;
+      case 'beginAnnotation': {
+        annotStack.push({ g, stack: stack.splice(0), annot });
+        g = fresh();
+        annot = args?.[0] ?? 'annot';
+        const t = args?.[2] || IDENTITY;
+        const mtx = args?.[3] || IDENTITY;
+        g.ctm = mul(mtx, mul(t, IDENTITY));
+        break;
+      }
+      case 'endAnnotation': {
+        const s = annotStack.pop();
+        if (s) {
+          g = s.g;
+          stack.splice(0, stack.length, ...s.stack);
+          annot = s.annot;
+        }
+        break;
+      }
+      case 'setGState':
+        for (const [k, v] of args?.[0] || []) {
+          if (k === 'ca') g.alpha = v;
+          else if (k === 'SMask') g.smask = !!v;
+          else if (k === 'Font' && Array.isArray(v)) {
+            g.font = v[0]?.loadedName ?? g.font;
+            g.size = v[1] ?? g.size;
+          }
+        }
+        break;
+      case 'setFillRGBColor':
+      case 'setFillGray':
+      case 'setFillCMYKColor':
+      case 'setFillColor': {
+        const c = parseColor(args);
+        if (c) {
+          g.rgb = c;
+          g.fillOk = true;
+        }
+        break;
+      }
+      case 'setFillColorN': {
+        const c = parseColor(args);
+        if (c) {
+          g.rgb = c;
+          g.fillOk = true;
+        } else {
+          g.fillOk = false; // pattern or shading fill
+        }
+        break;
+      }
+      case 'setFillTransparent':
+        g.fillOk = false;
+        break;
+      case 'beginMarkedContent':
+        oc.push(false);
+        break;
+      case 'beginMarkedContentProps': {
+        let hidden = false;
+        if (args?.[0] === 'OC' && ocConfig && args[1]) {
+          try {
+            hidden = !ocConfig.isVisible(args[1]);
+          } catch {
+            hidden = false;
+          }
+        }
+        oc.push(hidden);
+        break;
+      }
+      case 'endMarkedContent':
+        oc.pop();
+        break;
+      case 'beginText':
+        tm = IDENTITY;
+        tx = ty = lx = ly = 0;
+        break;
+      case 'setFont':
+        g.font = args?.[0];
+        g.size = args?.[1] ?? 0;
+        break;
+      case 'setCharSpacing':
+        g.cs = args[0];
+        break;
+      case 'setWordSpacing':
+        g.ws = args[0];
+        break;
+      case 'setHScale':
+        g.hs = args[0] / 100;
+        break;
+      case 'setLeading':
+        g.leading = args[0];
+        break;
+      case 'setTextRise':
+        g.rise = args[0];
+        break;
+      case 'setTextRenderingMode':
+        g.mode = args[0];
+        break;
+      case 'setTextMatrix': {
+        const mt = args?.length === 1 ? args[0] : args;
+        tm = Array.from(mt);
+        tx = ty = lx = ly = 0;
+        break;
+      }
+      case 'moveText':
+        moveText(args[0], args[1]);
+        break;
+      case 'setLeadingMoveText':
+        g.leading = -args[1];
+        moveText(args[0], args[1]);
+        break;
+      case 'nextLine':
+        moveText(0, -g.leading);
+        break;
+      case 'showText':
+      case 'showSpacedText':
+        showGlyphs(args?.[0], i);
+        break;
+      case 'nextLineShowText':
+        moveText(0, -g.leading);
+        showGlyphs(args?.[0], i);
+        break;
+      case 'nextLineSetSpacingShowText':
+        g.ws = args[0];
+        g.cs = args[1];
+        moveText(0, -g.leading);
+        showGlyphs(args?.[2], i);
+        break;
+      case 'constructPath': {
+        const paintOp = name[args?.[0]];
+        if (!FILL_OPS.has(paintOp)) break;
+        const data = Array.isArray(args[1]) ? args[1][0] : args[1];
+        for (const box of rectsFromPath(data, g.ctm)) {
+          rects.push({
+            box,
+            idx: i,
+            rgb: g.rgb,
+            lum: luminance(g.rgb),
+            opaque: g.fillOk && g.alpha >= 0.99 && !g.smask,
+            ocHidden: ocHidden(),
+            annot,
+          });
+        }
+        break;
+      }
+      default:
+        if (IMAGE_OPS.has(op)) {
+          const box = bboxOf(g.ctm, 0, 0, 1, 1);
+          if (op === 'paintSolidColorImageMask') {
+            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, ocHidden: ocHidden(), annot });
+          } else {
+            images.push({ box, idx: i, annot, ocHidden: ocHidden() });
+          }
+        }
+    }
+  }
+  return { glyphs, runs, rects, images };
+}

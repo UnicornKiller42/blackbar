@@ -1,0 +1,1 @@
+pdf.js 6.5.438 (pdfjs-dist, Apache-2.0), legacy/build/pdf.min.mjs and legacy/build/pdf.worker.min.mjs (the legacy build carries its own polyfills, also inside the worker, for Safari and older browsers), unmodified.

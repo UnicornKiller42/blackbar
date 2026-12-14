@@ -1,0 +1,127 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+2 0 obj
+<< /Producer (blackbar sample writer) /Author (Ada Fenwick) /Title (Case file 2291, redacted) >>
+endobj
+3 0 obj
+<< /Type /Pages /Kids [6 0 R 9 0 R 11 0 R] /Count 3 >>
+endobj
+4 0 obj
+<< /Type /Catalog /Pages 3 0 R /Names << /EmbeddedFiles << /Names [(readings.txt) 13 0 R] >> >> >>
+endobj
+5 0 obj
+<<  /Length 474 >>
+stream
+BT /F1 16 Tf 72 720 Td (Case file 2291) Tj ET
+BT /F1 11 Tf 72 680 Td (Complainant: ) Tj ET
+BT /F1 11 Tf 139.86 680 Td (Rowan Ashby) Tj ET
+BT /F1 11 Tf 207.72 680 Td (, resident of the north ward.) Tj ET
+q 0 g 138.86 677.25 69.86 12.65 re f Q
+BT /F1 11 Tf 72 662 Td (Phone on file: ) Tj ET
+BT /F1 11 Tf 215.71 662 Td (, confirmed by letter.) Tj ET
+q 0 g 141.32 659.25 75.39 12.65 re f Q
+BT /F1 11 Tf 72 636 Td (The complaint concerns noise from the depot after 22:00.) Tj ET
+
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 0 R >> >> /Contents 5 0 R >>
+endobj
+7 0 obj
+<< /Type /Annot /Subtype /Redact /Rect [119.3 677.25 166.54 689.9] /QuadPoints [119.3 689.9 166.54 689.9 119.3 677.25 166.54 677.25] /IC [0 0 0] >>
+endobj
+8 0 obj
+<<  /Length 354 >>
+stream
+BT /F1 16 Tf 72 720 Td (Inspection notes) Tj ET
+BT /F1 11 Tf 72 680 Td (Inspector ) Tj ET
+BT /F1 11 Tf 120.3 680 Td (Juno Pell) Tj ET
+BT /F1 11 Tf 165.54 680 Td ( visited the depot twice.) Tj ET
+q 1 1 1 rg BT /F1 11 Tf 72 640 Td (Note to self: the depot manager is a cousin.) Tj ET Q
+BT /F1 11 Tf 72 620 Td (Readings were taken at the fence line.) Tj ET
+
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 0 R >> >> /Contents 8 0 R /Annots [7 0 R] >>
+endobj
+10 0 obj
+<<  /Length 248 >>
+stream
+BT /F1 16 Tf 72 720 Td (Decision) Tj ET
+BT /F1 1.2 Tf 72 600 Td (Internal ref: depot fund 7781.) Tj ET
+BT /F1 11 Tf 72 680 Td (Decision signed by ) Tj ET
+BT /F1 11 Tf 167.37 680 Td (Elm Okafor) Tj ET
+BT /F1 11 Tf 222.38 680 Td ( on 12 June.) Tj ET
+
+endstream
+endobj
+11 0 obj
+<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 0 R >> >> /Contents 10 0 R >>
+endobj
+12 0 obj
+<< /Type /EmbeddedFile /Subtype /text#2Fplain /Length 30 >>
+stream
+Fence line readings, 3 visits.
+endstream
+endobj
+13 0 obj
+<< /Type /Filespec /F (readings.txt) /UF (readings.txt) /EF << /F 12 0 R >> >>
+endobj
+xref
+0 1
+0000000000 65535 f 
+1 1
+0000000015 00000 n 
+2 1
+0000000112 00000 n 
+3 1
+0000000224 00000 n 
+4 1
+0000000294 00000 n 
+5 1
+0000000408 00000 n 
+6 1
+0000000934 00000 n 
+7 1
+0000001060 00000 n 
+8 1
+0000001223 00000 n 
+9 1
+0000001629 00000 n 
+10 1
+0000001771 00000 n 
+11 1
+0000002072 00000 n 
+12 1
+0000002200 00000 n 
+13 1
+0000002324 00000 n 
+trailer
+<< /Size 14 /Root 4 0 R /Info 2 0 R >>
+startxref
+2419
+%%EOF
+
+10 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 16 Tf 72 720 Td (Decision) Tj ET
+BT /F1 1.2 Tf 72 600 Td (Internal ref: depot fund 7781.) Tj ET
+BT /F1 11 Tf 72 680 Td (Decision signed by ) Tj ET
+BT /F1 11 Tf 222.38 680 Td ( on 12 June.) Tj ET
+q 0 g 166.37 677.25 57.01 12.65 re f Q
+
+endstream
+endobj
+xref
+10 1
+0000002833 00000 n 
+trailer
+<< /Size 14 /Root 4 0 R /Info 2 0 R /Prev 2419 >>
+startxref
+3127
+%%EOF

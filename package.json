@@ -1,0 +1,10 @@
+{
+  "name": "blackbar",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "samples": "node scripts/make-samples.mjs"
+  }
+}

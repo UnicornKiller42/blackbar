@@ -1,0 +1,332 @@
+// Page viewer: renders every page of the PDF lazily with pdf.js and draws
+// the audit findings on top as outline boxes. Nothing here touches storage;
+// the document lives in memory (and in the pdf.js worker) until destroy().
+
+const MAX_PIXEL_RATIO = 1.5;          // cap canvas resolution for memory
+const MAX_CANVAS_PIXELS = 4096 * 4096; // hard cap per page canvas
+const MAX_CSS_SCALE = 1.6;            // don't blow small pages up too far
+const MIN_CSS_SCALE = 0.3;
+const PAGE_GUTTER = 48;               // horizontal padding inside the desk
+const PULSE_MS = 200;
+
+/**
+ * Convert a rect in PDF user space ([x0, y0, x1, y1], origin bottom-left)
+ * into CSS pixels relative to the top-left of the rendered page.
+ * Works with pdf.js viewports that have convertToViewportRectangle (older
+ * releases) or only convertToViewportPoint (6.x).
+ */
+export function toViewportRect(viewport, rect) {
+  let x0, y0, x1, y1;
+  if (typeof viewport.convertToViewportRectangle === 'function') {
+    [x0, y0, x1, y1] = viewport.convertToViewportRectangle(rect);
+  } else {
+    [x0, y0] = viewport.convertToViewportPoint(rect[0], rect[1]);
+    [x1, y1] = viewport.convertToViewportPoint(rect[2], rect[3]);
+  }
+  const left = Math.min(x0, x1);
+  const top = Math.min(y0, y1);
+  return { left, top, width: Math.abs(x1 - x0), height: Math.abs(y1 - y0) };
+}
+
+/** Pick a canvas pixel ratio: device ratio, capped, and shrunk for huge pages. */
+export function pixelRatioFor(cssWidth, cssHeight, deviceRatio = 1) {
+  let ratio = Math.min(Math.max(deviceRatio || 1, 1), MAX_PIXEL_RATIO);
+  const pixels = cssWidth * cssHeight * ratio * ratio;
+  if (pixels > MAX_CANVAS_PIXELS) ratio *= Math.sqrt(MAX_CANVAS_PIXELS / pixels);
+  return ratio;
+}
+
+/** One CSS scale for the whole document so pages line up: fit the widest page. */
+export function fitScale(availableWidth, pages) {
+  const widest = Math.max(1, ...pages.map((p) => p.width || 612));
+  const s = (availableWidth - PAGE_GUTTER) / widest;
+  return Math.min(MAX_CSS_SCALE, Math.max(MIN_CSS_SCALE, s));
+}
+
+function prefersReducedMotion() {
+  return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+export class Viewer {
+  /**
+   * @param {HTMLElement} pagesEl  container the page boxes go into
+   * @param {HTMLElement} scrollEl the scrolling desk (or a non-scrolling box on mobile)
+   * @param {{ onMarkClick?: (index: number) => void }} options
+   */
+  constructor(pagesEl, scrollEl, { onMarkClick } = {}) {
+    this.pagesEl = pagesEl;
+    this.scrollEl = scrollEl;
+    this.onMarkClick = onMarkClick || (() => {});
+    this.doc = null;
+    this.pdfjs = null;
+    this.findings = [];
+    this.pageInfo = [];
+    this.slots = [];        // per page: { el, canvas, page, viewport, task, rendered, marked, visible }
+    this.scale = 1;
+    this.observer = null;
+    this.resizeObserver = null;
+    this.generation = 0;
+    this.lastWidth = 0;
+    this.current = -1;
+  }
+
+  async load(bytes, pdfjs, report) {
+    this.destroy();
+    const gen = ++this.generation;
+    this.pdfjs = pdfjs;
+    this.findings = report.findings || [];
+    // pdf.js transfers the buffer to its worker, so give it its own copy.
+    const task = pdfjs.getDocument({
+      data: bytes.slice(),
+      isEvalSupported: false,
+      enableXfa: false,
+      stopAtErrors: false,
+    });
+    this.loadingTask = task;
+    const doc = await task.promise;
+    if (gen !== this.generation) { doc.destroy(); return; }
+    this.doc = doc;
+
+    const count = doc.numPages;
+    this.pageInfo = [];
+    for (let n = 1; n <= count; n++) {
+      const p = (report.pages || []).find((q) => q.n === n);
+      this.pageInfo.push({ n, width: p?.width || 612, height: p?.height || 792 });
+    }
+    this.layout();
+    this.watchResize();
+  }
+
+  /** Build (or rebuild) the page boxes at the current fit scale. */
+  layout() {
+    const gen = this.generation;
+    this.teardownPages();
+    this.lastWidth = this.scrollEl.clientWidth;
+    this.scale = fitScale(this.lastWidth || 800, this.pageInfo);
+
+    const frag = document.createDocumentFragment();
+    this.slots = this.pageInfo.map((info) => {
+      const el = document.createElement('div');
+      el.className = 'page';
+      el.dataset.page = String(info.n);
+      el.setAttribute('role', 'group');
+      el.setAttribute('aria-label', `Page ${info.n}`);
+      el.style.width = `${Math.round(info.width * this.scale)}px`;
+      el.style.height = `${Math.round(info.height * this.scale)}px`;
+      const num = document.createElement('span');
+      num.className = 'page-num';
+      num.textContent = String(info.n);
+      num.setAttribute('aria-hidden', 'true');
+      el.append(num);
+      frag.append(el);
+      return { n: info.n, el, canvas: null, page: null, viewport: null, task: null, rendered: false, marked: false, visible: false, gen };
+    });
+    this.pagesEl.append(frag);
+
+    // On desktop the desk scrolls; on mobile the window does.
+    const scrolls = getComputedStyle(this.scrollEl).overflowY;
+    const root = scrolls === 'auto' || scrolls === 'scroll' ? this.scrollEl : null;
+    this.observer = new IntersectionObserver((entries) => this.onIntersect(entries), {
+      root,
+      rootMargin: '600px 0px',
+      threshold: 0,
+    });
+    for (const slot of this.slots) {
+      slot.el.__slot = slot;
+      this.observer.observe(slot.el);
+    }
+  }
+
+  watchResize() {
+    if (typeof ResizeObserver !== 'function') return;
+    let timer = 0;
+    this.resizeObserver = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!this.doc) return;
+        const w = this.scrollEl.clientWidth;
+        if (Math.abs(w - this.lastWidth) < 24) return;
+        const keep = this.firstVisiblePage();
+        this.layout();
+        if (keep) this.slots[keep - 1]?.el.scrollIntoView({ block: 'start' });
+      }, 150);
+    });
+    this.resizeObserver.observe(this.scrollEl);
+  }
+
+  firstVisiblePage() {
+    const s = this.slots.find((x) => x.visible);
+    return s ? s.n : 0;
+  }
+
+  onIntersect(entries) {
+    for (const entry of entries) {
+      const slot = entry.target.__slot;
+      if (!slot) continue;
+      slot.visible = entry.isIntersecting;
+      if (entry.isIntersecting) this.renderPage(slot).catch(() => {});
+      else this.releasePage(slot);
+    }
+  }
+
+  /** Fetch the page, size its box from the real viewport and draw its marks. */
+  async preparePage(slot) {
+    if (slot.viewport) return slot;
+    if (!slot.preparing) {
+      slot.preparing = (async () => {
+        const page = await this.doc.getPage(slot.n);
+        if (slot.gen !== this.generation) return slot;
+        slot.page = page;
+        slot.viewport = page.getViewport({ scale: this.scale });
+        slot.el.style.width = `${Math.round(slot.viewport.width)}px`;
+        slot.el.style.height = `${Math.round(slot.viewport.height)}px`;
+        this.drawMarks(slot);
+        return slot;
+      })();
+    }
+    return slot.preparing;
+  }
+
+  async renderPage(slot) {
+    if (slot.rendered || slot.task) return;
+    try {
+      await this.preparePage(slot);
+    } catch {
+      this.showPageError(slot, 'This page could not be drawn.');
+      return;
+    }
+    if (!slot.visible || slot.rendered || slot.task || slot.gen !== this.generation) return;
+
+    const vp = slot.viewport;
+    const ratio = pixelRatioFor(vp.width, vp.height, window.devicePixelRatio || 1);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(vp.width * ratio));
+    canvas.height = Math.max(1, Math.floor(vp.height * ratio));
+    canvas.setAttribute('aria-hidden', 'true');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const params = { canvasContext: ctx, viewport: vp };
+    if (ratio !== 1) params.transform = [ratio, 0, 0, ratio, 0, 0];
+
+    slot.task = slot.page.render(params);
+    try {
+      await slot.task.promise;
+      if (slot.gen !== this.generation || !slot.visible) { canvas.width = 0; canvas.height = 0; return; }
+      slot.canvas?.remove();
+      slot.canvas = canvas;
+      slot.el.prepend(canvas);
+      slot.rendered = true;
+    } catch (err) {
+      canvas.width = 0; canvas.height = 0;
+      if (err?.name !== 'RenderingCancelledException') this.showPageError(slot, 'This page could not be drawn.');
+    } finally {
+      slot.task = null;
+    }
+  }
+
+  /** Free the canvas of a page that has scrolled well out of view. */
+  releasePage(slot) {
+    if (slot.task) { slot.task.cancel(); slot.task = null; }
+    if (slot.canvas) {
+      slot.canvas.width = 0;
+      slot.canvas.height = 0;
+      slot.canvas.remove();
+      slot.canvas = null;
+    }
+    slot.rendered = false;
+    slot.page?.cleanup?.();
+  }
+
+  showPageError(slot, text) {
+    if (slot.el.querySelector('.page-error')) return;
+    const p = document.createElement('p');
+    p.className = 'page-error';
+    p.textContent = text;
+    slot.el.append(p);
+  }
+
+  drawMarks(slot) {
+    if (slot.marked) return;
+    slot.marked = true;
+    this.findings.forEach((f, index) => {
+      if (f.page !== slot.n || !Array.isArray(f.rect) || f.rect.length !== 4) return;
+      const r = toViewportRect(slot.viewport, f.rect);
+      const mark = document.createElement('button');
+      mark.type = 'button';
+      mark.className = 'mark';
+      mark.dataset.index = String(index);
+      mark.dataset.severity = f.severity === 'leak' ? 'leak' : 'warn';
+      mark.style.left = `${r.left}px`;
+      mark.style.top = `${r.top}px`;
+      mark.style.width = `${r.width}px`;
+      mark.style.height = `${r.height}px`;
+      mark.setAttribute('aria-label', `${f.severity === 'leak' ? 'Leak' : 'Warning'} on page ${slot.n}: ${f.title}`);
+      if (index === this.current) mark.classList.add('is-current');
+      mark.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setCurrent(index);
+        this.onMarkClick(index);
+      });
+      slot.el.append(mark);
+    });
+  }
+
+  setCurrent(index) {
+    this.current = index;
+    for (const m of this.pagesEl.querySelectorAll('.mark.is-current')) m.classList.remove('is-current');
+    for (const m of this.pagesEl.querySelectorAll(`.mark[data-index="${index}"]`)) m.classList.add('is-current');
+  }
+
+  /** Scroll to a finding's page (and box, if it has one) and pulse its outline once. */
+  async showFinding(index) {
+    const f = this.findings[index];
+    if (!f || f.page == null) return;
+    const slot = this.slots[f.page - 1];
+    if (!slot) return;
+    this.setCurrent(index);
+    try { await this.preparePage(slot); } catch { /* still scroll to the page */ }
+    const mark = slot.el.querySelector(`.mark[data-index="${index}"]`);
+    if (mark) {
+      mark.scrollIntoView({ block: 'center', inline: 'nearest' });
+      this.pulse(mark);
+    } else {
+      slot.el.scrollIntoView({ block: 'start' });
+    }
+  }
+
+  pulse(mark) {
+    if (prefersReducedMotion() || typeof mark.animate !== 'function') return;
+    mark.animate(
+      [
+        { outlineOffset: '0px', outlineWidth: '3px' },
+        { outlineOffset: '5px', outlineWidth: '3px' },
+        { outlineOffset: '0px', outlineWidth: '3px' },
+      ],
+      { duration: PULSE_MS, easing: 'ease-out' },
+    );
+  }
+
+  teardownPages() {
+    this.observer?.disconnect();
+    this.observer = null;
+    for (const slot of this.slots) {
+      slot.gen = -1;
+      if (slot.task) slot.task.cancel();
+      if (slot.canvas) { slot.canvas.width = 0; slot.canvas.height = 0; }
+    }
+    this.slots = [];
+    this.pagesEl.replaceChildren();
+  }
+
+  destroy() {
+    this.generation++;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.teardownPages();
+    this.loadingTask?.destroy?.();
+    this.loadingTask = null;
+    this.doc = null;
+    this.findings = [];
+    this.pageInfo = [];
+    this.current = -1;
+  }
+}

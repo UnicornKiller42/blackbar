@@ -1,0 +1,9 @@
+node_modules/
+.DS_Store
+.claude/
+CLAUDE.md
+AGENTS.md
+.cursor/
+.cursorrules
+*.log
+.scratch/

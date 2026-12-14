@@ -1,0 +1,13 @@
+{
+  "name": "blackbar",
+  "short_name": "blackbar",
+  "description": "Check a redacted PDF for leaks before you publish it. Runs entirely on your device.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fbfaf7",
+  "theme_color": "#fbfaf7",
+  "icons": [
+    { "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

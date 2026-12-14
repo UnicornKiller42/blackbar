@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="Check a redacted PDF for leaks before you publish it. Runs entirely in your browser.">
+<meta name="theme-color" content="#fbfaf7">
+<title>blackbar: check a redacted PDF before you publish</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+<link rel="modulepreload" href="src/app.js">
+<script type="module" src="src/app.js"></script>
+</head>
+<body class="is-empty">
+<header class="topbar">
+  <span class="wordmark">blackbar</span>
+  <span class="filename" id="filename" title=""></span>
+  <span class="topbar-spacer"></span>
+  <button type="button" class="btn btn-quiet" id="try-sample">Try a sample</button>
+  <button type="button" class="btn btn-primary" id="open-pdf">Open PDF</button>
+  <input type="file" id="file-input" accept="application/pdf,.pdf" class="visually-hidden" tabindex="-1" aria-hidden="true">
+</header>
+
+<main class="workspace">
+  <section class="empty" id="empty" aria-labelledby="empty-title">
+    <button type="button" class="dropzone" id="dropzone">
+      <span class="dropzone-title" id="empty-title">Drop a redacted PDF to check it before you publish.</span>
+      <span class="dropzone-sub">It's checked on this device. Nothing is uploaded.</span>
+    </button>
+    <div class="samples" role="group" aria-label="Sample files">
+      <span class="label">Samples</span>
+      <button type="button" class="chip" data-sample="examples/good.pdf">Good redaction</button>
+      <button type="button" class="chip" data-sample="examples/box-over-text.pdf">Box over text</button>
+      <button type="button" class="chip" data-sample="examples/old-revision.pdf">Old revision kept</button>
+    </div>
+  </section>
+
+  <aside class="checks-panel" id="checks-panel" aria-label="Verdict and checks" hidden>
+    <div class="verdict" id="verdict" role="status" aria-live="polite">
+      <p class="verdict-line" id="verdict-line"></p>
+      <p class="verdict-sub" id="verdict-sub"></p>
+    </div>
+    <div class="checks-head">
+      <span class="label">Checks</span>
+      <label class="toggle">
+        <input type="checkbox" id="show-recovered">
+        <span class="toggle-track" aria-hidden="true"></span>
+        <span>Show recovered text</span>
+      </label>
+    </div>
+    <ul class="checks" id="checks"></ul>
+  </aside>
+
+  <section class="viewer" id="viewer" aria-label="Pages" hidden>
+    <div class="pages" id="pages"></div>
+  </section>
+</main>
+
+<footer class="statusbar">
+  <span class="status-text" id="status" role="status" aria-live="polite">Ready.</span>
+  <span class="status-local">Processed on this device</span>
+</footer>
+
+<div class="drop-veil" id="drop-veil" aria-hidden="true"><span>Drop the PDF to check it</span></div>
+</body>
+</html>
