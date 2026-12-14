@@ -54,3 +54,23 @@ test('status line and plain errors', opts, () => {
   assert.ok(app.looksLikePdf(new TextEncoder().encode('%PDF-1.7\n')));
   assert.ok(!app.looksLikePdf(new Uint8Array([0x50, 0x4b, 3, 4])));
 });
+
+test('warnings from the newer checks never count as leaks, and keep their check status', opts, () => {
+  const report = {
+    checks: [
+      { id: 'under-box', name: 'Text under boxes', status: 'warn', count: 2 },
+      { id: 'unapplied', name: 'Unapplied redactions', status: 'warn', count: 1 },
+    ],
+    findings: [
+      { check: 'under-box', severity: 'warn', page: 1, rect: [0, 0, 612, 792], title: 'Text under a page-sized image on page 1', recovered: 'x' },
+      { check: 'under-box', severity: 'warn', page: 1, rect: [1, 1, 9, 9], title: 'Text under an image on page 1', recovered: 'y' },
+      { check: 'unapplied', severity: 'warn', page: 1, rect: [1, 1, 9, 9], title: 'Redaction mark over no text on page 1' },
+    ],
+  };
+  const v = app.verdictFor(report);
+  assert.equal(v.tone, 'warn');
+  assert.equal(v.line, 'No leaks, 3 warnings to review');
+  const checks = app.orderedChecks(report);
+  assert.equal(checks.find((c) => c.id === 'under-box').status, 'warn');
+  assert.equal(checks.find((c) => c.id === 'unapplied').status, 'warn');
+});

@@ -163,3 +163,75 @@ test('SHA-256 is hex of the bytes', opts, async () => {
   const hex = await app.sha256Hex(new TextEncoder().encode('abc'));
   assert.equal(hex, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 });
+
+// ---------------------------------------------------------------- newer finding types
+
+const NEW_TYPES = {
+  pageCount: 2,
+  checks: [
+    { id: 'under-box', name: 'Text under boxes', status: 'leak', count: 4 },
+    { id: 'unapplied', name: 'Unapplied redactions', status: 'warn', count: 1 },
+    { id: 'hidden', name: 'Hidden text', status: 'leak', count: 2 },
+  ],
+  findings: [
+    { check: 'under-box', severity: 'warn', page: 1, rect: [0, 0, 612, 792], title: 'Text under a page-sized image on page 1',
+      detail: 'An image the size of the page is drawn over 12 characters.', fix: 'Remove the text layer.', recovered: 'SCAN WORDS' },
+    { check: 'under-box', severity: 'warn', page: 1, rect: [10, 10, 50, 20], title: 'Text under a soft-masked box on page 1',
+      detail: 'Coverage could not be proven.', fix: 'Remove the text.', recovered: 'MASKED WORDS' },
+    { check: 'under-box', severity: 'leak', page: 2, rect: [10, 10, 50, 20], title: 'White text on a white box on page 2',
+      detail: 'The text is printed in the same colour as the box.', fix: 'Remove the text.', recovered: 'WHITE WORDS' },
+    { check: 'under-box', severity: 'leak', page: 2, rect: [100, 500, 220, 514], title: 'Form field text under a box on page 2',
+      detail: 'A form field under the box still holds a value.', fix: 'Clear the field.', recovered: 'FIELD VALUE' },
+    { check: 'unapplied', severity: 'warn', page: 2, rect: [5, 5, 40, 15], title: 'Redaction mark over no text on page 2',
+      detail: 'A redaction mark is still in the file here, but no text was found under it.', fix: 'Look at this area.' },
+    { check: 'hidden', severity: 'leak', page: 1, rect: [72, 600, 300, 620], title: 'Text clipped out of view on page 1',
+      detail: '1 line of text are drawn outside a clipping path.', fix: 'Delete the clipped text.', recovered: 'CLIPPED WORDS' },
+    { check: 'hidden', severity: 'leak', page: 2, rect: null, title: 'Text outside the visible page on page 2',
+      detail: '1 line of text are placed outside the visible area.', fix: 'Remove the cropped-away content.', recovered: 'OFFPAGE WORDS' },
+  ],
+};
+const SECRETS = ['SCAN WORDS', 'MASKED WORDS', 'WHITE WORDS', 'FIELD VALUE', 'CLIPPED WORDS', 'OFFPAGE WORDS'];
+
+test('newer finding types: verdict counts leaks and warnings apart', opts, () => {
+  const v = app.verdictFor(NEW_TYPES);
+  assert.equal(v.tone, 'leak');
+  assert.equal(v.line, '4 leaks on 2 pages');
+  assert.match(v.sub, /^Plus 3 warnings to review\./);
+  const md = app.buildReportText({ name: 'x.pdf', sha256: SHA, date: DATE, report: NEW_TYPES });
+  assert.ok(md.includes('- Verdict: **4 leaks on 2 pages**'));
+  assert.ok(md.includes('| Unapplied redactions | ! Warning | 1 |'), 'a check with only warnings is not listed as passed');
+  assert.ok(md.includes('| Text under boxes | ✕ Leak | 4 |'));
+  assert.deepEqual(app.fileSummary({ state: 'done', report: NEW_TYPES }).text, '4 leaks');
+});
+
+test('newer finding types: each has its severity label, grouped by check', opts, () => {
+  const md = app.buildReportText({ name: 'x.pdf', sha256: SHA, date: DATE, report: NEW_TYPES });
+  const lines = [
+    '1. **Page 1** (Warning): Text under a page-sized image on page 1',
+    '2. **Page 1** (Warning): Text under a soft-masked box on page 1',
+    '3. **Page 2** (Leak): White text on a white box on page 2',
+    '4. **Page 2** (Leak): Form field text under a box on page 2',
+    '5. **Page 2** (Warning): Redaction mark over no text on page 2',
+    '6. **Page 1** (Leak): Text clipped out of view on page 1',
+    '7. **Page 2** (Leak): Text outside the visible page on page 2',
+  ];
+  let last = -1;
+  for (const line of lines) {
+    const at = md.indexOf(line);
+    assert.ok(at > last, `in order: ${line}`);
+    last = at;
+  }
+  assert.ok(md.indexOf('### Text under boxes') < md.indexOf('### Unapplied redactions'));
+  assert.ok(md.indexOf('### Unapplied redactions') < md.indexOf('### Hidden text'));
+});
+
+test('newer finding types: recovered text, form field values included, stays behind the toggle', opts, () => {
+  const off = app.buildReportText({ name: 'x.pdf', sha256: SHA, date: DATE, report: NEW_TYPES });
+  for (const s of SECRETS) assert.ok(!off.includes(s), `${s} left out with the toggle off`);
+  const on = app.buildReportText({ name: 'x.pdf', sha256: SHA, date: DATE, report: NEW_TYPES, includeRecovered: true });
+  const head = on.indexOf('## Recovered text');
+  for (const s of SECRETS) assert.ok(on.indexOf(s) > head, `${s} under the recovered heading`);
+  assert.ok(on.includes('Finding 4, page 2 (Text under boxes):\n\n```text\nFIELD VALUE\n```'));
+  // The mark over no text recovers nothing, so it gets no entry.
+  assert.ok(!on.includes('Finding 5,'));
+});

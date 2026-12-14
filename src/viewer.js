@@ -67,6 +67,26 @@ export function pageDisplaySize(reportPage, pageProxy) {
   return rotatedSize(width, height, pageProxy?.rotate);
 }
 
+/**
+ * Indices of the findings drawn as outlines on page n, bottom to top.
+ * Findings without a usable rect (null, wrong length, non-finite numbers)
+ * are left out rather than drawn at 0,0. Warnings go below leaks, so a leak
+ * box that also has a warning on the same rect (a comment under a box plus
+ * its width, say) stays red and opens the leak when clicked. Within a
+ * severity, bigger boxes go below, so a page-sized image warning never
+ * covers the smaller boxes on it.
+ */
+export function markOrder(findings, n) {
+  const area = (r) => Math.abs((r[2] - r[0]) * (r[3] - r[1]));
+  return (findings || [])
+    .map((f, index) => ({ f, index }))
+    .filter(({ f }) => f && f.page === n && Array.isArray(f.rect) && f.rect.length === 4 && f.rect.every(Number.isFinite))
+    .sort((a, b) => ((a.f.severity === 'leak') - (b.f.severity === 'leak'))
+      || (area(b.f.rect) - area(a.f.rect))
+      || (a.index - b.index))
+    .map((x) => x.index);
+}
+
 function prefersReducedMotion() {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
@@ -274,8 +294,12 @@ export class Viewer {
   drawMarks(slot) {
     if (slot.marked) return;
     slot.marked = true;
+    // DOM (and tab) order stays the engine's; z-index puts leaks and small
+    // boxes on top (see markOrder).
+    const order = markOrder(this.findings, slot.n);
+    const layer = new Map(order.map((index, k) => [index, k + 1]));
     this.findings.forEach((f, index) => {
-      if (f.page !== slot.n || !Array.isArray(f.rect) || f.rect.length !== 4) return;
+      if (!layer.has(index)) return;
       const r = toViewportRect(slot.viewport, f.rect);
       const mark = document.createElement('button');
       mark.type = 'button';
@@ -286,6 +310,7 @@ export class Viewer {
       mark.style.top = `${r.top}px`;
       mark.style.width = `${r.width}px`;
       mark.style.height = `${r.height}px`;
+      mark.style.zIndex = String(layer.get(index));
       mark.setAttribute('aria-label', `${f.severity === 'leak' ? 'Leak' : 'Warning'} on page ${slot.n}: ${f.title}`);
       if (index === this.current) mark.classList.add('is-current');
       mark.addEventListener('click', (e) => {

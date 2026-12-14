@@ -1,7 +1,7 @@
 // Pure geometry helpers of the page viewer, run without a browser.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { toViewportRect, pixelRatioFor, fitScale, rotatedSize, pageDisplaySize } from '../src/viewer.js';
+import { toViewportRect, pixelRatioFor, fitScale, rotatedSize, pageDisplaySize, markOrder } from '../src/viewer.js';
 
 // A minimal stand-in for a pdf.js PageViewport (6.x has only convertToViewportPoint).
 function fakeViewport({ width, height, scale, rotation = 0 }) {
@@ -79,4 +79,44 @@ test('page display size prefers the rotation-aware viewport', () => {
 test('fit scale uses the rotated width', () => {
   const pages = [rotatedSize(612, 792, 90)];
   assert.equal(fitScale(840, pages), 1);
+});
+
+test('marks skip findings without a usable rect instead of drawing them at 0,0', () => {
+  const findings = [
+    { check: 'hidden', severity: 'leak', page: 1, rect: null, title: 'Text outside the visible page on page 1' },
+    { check: 'metadata', severity: 'warn', page: null, rect: null, title: 'Author is set' },
+    { check: 'hidden', severity: 'leak', page: 1, rect: [0, NaN, 10, 10], title: 'broken' },
+    { check: 'hidden', severity: 'leak', page: 1, rect: [0, 0, 10], title: 'short' },
+    { check: 'hidden', severity: 'leak', page: 1, rect: [72, 600, 300, 620], title: 'Text clipped out of view on page 1' },
+    { check: 'under-box', severity: 'leak', page: 2, rect: [72, 600, 300, 620], title: 'other page' },
+  ];
+  assert.deepEqual(markOrder(findings, 1), [4]);
+  assert.deepEqual(markOrder(findings, 2), [5]);
+  assert.deepEqual(markOrder(findings, 3), []);
+  assert.deepEqual(markOrder(undefined, 1), []);
+});
+
+test('a leak box stays on top of a warning on the same rect', () => {
+  // A comment under a box (leak, drawn with the cover box rect) and that
+  // box's width (warning, same rect, comes later in the engine order).
+  const box = [100, 500, 220, 514];
+  const findings = [
+    { check: 'under-box', severity: 'leak', page: 1, rect: box, title: 'Comment text under a box on page 1', recovered: 'secret' },
+    { check: 'widths', severity: 'warn', page: 1, rect: box, title: 'Box on page 1 fits about 20 characters' },
+  ];
+  const order = markOrder(findings, 1);
+  assert.deepEqual(order, [1, 0], 'the warning is drawn first, the leak on top');
+});
+
+test('a page-sized image warning sits under the smaller boxes on the page', () => {
+  const findings = [
+    { check: 'under-box', severity: 'leak', page: 1, rect: [100, 500, 220, 514], title: 'Text under a black box on page 1' },
+    { check: 'under-box', severity: 'warn', page: 1, rect: [0, 0, 612, 792], title: 'Text under a page-sized image on page 1' },
+    { check: 'under-box', severity: 'warn', page: 1, rect: [300, 300, 340, 312], title: 'Text under a soft-masked box on page 1' },
+    { check: 'unapplied', severity: 'warn', page: 1, rect: [50, 50, 90, 60], title: 'Redaction mark over no text on page 1' },
+  ];
+  const order = markOrder(findings, 1);
+  assert.equal(order[0], 1, 'the page-sized warning is at the bottom');
+  assert.equal(order[order.length - 1], 0, 'the leak is on top');
+  assert.deepEqual(order.slice(1, 3).sort(), [2, 3]);
 });

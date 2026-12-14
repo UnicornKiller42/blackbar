@@ -16,10 +16,10 @@ if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
 export const CHECK_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths'];
 
 const CHECK_INFO = {
-  'under-box': { name: 'Text under boxes', about: 'Text that is still in the file underneath a black box.' },
+  'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box.' },
   unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied.' },
   revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction.' },
-  hidden: { name: 'Hidden text', about: 'White, tiny, off-page or hidden-layer text.' },
+  hidden: { name: 'Hidden text', about: 'White, tiny, clipped, off-page or hidden-layer text.' },
   metadata: { name: 'Metadata', about: 'Author, title, comments and other document properties.' },
   attachments: { name: 'Attachments', about: 'Files embedded inside the PDF.' },
   widths: { name: 'Box widths', about: 'How many characters each box could hide. It never guesses words.' },

@@ -449,6 +449,7 @@ body.show-recovered .recovered { display: block; }
   background: #fff;
   border: 1px solid var(--hair);
   scroll-margin: 24px;
+  isolation: isolate; /* mark z-indexes stay inside the page */
 }
 .page canvas { display: block; width: 100%; height: 100%; }
 .page-num {
