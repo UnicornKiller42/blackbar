@@ -1,4 +1,4 @@
-name: blackbar
+name: blackbar redaction check
 description: Fail the build when a redacted PDF still leaks the text under its black boxes.
 branding:
   icon: eye-off
