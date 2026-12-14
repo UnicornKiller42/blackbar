@@ -137,15 +137,21 @@ function fontInfo(page, id, cache) {
 }
 
 /**
- * @returns {{ glyphs, runs, rects, images }}
+ * @returns {{ glyphs, runs, rects, images, shapes }}
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
- *           masked: solid and fully opaque, but drawn under a soft mask)
- *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask }
- *          (cover: a single image placement; objId / inline: where its pixels are)
+ *           masked: solid and fully opaque, but drawn under a soft mask;
+ *           pattern: filled with a pattern or gradient)
+ *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm }
+ *          (cover: a single image placement; objId / inline: where its pixels are;
+ *           ctm: maps the image's unit square onto the page)
+ *   shape: { box, idx, rgb, lum, alpha, pattern, ocHidden, annot }
+ *          (bounding box of a fill that is not a rectangle: rounded boxes,
+ *           circles, and gradient fills (sh) of the clip. Only used to tell
+ *           whether light text sits on something coloured, never as a cover.)
  */
 export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const name = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k]));
@@ -154,11 +160,13 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const runs = [];
   const rects = [];
   const images = [];
+  const shapes = [];
 
   const fresh = () => ({
     ctm: IDENTITY,
     rgb: [0, 0, 0],
     fillOk: true, // solid colour (not a pattern / transparent)
+    pattern: false, // pattern or gradient fill
     alpha: 1,
     smask: false,
     font: null,
@@ -314,6 +322,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         if (c) {
           g.rgb = c;
           g.fillOk = true;
+          g.pattern = false;
         }
         break;
       }
@@ -322,13 +331,22 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         if (c) {
           g.rgb = c;
           g.fillOk = true;
+          g.pattern = false;
         } else {
           g.fillOk = false; // pattern or shading fill
+          g.pattern = true;
         }
         break;
       }
       case 'setFillTransparent':
         g.fillOk = false;
+        g.pattern = false;
+        break;
+      case 'shadingFill':
+        // sh paints a gradient over the whole clip.
+        if (!inMask && g.clip) {
+          shapes.push({ box: g.clip, idx: i, rgb: null, lum: null, alpha: 0, pattern: true, ocHidden: ocHidden(), annot });
+        }
         break;
       case 'beginMarkedContent':
         oc.push(false);
@@ -423,7 +441,21 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         }
         if (!FILL_OPS.has(paintOp) || inMask) break;
         const data = Array.isArray(args[1]) ? args[1][0] : args[1];
-        for (const box of rectsFromPath(data, g.ctm)) {
+        const found = rectsFromPath(data, g.ctm);
+        const mm = args?.[2];
+        if (!found.length && mm && mm.length === 4 && [...mm].every(Number.isFinite) && mm[0] < mm[2] && mm[1] < mm[3]) {
+          shapes.push({
+            box: bboxOf(g.ctm, mm[0], mm[1], mm[2], mm[3]),
+            idx: i,
+            rgb: g.rgb,
+            lum: luminance(g.rgb),
+            alpha: g.fillOk && !g.smask ? g.alpha : 0,
+            pattern: g.pattern && !g.smask,
+            ocHidden: ocHidden(),
+            annot,
+          });
+        }
+        for (const box of found) {
           rects.push({
             box,
             idx: i,
@@ -432,6 +464,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             opaque: g.fillOk && g.alpha >= 0.99 && !g.smask,
             alpha: g.fillOk && !g.smask ? g.alpha : 0,
             masked: g.smask && g.fillOk && g.alpha >= 0.99,
+            pattern: g.pattern && !g.smask,
             ocHidden: ocHidden(),
             annot,
           });
@@ -457,10 +490,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
               inline: op === 'paintInlineImageXObject' ? args?.[0] ?? null : null,
               alpha: g.alpha,
               smask: g.smask,
+              ctm: g.ctm,
             });
           }
         }
     }
   }
-  return { glyphs, runs, rects, images };
+  return { glyphs, runs, rects, images, shapes };
 }

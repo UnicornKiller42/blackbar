@@ -169,6 +169,46 @@ function pixelStats(img) {
   return { transparent, dark: hi < DARK };
 }
 
+// Glyphs (drawn before the image) that show through transparent pixels of an
+// RGBA image: a signature or stamp on top of a line hides nothing. Five points
+// inside each glyph are looked up; a glyph is clear if two or more fall on
+// pixels that let it show: (nearly) fully transparent, or half-transparent
+// and not dark (coloured stamp ink). A pen stroke across a letter leaves it
+// readable, a solid bar covers all five. Half-transparent dark pixels count
+// as covering, like a see-through box.
+function clearGlyphs(model, im, img) {
+  const clear = new Set();
+  const { width: w, height: h, kind, data } = img || {};
+  const m = im.ctm;
+  if (kind !== 3 || !data || !m || data.length < w * h * 4) return clear;
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (!det) return clear;
+  const shows = (x, y) => {
+    const dx = x - m[4], dy = y - m[5];
+    const u = (m[3] * dx - m[2] * dy) / det;
+    const v = (m[0] * dy - m[1] * dx) / det;
+    if (u < 0 || u >= 1 || v <= 0 || v > 1) return true; // off the image
+    const px = Math.min(w - 1, Math.floor(u * w));
+    const py = Math.min(h - 1, Math.floor((1 - v) * h));
+    const o = (py * w + px) * 4;
+    const a = data[o + 3];
+    if (a < 64) return true;
+    return a < 250 && luminance([data[o] / 255, data[o + 1] / 255, data[o + 2] / 255]) >= DARK;
+  };
+  for (const run of model.runs) {
+    if (run.idx > im.idx || !overlaps(run.box, im.box)) continue;
+    for (const gi of run.glyphs) {
+      const [x0, y0, x1, y1] = model.glyphs[gi].box;
+      const xs = [0.5, 0.25, 0.75, 0.25, 0.75].map((f) => x0 + f * (x1 - x0));
+      const ys = [0.5, 0.25, 0.25, 0.75, 0.75].map((f) => y0 + f * (y1 - y0));
+      let n = 0;
+      for (let k = 0; k < 5; k++) if (shows(xs[k], ys[k])) n++;
+      if (n >= 2) clear.add(gi);
+    }
+  }
+  return clear;
+}
+
 // ---------------------------------------------------------------- per-page model
 
 async function loadPage(pdfjs, doc, n, ocConfig) {
@@ -187,7 +227,9 @@ async function loadPage(pdfjs, doc, n, ocConfig) {
       im.cover && !im.annot && !im.ocHidden &&
       (model.runs.some((r) => r.idx < im.idx && overlaps(r.box, im.box)) || textAnnots.some((b) => overlaps(b, im.box)))
     ) {
-      im.pixels = pixelStats(await imagePixels(page, im));
+      const img = await imagePixels(page, im);
+      im.pixels = pixelStats(img);
+      if (im.pixels?.transparent) im.clear = clearGlyphs(model, im, img);
     }
     im.inline = null;
   }
@@ -223,7 +265,7 @@ function imageBox(im, view) {
   const px = im.pixels;
   const page = coverage(view, im.box) >= 0.9;
   const opaque = !page && !!px && !px.transparent && im.alpha >= 0.99 && !im.smask;
-  return { image: true, box: im.box, idx: im.idx, page, unread: !px, opaque, dark: opaque && px.dark };
+  return { image: true, box: im.box, idx: im.idx, page, unread: !px, opaque, dark: opaque && px.dark, clear: im.clear };
 }
 
 function checkUnderBox(p, out) {
@@ -244,7 +286,7 @@ function checkUnderBox(p, out) {
     for (const gi of run.glyphs) {
       const g = p.glyphs[gi];
       for (const r of candidates) {
-        if (coverage(g.box, r.box) <= 0.5 || (r.image && invisible)) continue;
+        if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
         if (r.idx > g.idx) {
           if (!covered.has(r)) covered.set(r, []);
           covered.get(r).push(g);
@@ -503,7 +545,40 @@ function checkUnapplied(p, out) {
 
 // ---------------------------------------------------------------- check: hidden text
 
-function checkHidden(p, out, underGlyphs) {
+// A fill that leaves the page visibly coloured where it is drawn: a gradient,
+// or a solid colour that, blended over white at its opacity, is not near white
+// (a 50% black box is mid grey, so white text on it can be read).
+function paintsColour(r) {
+  if (r.pattern) return true;
+  if (r.opaque) return r.lum <= LIGHT;
+  if (!(r.alpha > 0)) return false;
+  return r.alpha * r.lum + (1 - r.alpha) <= LIGHT;
+}
+
+// Lines of text a reader sees on page p: shown, readable, on the page and
+// inside their clip. Used to tell pagination overflow from hidden text.
+function shownLines(p) {
+  if (p.shown) return p.shown;
+  p.shown = new Set();
+  for (const run of p.runs) {
+    const text = clean(run.str);
+    const mode = run.mode % 8;
+    if (!text || run.ocHidden || run.annot || mode === 3 || mode === 7 || !(run.alpha > 0) || run.size < 2) continue;
+    const gl = run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space);
+    const clip = run.clip && [run.clip[0] - 0.5, run.clip[1] - 0.5, run.clip[2] + 0.5, run.clip[3] + 0.5];
+    if (gl.every((g) => overlaps(g.box, p.view) && (!clip || overlaps(g.box, clip)))) p.shown.add(text);
+  }
+  return p.shown;
+}
+
+function checkHidden(p, out, underGlyphs, neighbours = []) {
+  // Paginating printers (AppKit's text system, for one) draw a whole block on
+  // every page it touches and clip it to the page: the lines past the edge
+  // are the ones shown on the page before or after. Not hidden.
+  const overflow = (run) => {
+    const text = clean(run.str);
+    return neighbours.some((q) => shownLines(q).has(text));
+  };
   const groups = new Map(); // category -> { runs, box }
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
@@ -535,8 +610,10 @@ function checkHidden(p, out, underGlyphs) {
     const fills = mode === 0 || mode === 2 || mode === 4 || mode === 6;
     if (fills && (run.lum > LIGHT || run.alpha === 0)) {
       const [cx, cy] = center(run.box);
+      const beneath = (r) => r.idx < run.idx && !r.annot && paintsColour(r) && contains(r.box, cx, cy);
       const onColour =
-        p.rects.some((r) => r.idx < run.idx && !r.annot && r.lum <= LIGHT && r.opaque && contains(r.box, cx, cy)) ||
+        p.rects.some(beneath) ||
+        p.shapes.some(beneath) ||
         p.images.some((im) => im.idx < run.idx && !im.annot && contains(im.box, cx, cy));
       if (!onColour) {
         add(run.alpha === 0 ? 'invisible' : 'white', run);
@@ -552,10 +629,10 @@ function checkHidden(p, out, underGlyphs) {
       const [a, b, c, d] = run.clip;
       const clip = [a - 0.5, b - 0.5, c + 0.5, d + 0.5];
       const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !overlaps(p.glyphs[i].box, clip));
-      if (cut.some((i) => !p.glyphs[i].space)) add('clipped', run, cut.map((i) => p.glyphs[i]));
+      if (cut.some((i) => !p.glyphs[i].space) && !overflow(run)) add('clipped', run, cut.map((i) => p.glyphs[i]));
     }
     const outside = visibleGlyphs.filter((g) => !overlaps(g.box, p.view));
-    if (outside.length > visibleGlyphs.length / 2) {
+    if (outside.length > visibleGlyphs.length / 2 && !overflow(run)) {
       add('outside', run, run.glyphs.map((i) => p.glyphs[i]).filter((g) => !overlaps(g.box, p.view)));
     }
   }
@@ -1083,6 +1160,9 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, finalWords) {
 
 const PERSONAL_INFO = ['Author', 'Title', 'Subject', 'Keywords'];
 const APP_INFO = ['Creator', 'Producer'];
+// Default names apps give a document nobody named (macOS printing writes
+// Title (Untitled)). They say nothing about who made the file.
+const PLACEHOLDER = /^untitled(?:[\s-]*\d+)?$/i;
 const XMP_FIELDS = {
   'dc:creator': 'XMP creator',
   'dc:title': 'XMP title',
@@ -1118,7 +1198,7 @@ async function checkMetadata(doc, out) {
   const fields = [];
   for (const k of PERSONAL_INFO) {
     const v = textValue(info[k]);
-    if (v) fields.push([k, v]);
+    if (v && !PLACEHOLDER.test(v)) fields.push([k, v]);
   }
   for (const k of APP_INFO) {
     const v = textValue(info[k]);
@@ -1257,11 +1337,11 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
 
     const by = Object.fromEntries(CHECKS.map(([id]) => [id, []]));
     let widthBoxes = 0;
-    for (const p of pages) {
+    for (const [k, p] of pages.entries()) {
       const under = checkUnderBox(p, by['under-box']);
       checkAnnotText(p, by['under-box']);
       checkUnapplied(p, by.unapplied);
-      checkHidden(p, by.hidden, under);
+      checkHidden(p, by.hidden, under, [pages[k - 1], pages[k + 1]].filter(Boolean));
       const pageMedian = () => {
         const pageAdv = p.glyphs.filter((g) => !g.space && p.runs[g.run].size >= 2).map((g) => g.adv);
         return pageAdv.length >= 3 ? median(pageAdv) : docMedian();
