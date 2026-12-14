@@ -1,0 +1,163 @@
+// bin/blackbar.mjs run as a child process on the sample PDFs.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const cli = join(root, 'bin', 'blackbar.mjs');
+const ex = (name) => join(root, 'examples', name);
+
+function run(args, env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, ...args], {
+      cwd: root,
+      env: { ...process.env, NO_COLOR: '', BLACKBAR_DEBUG: '', ...env },
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+const jsonLines = (s) => s.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+
+test('a file with leaks exits 1 and prints verdict and findings', async () => {
+  const r = await run([ex('box-over-text.pdf')]);
+  assert.equal(r.code, 1);
+  const lines = r.stdout.trim().split('\n');
+  assert.match(lines[0], /^2 leaks on 1 page {2}examples\/box-over-text\.pdf$/);
+  assert.match(lines[1], /^ {2}p\.1 {4}leak {2}Text under a black box {2}\(fix: .+\)$/);
+  assert.equal(r.stderr, '', 'pdf.js warnings are silenced');
+  assert.ok(!r.stdout.includes('\x1b['), 'no colours when stdout is not a TTY');
+});
+
+test('a file with only warnings exits 0 by default and 1 with --fail-on warn', async () => {
+  const def = await run([ex('good.pdf')]);
+  assert.equal(def.code, 0);
+  assert.match(def.stdout, /^No leaks, 2 warnings to review/);
+  assert.match(def.stdout, /p\.1 {4}warn {2}Box fits about \d+ characters/);
+  assert.equal((await run(['--fail-on', 'warn', ex('good.pdf')])).code, 1);
+  assert.equal((await run(['--fail-on=warn', ex('good.pdf')])).code, 1);
+});
+
+test('--fail-on none exits 0 even with leaks', async () => {
+  assert.equal((await run(['--fail-on', 'none', ex('case-file.pdf')])).code, 0);
+});
+
+test('--json prints one report per file with file name and sha256', async () => {
+  const r = await run(['--json', ex('case-file.pdf'), ex('good.pdf')]);
+  assert.equal(r.code, 1);
+  const out = jsonLines(r.stdout);
+  assert.equal(out.length, 2);
+  const [cf, good] = out;
+  assert.equal(cf.file, 'examples/case-file.pdf');
+  assert.equal(cf.sha256, createHash('sha256').update(readFileSync(ex('case-file.pdf'))).digest('hex'));
+  assert.equal(cf.pageCount, 3);
+  assert.equal(cf.checks.length, 7);
+  assert.deepEqual(cf.checks.map((c) => c.id), ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths']);
+  assert.ok(cf.findings.length > 0);
+  for (const f of cf.findings) {
+    assert.ok(['leak', 'warn'].includes(f.severity));
+    assert.ok(f.check && f.title && f.fix);
+  }
+  assert.equal(typeof cf.stats.bytes, 'number');
+  assert.equal(good.file, 'examples/good.pdf');
+  assert.equal(good.findings.filter((f) => f.severity === 'leak').length, 0);
+});
+
+test('recovered text is hidden by default and shown with --show-recovered', async () => {
+  const hidden = await run(['--json', ex('case-file.pdf')]);
+  const [h] = jsonLines(hidden.stdout);
+  assert.ok(h.findings.every((f) => !('recovered' in f)));
+
+  const shown = await run(['--json', '--show-recovered', ex('case-file.pdf')]);
+  const [s] = jsonLines(shown.stdout);
+  // Leak text only: some warning titles (attachment names) carry their value by design.
+  const texts = s.findings.filter((f) => f.severity === 'leak').map((f) => f.recovered).filter(Boolean);
+  assert.ok(texts.length > 0);
+  // None of the recovered text appears in the default plain output either.
+  const plain = await run([ex('case-file.pdf')]);
+  for (const t of texts) assert.ok(!plain.stdout.includes(t), `plain output leaks ${JSON.stringify(t)}`);
+  const plainShown = await run(['--show-recovered', ex('case-file.pdf')]);
+  assert.ok(texts.some((t) => plainShown.stdout.includes(t.split('\n')[0])));
+});
+
+test('folders are searched recursively for PDFs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blackbar-cli-'));
+  try {
+    mkdirSync(join(dir, 'a', 'b'), { recursive: true });
+    copyFileSync(ex('good.pdf'), join(dir, 'good.pdf'));
+    copyFileSync(ex('hidden.pdf'), join(dir, 'a', 'b', 'hidden.PDF'));
+    writeFileSync(join(dir, 'a', 'notes.txt'), 'not a pdf');
+    const r = await run(['--json', dir]);
+    assert.equal(r.code, 1);
+    const files = jsonLines(r.stdout).map((o) => o.file.replaceAll('\\', '/'));
+    assert.equal(files.length, 2);
+    assert.ok(files.some((f) => f.endsWith('a/b/hidden.PDF')));
+    assert.ok(files.some((f) => f.endsWith('/good.pdf')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--quiet prints only files with findings', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blackbar-cli-'));
+  try {
+    // A PDF with no findings at all: one page, no text, no boxes.
+    const pdf = [
+      '%PDF-1.4',
+      '1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj',
+      '2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj',
+      '3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>> endobj',
+      'trailer <</Root 1 0 R>>',
+      '%%EOF',
+    ].join('\n');
+    writeFileSync(join(dir, 'blank.pdf'), pdf);
+    const loud = await run([join(dir, 'blank.pdf')]);
+    assert.equal(loud.code, 0);
+    assert.match(loud.stdout, /^No leaks found by these checks/);
+    const quiet = await run(['--quiet', join(dir, 'blank.pdf'), ex('unapplied.pdf')]);
+    assert.equal(quiet.code, 1);
+    assert.ok(!quiet.stdout.includes('blank.pdf'));
+    assert.match(quiet.stdout, /examples\/unapplied\.pdf/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable file exits 2, other files are still checked', async () => {
+  const r = await run([join(root, 'README.md'), 'does-not-exist.pdf', ex('good.pdf')]);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /README\.md: This file is not a PDF/);
+  assert.match(r.stderr, /does-not-exist\.pdf: No such file/);
+  assert.match(r.stdout, /examples\/good\.pdf/);
+
+  const j = await run(['--json', 'does-not-exist.pdf']);
+  assert.equal(j.code, 2);
+  assert.deepEqual(jsonLines(j.stdout), [{ file: 'does-not-exist.pdf', error: 'No such file.' }]);
+});
+
+test('--help, --version and bad usage', async () => {
+  const h = await run(['--help']);
+  assert.equal(h.code, 0);
+  assert.match(h.stdout, /--fail-on/);
+  const v = await run(['--version']);
+  assert.equal(v.code, 0);
+  assert.equal(v.stdout.trim(), JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
+  assert.equal((await run([])).code, 2);
+  assert.equal((await run(['--fail-on', 'maybe', ex('good.pdf')])).code, 2);
+  assert.equal((await run(['--frobnicate', ex('good.pdf')])).code, 2);
+});
+
+test('package.json exposes the CLI as a bin', () => {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.bin.blackbar, 'bin/blackbar.mjs');
+  for (const f of ['bin/', 'src/', 'vendor/']) assert.ok(pkg.files.includes(f));
+  assert.match(readFileSync(cli, 'utf8'), /^#!\/usr\/bin\/env node\n/);
+});

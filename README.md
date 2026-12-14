@@ -37,6 +37,24 @@ blackbar reads the PDF with [pdf.js](https://github.com/mozilla/pdf.js), the lib
 
 There is no server. The page works offline once loaded.
 
+## Command line
+
+The same checks run in Node 20 or later, for scripts and CI. Nothing to install beyond the repo itself:
+
+```bash
+npx github:UnicornKiller42/blackbar file.pdf
+```
+
+```bash
+npx github:UnicornKiller42/blackbar --fail-on warn ./outgoing/
+```
+
+```bash
+npx github:UnicornKiller42/blackbar --json --quiet ./outgoing/ > blackbar.jsonl
+```
+
+Folders are searched for PDFs. The exit code is 0 when nothing at or above `--fail-on` (default `leak`) was found, 1 when something was, and 2 when a file couldn't be read. Recovered text is left out unless you pass `--show-recovered`. Run with `--help` for all options.
+
 ## Run it locally
 
 Any static file server works, for example:

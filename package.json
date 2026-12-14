@@ -1,8 +1,23 @@
 {
   "name": "blackbar",
+  "version": "0.1.0",
+  "description": "Check a redacted PDF for leaks before you publish it.",
   "type": "module",
   "private": true,
   "license": "MIT",
+  "bin": {
+    "blackbar": "bin/blackbar.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "vendor/",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "node --test test/*.test.js",
     "samples": "node scripts/make-samples.mjs"
