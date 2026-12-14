@@ -10,6 +10,8 @@
 
 A black rectangle drawn over text hides it from the eye, not from the file. The words stay in the PDF, and anyone can select them and copy them out. This keeps happening to courts, governments, law firms and newsrooms, because most PDF tools make it easy to draw a box and hard to see that nothing was removed. blackbar is the check you run in the last two minutes before a document goes out.
 
+For the steps to redact properly in Acrobat, Preview, LibreOffice and Word, see [Redacting properly in common tools](https://unicornkiller42.github.io/blackbar/how-it-works.html#tools).
+
 ## What it checks
 
 | Check | What it looks for | Result if found |

@@ -52,6 +52,7 @@
     <li><a href="#attachments">Attachments</a></li>
     <li><a href="#widths">Box widths</a></li>
     <li><a href="#limits">What blackbar can't catch</a></li>
+    <li><a href="#tools">Redacting properly in common tools</a></li>
     <li><a href="#workflow">A careful workflow</a></li>
   </ol>
 </nav>
@@ -351,11 +352,53 @@
   <p>That is why the best result blackbar gives is "No leaks found by these checks", and it never promises more than that.</p>
 </section>
 
+<section id="tools" aria-labelledby="tools-title">
+  <h2 id="tools-title">Redacting properly in common tools</h2>
+  <p>These are the steps each vendor documents for removing content, with the mistake that most often leaves it in the file. Menus move between versions, so follow the linked help page if yours looks different, and check the result with blackbar either way.</p>
+
+  <h3>Adobe Acrobat</h3>
+  <p>The Redact tool is in Acrobat Pro, Premium and Studio on the desktop. The free Acrobat Reader cannot redact.</p>
+  <ol>
+    <li>Open the file and choose <strong>All tools &gt; Redact a PDF</strong>. Select <strong>Redact text and images</strong> and drag over what you want removed, or use <strong>Find text and redact</strong> to mark every match of a word or pattern.</li>
+    <li>Select <strong>Apply</strong>. Until then the boxes are only marks, and the text under them is untouched.</li>
+    <li>When Acrobat offers to sanitize and remove hidden information, select <strong>Continue</strong>. This also removes comments, metadata and hidden layers. Acrobat saves the result as a new file.</li>
+  </ol>
+  <p><strong>Common mistake:</strong> drawing a black rectangle with a comment or shape tool, or saving the marks without selecting Apply. Both leave the text in place; blackbar reports them under <a href="#under-box">Text under boxes</a> and <a href="#unapplied">Unapplied redactions</a>. Adobe's guide: <a href="https://experienceleague.adobe.com/en/docs/document-cloud-learn/acrobat-learning/advanced-tasks/redact" rel="noreferrer">Remove sensitive information</a>.</p>
+
+  <h3>macOS Preview</h3>
+  <p>Preview has had a redaction tool since macOS Big Sur (macOS 11); Apple's guide for macOS Catalina does not list one.</p>
+  <ol>
+    <li>Work on a copy of the file. Apple says a redaction can be changed while you edit, but becomes permanent once you close the document.</li>
+    <li>Show the Markup toolbar, choose the redaction tool, and select the text you want removed.</li>
+    <li>Close the document, open the closed file again, and check it with blackbar.</li>
+  </ol>
+  <p>Apple describes the tool as removing the selected text from view and does not say more about what happens inside the file. It does say that table of contents entries linking to redacted text are not removed, so check the bookmarks yourself; blackbar does not read them.</p>
+  <p><strong>Common mistake:</strong> drawing a rectangle with the Shapes tool and filling it black. That is an annotation on top of the text, and the text stays. Apple's guide: <a href="https://support.apple.com/guide/preview/prvw11580/mac" rel="noreferrer">Annotate a PDF in Preview on Mac</a>.</p>
+
+  <h3>LibreOffice</h3>
+  <ol>
+    <li>Choose <strong>Tools &gt; Redact</strong>. LibreOffice opens a copy of the document in Draw and leaves your source document unchanged. To mark every match of a word, pattern or regular expression, choose <strong>Tools &gt; Auto-Redact</strong> instead, add your targets and select OK; Draw opens with those matches already marked.</li>
+    <li>Mark anything else with the <strong>Rectangle Redaction</strong> or <strong>Freeform Redaction</strong> tool. The marks show as semitransparent grey while you work.</li>
+    <li>Finish with <strong>Redacted Export (Black)</strong> or <strong>Redacted Export (White)</strong>. This turns the marks opaque and exports the pages to PDF as pixels.</li>
+  </ol>
+  <p>LibreOffice exports the result as pixels so that the original content cannot be recovered or copied. If no page of the exported file has any text left, blackbar's two text checks show as not applicable.</p>
+  <p><strong>Common mistake:</strong> using <strong>Direct Export to PDF</strong>. LibreOffice describes it as a copy for review while you are still redacting, not the finished redaction. LibreOffice's guides: <a href="https://help.libreoffice.org/latest/en-US/text/shared/guide/redaction.html" rel="noreferrer">Redaction</a> and <a href="https://help.libreoffice.org/latest/en-US/text/shared/guide/auto_redact.html" rel="noreferrer">Automatic Redaction</a>.</p>
+
+  <h3>Microsoft Word</h3>
+  <p>Word has no redaction tool, so the only way to keep words out of the PDF is to delete them from the document before you make it. These steps are for Word for Windows, where the Document Inspector lives.</p>
+  <ol>
+    <li>Save a copy of the document, and work on the copy. Delete the words themselves, and type a marker such as "[redacted]" in their place if you need one.</li>
+    <li>Choose <strong>File &gt; Info &gt; Check for Issues &gt; Inspect Document</strong>, select <strong>Inspect</strong>, and select <strong>Remove All</strong> for each kind of content it finds. It looks for comments, tracked changes, document properties, headers and footers, and hidden text. If Track Changes was on, the words you deleted are still in the file as a revision until you remove it here.</li>
+    <li>Save the document as a PDF and check it with blackbar.</li>
+  </ol>
+  <p><strong>Common mistake:</strong> highlighting or shading the words in black, or colouring them white, instead of deleting them. The words go into the PDF as text, and Microsoft notes that the Document Inspector cannot detect text hidden that way, such as white text on a white background. Microsoft's guide: <a href="https://support.microsoft.com/en-us/office/remove-hidden-data-and-personal-information-by-inspecting-documents-presentations-or-workbooks-356b7b5d-77af-44fe-a07f-9aa4d085966f" rel="noreferrer">Remove hidden data and personal information by inspecting documents</a>.</p>
+</section>
+
 <section id="workflow" aria-labelledby="workflow-title">
   <h2 id="workflow-title">A careful workflow</h2>
   <p>No checklist makes a document risk-free. This order deals with the leaks blackbar looks for; box widths and what the remaining words reveal still need your judgment.</p>
   <ol class="steps">
-    <li><strong>Redact with a real redaction tool,</strong> one that removes the content, not a shape or highlighter tool.</li>
+    <li><strong>Redact with a real redaction tool,</strong> one that removes the content, not a shape or highlighter tool. See <a href="#tools">Redacting properly in common tools</a>.</li>
     <li><strong>Apply the redactions.</strong> Marking is not redacting.</li>
     <li><strong>Remove hidden information:</strong> metadata, attachments, hidden layers, comments and hidden text. In Acrobat this is "Remove hidden information" or "Sanitize"; other tools have their own names for it.</li>
     <li><strong>Save as a new file,</strong> with Save As and a new name, so no earlier version comes along.</li>

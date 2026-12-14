@@ -13,10 +13,18 @@ const read = (p) => readFileSync(join(root, p), 'utf8');
 const html = read('how-it-works.html');
 const css = read('doc.css');
 
-// The only outside address the page may mention: a plain link to the paper
-// the box-width section cites. It is a link the reader can follow, never a
-// resource the page loads.
-const ALLOWED_LINKS = ['https://petsymposium.org/popets/2023/popets-2023-0069.php'];
+// The only outside addresses the page may mention: plain links to the paper
+// the box-width section cites and to the vendors' own help pages in the
+// tools section. They are links the reader can follow, never resources the
+// page loads.
+const ALLOWED_LINKS = [
+  'https://petsymposium.org/popets/2023/popets-2023-0069.php',
+  'https://experienceleague.adobe.com/en/docs/document-cloud-learn/acrobat-learning/advanced-tasks/redact',
+  'https://support.apple.com/guide/preview/prvw11580/mac',
+  'https://help.libreoffice.org/latest/en-US/text/shared/guide/redaction.html',
+  'https://help.libreoffice.org/latest/en-US/text/shared/guide/auto_redact.html',
+  'https://support.microsoft.com/en-us/office/remove-hidden-data-and-personal-information-by-inspecting-documents-presentations-or-workbooks-356b7b5d-77af-44fe-a07f-9aa4d085966f',
+];
 
 test('explainer files exist', () => {
   for (const f of ['how-it-works.html', 'doc.css']) assert.ok(existsSync(join(root, f)), `${f} is missing`);
@@ -37,7 +45,7 @@ test('the page loads only local files that exist', () => {
   assert.ok(!/<script\b/i.test(html), 'the explainer needs no script');
 });
 
-test('links are local, in-page, or the cited paper', () => {
+test('links are local, in-page, or allowed outside links', () => {
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
   for (const m of html.matchAll(/<a\b[^>]*\bhref="([^"]+)"/g)) {
     const ref = m[1];
