@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { audit } from '../src/audit.js';
-import { Pdf, text, box } from '../scripts/make-samples.mjs';
+import { Pdf, text, box, textWidth } from '../scripts/make-samples.mjs';
 
 const run = (bytes) => audit(bytes, { pdfjs });
 const statuses = (r) => Object.fromEntries(r.checks.map((c) => [c.id, c.status]));
@@ -13,7 +13,7 @@ const of = (r, id) => r.findings.filter((f) => f.check === id);
 function page(content, annots = [], fields = false) {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
-  const ids = annots.map((a) => pdf.add(a));
+  const ids = annots.map((a) => pdf.add(typeof a === 'function' ? a(pdf) : a));
   const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
   const pagesN = pdf.reserve();
   const annotsKey = ids.length ? ` /Annots [${ids.map((n) => `${n} 0 R`).join(' ')}]` : '';
@@ -81,4 +81,114 @@ test('an empty field under a box is not reported', async () => {
 test('a field on a light form background is not reported', async () => {
   const r = await run(page(text(72, 400, 12, 'Body.') + box(70, 688, 140, 26, 0.9), [field([72, 690, 200, 712], 'Dana Whitlock')], true));
   assert.equal(of(r, 'under-box').length, 0);
+});
+
+// ---- real-producer patterns (PDFKit on macOS): appearance streams drawn on
+// top of the page, annotation order, marks PDFKit applies when it saves
+
+// An appearance stream (Form XObject) of w x h with its own Helvetica.
+function ap(pdf, w, h, content) {
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  return pdf.add(`<< /Type /XObject /Subtype /Form /BBox [0 0 ${w} ${h}] /Resources << /Font << /F1 ${font} 0 R >> >> /Length ${content.length} >>\nstream\n${content}\nendstream`);
+}
+// A filled text field at [x y x+w y+h] whose appearance draws a background
+// of grey g and, unless shown is false, its value in black.
+const apField = (x, y, w, h, value, { g = 1, shown = true } = {}) => (pdf) => {
+  const n = ap(pdf, w, h, `${g} g 0 0 ${w} ${h} re f${shown ? ` BT /F1 10 Tf 0 g 3 6 Td (${value}) Tj ET` : ''}`);
+  return `<< /Type /Annot /Subtype /Widget /FT /Tx /T (f${x}) /V (${value}) /Rect [${x} ${y} ${x + w} ${y + h}] /F 4 /AP << /N ${n} 0 R >> >>`;
+};
+// A black Square annotation whose appearance fills its rect.
+const apSquare = (x, y, w, h) => (pdf) => {
+  const n = ap(pdf, w, h, `0 g 0 0 ${w} ${h} re f`);
+  return `<< /Type /Annot /Subtype /Square /C [0 0 0] /IC [0 0 0] /Rect [${x} ${y} ${x + w} ${y + h}] /F 4 /AP << /N ${n} 0 R >> >>`;
+};
+const BAND = text(72, 400, 12, 'Body text on the page.') + box(36, 700, 540, 56, 0.1);
+
+test('a filled field drawn on a dark header band is not under a box', async () => {
+  const r = await run(page(BAND, [apField(46, 708, 260, 20, 'Kim Doe'), apField(330, 708, 200, 20, 'Ref 12', { g: 0.15 })], true));
+  assert.deepEqual(of(r, 'under-box'), []);
+});
+
+test('a field on a dark band whose appearance shows no value is still reported', async () => {
+  const r = await run(page(BAND, [apField(46, 708, 260, 20, 'Kim Doe', { shown: false })], true));
+  assert.deepEqual(of(r, 'under-box').map((x) => x.recovered), ['Kim Doe']);
+});
+
+test('a field under a black Square annotation drawn after it is reported', async () => {
+  const r = await run(page(text(72, 400, 12, 'Body.'), [apField(330, 708, 200, 20, 'Ref 12'), apSquare(325, 704, 210, 28)], true));
+  assert.deepEqual(of(r, 'under-box').map((x) => x.recovered), ['Ref 12']);
+});
+
+test('a field under a black Square annotation is reported whatever the order', async () => {
+  // pdf.js draws fields last, PDFKit (Preview) in /Annots order: either may hide it.
+  const r = await run(page(text(72, 400, 12, 'Body.'), [apSquare(325, 704, 210, 28), apField(330, 708, 200, 20, 'Ref 12')], true));
+  assert.deepEqual(of(r, 'under-box').map((x) => x.recovered), ['Ref 12']);
+});
+
+test('a dark field beside another field does not hide it', async () => {
+  const r = await run(page(text(72, 400, 12, 'Body.'), [apField(330, 708, 200, 20, 'Ref 12'), apField(320, 700, 220, 36, 'Big', { g: 0.1 })], true));
+  assert.deepEqual(of(r, 'under-box'), []);
+});
+
+const apFreeText = (x, y, w, h, value) => (pdf) => {
+  const n = ap(pdf, w, h, `BT /F1 10 Tf 0 g 3 10 Td (${value}) Tj ET`);
+  return `<< /Type /Annot /Subtype /FreeText /Contents (${value}) /DA (/Helv 10 Tf 0 g) /Rect [${x} ${y} ${x + w} ${y + h}] /F 4 /AP << /N ${n} 0 R >> >>`;
+};
+
+test('a comment under a black Square drawn after it is reported, not one drawn on top', async () => {
+  const body = text(72, 400, 12, 'Body.');
+  const under = await run(page(body, [apFreeText(330, 600, 180, 30, 'Seen by Ola'), apSquare(325, 596, 190, 38)]));
+  assert.deepEqual(of(under, 'under-box').map((x) => x.recovered), ['Seen by Ola']);
+  const over = await run(page(body, [apSquare(325, 596, 190, 38), apFreeText(330, 600, 180, 30, 'Seen by Ola')]));
+  assert.deepEqual(of(over, 'under-box'), []);
+});
+
+test('a FreeText comment showing its text on a dark band is not reported', async () => {
+  const freeText = (pdf) => {
+    const n = ap(pdf, 180, 30, 'BT /F1 10 Tf 1 g 3 10 Td (Seen by the lead) Tj ET');
+    return `<< /Type /Annot /Subtype /FreeText /Contents (Seen by the lead) /DA (/Helv 10 Tf 1 g) /Rect [380 710 560 740] /F 4 /AP << /N ${n} 0 R >> >>`;
+  };
+  const r = await run(page(BAND, [freeText]));
+  assert.deepEqual(of(r, 'under-box'), []);
+});
+
+// PDFKit applies Redact marks when it saves (text, drawings and image pixels
+// under them go), but keeps the annotation with a half-black appearance.
+const redactAp = (x, y, w, h) => (pdf) => {
+  const gs = pdf.add('<< /Type /ExtGState /ca 0.5 >>');
+  const n = pdf.add(`<< /Type /XObject /Subtype /Form /BBox [0 0 ${w} ${h}] /Resources << /ExtGState << /G ${gs} 0 R >> >> /Length 26 >>\nstream\n/G gs 0 g 0 0 ${w} ${h} re f\nendstream`);
+  return `<< /Type /Annot /Subtype /Redact /Rect [${x} ${y} ${x + w} ${y + h}] /F 4 /AP << /N ${n} 0 R >> >>`;
+};
+
+test('a Redact mark over a line PDFKit already cut is not reported', async () => {
+  // One text run with the cut-out word replaced by a gap, as PDFKit writes it.
+  const left = 'Project codename:';
+  const content = `BT /F1 12 Tf 72 500 Td [(${left}) -6667 (stays internal)] TJ ET\n`;
+  const r = await run(page(content, [redactAp(72 + textWidth(left, 12) + 4, 497, 72, 16)]));
+  assert.deepEqual(of(r, 'unapplied'), []);
+});
+
+test('the same Redact mark over the whole line is still a leak', async () => {
+  const left = 'Project codename:';
+  const content = text(72, 500, 12, `${left} HERON-77 stays internal`);
+  const r = await run(page(content, [redactAp(72 + textWidth(left, 12) + 4, 497, 60, 16)]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.match(f[0].recovered, /HERON-77/);
+});
+
+test('a Redact mark over an image beside a cut line still warns', async () => {
+  const left = 'Project codename:';
+  const content = `BT /F1 12 Tf 72 500 Td [(${left}) -6667 (stays internal)] TJ ET\n` +
+    `q 70 0 0 14 ${72 + textWidth(left, 12) + 5} 497 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q\n`;
+  const r = await run(page(content, [redactAp(72 + textWidth(left, 12) + 4, 497, 72, 16)]));
+  assert.deepEqual(of(r, 'unapplied').map((x) => x.severity), ['warn']);
+});
+
+test('a blue ink line over text is not a black annotation; a black one is', async () => {
+  const ink = (c) => `<< /Type /Annot /Subtype /Ink /C [${c}] /InkList [[72 404 260 410]] /Rect [70 398 262 416] /F 4 >>`;
+  const body = text(72, 400, 12, 'Quarterly budget review line.');
+  assert.deepEqual(of(await run(page(body, [ink('0 0 1')])), 'unapplied'), []);
+  assert.equal(of(await run(page(body, [ink('0 0 0')])), 'unapplied').length, 1);
 });

@@ -397,21 +397,54 @@ function checkUnderBox(p, out) {
 
 // ---- text kept in annotations under a box
 
-// Dark page boxes the under-box check treats as covers, plus unapplied
-// redaction marks. Light fills are skipped: forms often draw field backgrounds.
+// Dark page boxes the under-box check treats as covers, unapplied redaction
+// marks, and dark fills drawn by other annotations. Light fills are skipped:
+// forms often draw field backgrounds.
+//   { box, annot: null } page content, always drawn before every annotation
+//   { box, redact: true } a Redact mark
+//   { box, annot, idx } an opaque dark fill in another annotation's appearance
 function darkCovers(p) {
   const covers = p.rects
     .filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot && r.lum < DARK)
-    .map((r) => r.box);
+    .map((r) => ({ box: r.box, annot: null }));
   for (const im of p.images) {
     if (!im.cover || im.annot || im.ocHidden) continue;
     const b = imageBox(im, p.view);
-    if (b.dark) covers.push(b.box);
+    if (b.dark) covers.push({ box: b.box, annot: null });
   }
   for (const a of p.annotations) {
-    if (a.subtype === 'Redact' && a.rect && (a.annotationFlags & 2) === 0) covers.push(...quadBoxes(a));
+    if (a.subtype === 'Redact' && a.rect && (a.annotationFlags & 2) === 0) {
+      for (const box of quadBoxes(a)) covers.push({ box, redact: true });
+    }
   }
-  return covers.filter((b) => coverage(p.view, b) < 0.9); // not a dark page background
+  for (const r of p.rects) {
+    if (r.annot && r.opaque && !r.ocHidden && r.lum < DARK) covers.push({ box: r.box, annot: r.annot, idx: r.idx });
+  }
+  return covers.filter((c) => coverage(p.view, c.box) < 0.9); // not a dark page background
+}
+
+// The covers that can hide annotation a. Page content is drawn before every
+// annotation, so a box in it cannot hide a field or comment that shows its
+// own text on top (PDFKit and Acrobat forms on a dark band). Another
+// annotation's fill hides a comment when drawn after it. pdf.js draws form
+// fields after all other annotations, but PDFKit and others draw in /Annots
+// order, which pdf.js does not report: any other dark non-field annotation
+// over a field counts.
+function coversOf(p, a, covers) {
+  const own = (x) => x.annot === a.id;
+  const shows = p.runs.some((r) => own(r) && !r.ocHidden && r.mode % 4 !== 3 && r.alpha > 0 && clean(r.str));
+  let last = -1;
+  for (const list of [p.runs, p.rects, p.shapes, p.images]) for (const x of list) if (own(x) && x.idx > last) last = x.idx;
+  const field = a.subtype === 'Widget';
+  const isField = (id) => p.annotations.some((b) => b.id === id && b.subtype === 'Widget');
+  return covers
+    .filter((c) => {
+      if (c.redact) return true;
+      if (c.annot === null) return !shows;
+      if (c.annot === a.id) return false;
+      return field ? !isField(c.annot) : c.idx > last;
+    })
+    .map((c) => c.box);
 }
 
 // Text an annotation carries: a form field's value or a comment's contents.
@@ -437,7 +470,7 @@ function checkAnnotText(p, out) {
     if (!covers.length) return;
     const rect = normRect(a.rect);
     // Real overlap: a quarter of the smaller of the two.
-    const box = covers.find((b) => overlaps(b, rect) && area(intersect(b, rect)) >= 0.25 * Math.min(area(b), area(rect)));
+    const box = coversOf(p, a, covers).find((b) => overlaps(b, rect) && area(intersect(b, rect)) >= 0.25 * Math.min(area(b), area(rect)));
     if (!box) continue;
     const field = t.kind === 'field';
     out.push({
@@ -526,13 +559,39 @@ function glyphsUnder(p, boxes) {
   return list;
 }
 
+// The mark was applied but kept: a line of text runs into the mark from the
+// left and on past it on the right, with nothing left under it, and no image
+// lies under it. PDFKit (macOS) saves Redact marks this way: it removes the
+// text, drawings and image pixels under the mark, and keeps the annotation.
+function cutOut(p, boxes) {
+  if (p.images.some((im) => !im.annot && !im.ocHidden && boxes.some((b) => overlaps(b, im.box)))) return false;
+  return boxes.every((b) =>
+    p.runs.some((run) => {
+      if (run.ocHidden || run.annot || !overlaps(b, run.box)) return false;
+      const midY = (b[1] + b[3]) / 2;
+      if (run.box[1] > midY || run.box[3] < midY) return false; // the same line
+      let left = false;
+      let right = false;
+      for (const gi of run.glyphs) {
+        const g = p.glyphs[gi];
+        if (g.space) continue;
+        if (g.box[2] <= b[0] + 1) left = true;
+        else if (g.box[0] >= b[2] - 1) right = true;
+      }
+      return left && right;
+    }),
+  );
+}
+
 function checkUnapplied(p, out) {
   for (const a of p.annotations) {
     if (!a.rect || (a.annotationFlags & 2) !== 0) continue; // hidden annotations cover nothing
     const rect = [Math.min(a.rect[0], a.rect[2]), Math.min(a.rect[1], a.rect[3]), Math.max(a.rect[0], a.rect[2]), Math.max(a.rect[1], a.rect[3])];
     if (a.subtype === 'Redact') {
-      const list = glyphsUnder(p, quadBoxes(a));
+      const boxes = quadBoxes(a);
+      const list = glyphsUnder(p, boxes);
       const hasText = list.some((g) => !g.space);
+      if (!hasText && cutOut(p, boxes)) continue;
       out.push(
         hasText
           ? {
@@ -560,7 +619,9 @@ function checkUnapplied(p, out) {
     if (!COVER_TYPES.has(a.subtype)) continue;
     const col = annotationColour(a);
     const drawnDark = p.rects.some((r) => r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5);
-    const dark = drawnDark || (col && luminance(col) < DARK);
+    // By colour alone, only near black: pure blue is dark by luminance, but a
+    // blue pen line is not a black box.
+    const dark = drawnDark || (col && luminance(col) < DARK && Math.max(...col) < 0.35);
     if (!dark) continue;
     const list = glyphsUnder(p, [rect]);
     if (!list.some((g) => !g.space)) continue;
