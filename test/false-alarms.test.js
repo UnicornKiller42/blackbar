@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { audit } from '../src/audit.js';
-import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
+import { Pdf, text, textWidth, pdfString } from '../scripts/make-samples.mjs';
 
 // Pages that share one font and one resource dictionary. `objects(pdf)`
 // may add objects first and return extra resource entries.
@@ -331,4 +331,79 @@ test('the stem and dot of an exclamation mark in a warning sign are not a redact
   // And so is a lone box of the stem's size.
   const lone = await run([`${text(72, 699, 9, A)}${ink}${x + 10.2} 699.3 3.5 9 re f\n`]);
   assert.equal(has(lone, /fits about/).length, 1, titles(lone).join('; '));
+});
+
+// ---- found by a third sweep (iOS simulator artwork: wallet badges and
+// Touch Bar icons; a keyboard reference card saved twice). Rebuilt here.
+
+test('a white symbol on an icon-sized page is not white text', async () => {
+  // A 25 x 25 pt badge glyph, drawn white to be laid on a coloured circle.
+  const r = await run([`1 g ${text(4, 4, 21, '!')}`], undefined, '0 0 25 25');
+  assert.deepEqual(has(r, /White text/), [], titles(r).join('; '));
+  const star = await run([`1 g ${text(4, 4, 21, '*')}`], undefined, '0 0 25 25');
+  assert.deepEqual(has(star, /White text/), [], titles(star).join('; '));
+  // White letters or digits on the same page are still white text.
+  const pin = await run([`1 g ${text(1, 10, 4, 'PIN 4471')}`], undefined, '0 0 25 25');
+  assert.equal(has(pin, /White text on page 1/).length, 1, titles(pin).join('; '));
+  // And so is a white symbol on a letter page.
+  const page = await run([`${text(72, 700, 12, A)}1 g ${text(72, 600, 21, '!')}`]);
+  assert.equal(has(page, /White text on page 1/).length, 1, titles(page).join('; '));
+});
+
+test('a black box filled through an icon-shaped clip does not cover the glyph beside it', async () => {
+  // A 60 x 60 Touch Bar icon: a box filled through a small note-shaped clip
+  // (a 4 pt round head and a stem), then a large black "!" drawn over the box.
+  const k = 0.5523 * 4;
+  const note = `29 22 m ${29 + k} 22 33 ${26 - k} 33 26 c 33 38 l 31 38 l 31 ${26 + k} ${29 + k} 30 29 30 c ` +
+    `${29 - k} 30 25 ${26 + k} 25 26 c 25 ${26 - k} ${29 - k} 22 29 22 c h `;
+  const glyph = `0 g ${text(18, 14, 34, '!')}`;
+  const icon = await run([`q ${note}W n 0 g 15.6 12 28 36 re f Q\n${glyph}`], undefined, '0 0 60 60');
+  assert.deepEqual(has(icon, /black box|under/), [], titles(icon).join('; '));
+  // Through a plain rectangular clip the box is a box: black on black.
+  const plain = await run([`q 10 10 40 40 re W n 0 g 15.6 12 28 36 re f Q\n${glyph}`], undefined, '0 0 60 60');
+  assert.equal(has(plain, /Black text on a black box/).length, 1, titles(plain).join('; '));
+  // Through a rounded clip it still covers the glyph, drawn over it or under it.
+  const r0 = 3, b = [15.6, 12, 43.6, 48];
+  const rounded = `${b[0] + r0} ${b[1]} m ${b[2] - r0} ${b[1]} l ${b[2]} ${b[1]} ${b[2]} ${b[1]} ${b[2]} ${b[1] + r0} c ` +
+    `${b[2]} ${b[3] - r0} l ${b[2]} ${b[3]} ${b[2]} ${b[3]} ${b[2] - r0} ${b[3]} c ${b[0] + r0} ${b[3]} l ` +
+    `${b[0]} ${b[3]} ${b[0]} ${b[3]} ${b[0]} ${b[3] - r0} c ${b[0]} ${b[1] + r0} l ${b[0]} ${b[1]} ${b[0]} ${b[1]} ${b[0] + r0} ${b[1]} c h `;
+  const fill = `q ${rounded}W n 0 g 15.6 12 28 36 re f Q\n`;
+  const onTop = await run([`${fill}${glyph}`], undefined, '0 0 60 60');
+  assert.equal(has(onTop, /Black text on a black box/).length, 1, titles(onTop).join('; '));
+  const over = await run([`${glyph}${fill}`], undefined, '0 0 60 60');
+  assert.equal(has(over, /Text under a black box/).length, 1, titles(over).join('; '));
+});
+
+// Two revisions of one page; fonts F1 and F2 are both Helvetica, so a line
+// can switch font mid-word.
+function revised(before, after) {
+  const pdf = new Pdf();
+  const f1 = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const f2 = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const c = pdf.add(`<< /Length ${before.length} >>\nstream\n${before}\nendstream`);
+  const pages = pdf.reserve();
+  const pg = pdf.add(`<< /Type /Page /Parent ${pages} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> >> /Contents ${c} 0 R >>`);
+  pdf.set(pages, `<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
+  const cat = pdf.add(`<< /Type /Catalog /Pages ${pages} 0 R >>`);
+  pdf.newRevision();
+  pdf.set(c, `<< /Length ${after.length} >>\nstream\n${after}\nendstream`);
+  return audit(pdf.bytes(`/Root ${cat} 0 R`), { pdfjs });
+}
+
+// "Go to line /column", with the font switched after "l" and before "c":
+// the "/" runs into "column" and is no longer a word of its own.
+const parts = ['Go to l', 'ine /', 'c', 'olumn'];
+const switched = (y, tail = '') =>
+  `BT 8 0 0 8 72 ${y} Tm ${parts.map((s, i) => `/F${(i % 2) + 1} 1 Tf ${pdfString(s)} Tj`).join(' ')} ET\n` + (tail && text(72, y - 12, 8, tail));
+
+test('words recased, or split or joined by a font change, in a later save are not removed text', async () => {
+  const before = text(72, 700, 8, 'Line / Column') + text(72, 688, 8, 'Next method');
+  const r = await revised(before, switched(700, 'Next method'));
+  assert.deepEqual(r.findings.filter((f) => f.check === 'revisions'), [], titles(r).join('; '));
+  // A name taken out in the same save is still reported, and only the name.
+  const named = await revised(before + text(72, 676, 8, 'Owner Quinn Arbor'), switched(700, 'Next method') + text(72, 676, 8, 'Owner'));
+  assert.deepEqual(named.findings.filter((f) => f.check === 'revisions').map((f) => f.recovered), ['Quinn Arbor']);
+  // A removed word is not excused by a longer word that holds it.
+  const inside = await revised(before + text(72, 676, 8, 'Signed Lee'), switched(700, 'Next method') + text(72, 676, 8, 'Signed asleep'));
+  assert.deepEqual(inside.findings.filter((f) => f.check === 'revisions').map((f) => f.recovered), ['Lee']);
 });

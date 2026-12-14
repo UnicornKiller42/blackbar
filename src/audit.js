@@ -904,7 +904,11 @@ function imageBox(im, view) {
 }
 
 function checkUnderBox(p, out) {
-  const rects = p.rects.filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot);
+  // A rectangle filled through a shaped clip (a music note, a rounded box)
+  // paints at most the clip's box: an icon's glyph beside it is not on it.
+  const rects = p.rects
+    .filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot)
+    .map((r) => (r.shapeBox ? { ...r, box: r.shapeBox } : r));
   // A scan with black bars in it is checked bar by bar (checkScan).
   for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
   if (!rects.length) return new Set();
@@ -1543,6 +1547,9 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       );
     };
     if (fills && (run.lum > LIGHT || run.alpha === 0) && !onColour()) {
+      // A white symbol on an icon-sized page (a check mark or a star drawn
+      // white to be laid on a coloured badge) holds nothing to recover.
+      if (run.alpha > 0 && iconPage(p.view) && !/[\p{L}\p{N}]/u.test(run.str)) continue;
       add(run.alpha === 0 ? 'invisible' : 'white', run);
       continue;
     }
@@ -1730,16 +1737,38 @@ const itemBox = (it) => {
   return [e, f - h * 0.2, e + (it.width || 0), f + h * 0.8];
 };
 
+// Words of page n. A text item that starts flush against the end of the one
+// before it on the same line (the font changed mid-word, as in "Go to l" +
+// "ine") continues that item's last word.
 async function pageWords(doc, n) {
   const page = await doc.getPage(n);
   const tc = await page.getTextContent();
   const words = [];
+  let prev = null; // previous item, if it ended in a letter, digit or mark
   for (const it of tc.items) {
     if (typeof it.str !== 'string') continue;
-    for (const w of it.str.split(/\s+/)) if (w) words.push({ w, box: itemBox(it) });
+    const box = itemBox(it);
+    const h = box[3] - box[1];
+    const flush = prev && it.transform && !/^\s/.test(it.str) && Math.abs(box[1] - prev[1]) < 0.2 * h && Math.abs(box[0] - prev[2]) < 0.15 * h;
+    const parts = it.str.split(/\s+/);
+    for (const [k, w] of parts.entries()) {
+      if (!w) continue;
+      if (k === 0 && flush && words.length) {
+        const last = words[words.length - 1];
+        last.w += w;
+        last.box = union(last.box, box);
+      } else words.push({ w, box });
+    }
+    prev = it.str && !/\s$/.test(it.str) && !it.hasEOL && it.transform ? box : null;
   }
   return words;
 }
+
+// What a word says, for telling whether an earlier version's word is still
+// on the page: its letters and digits, case folded ("Column…" and "column").
+// Punctuation and symbols alone (a lone "/") say nothing: no keys. Any other
+// word without letters or digits is compared as it is.
+const wordKey = (w) => (w.match(/[\p{L}\p{N}]+/gu) || (/^[\p{P}\p{S}]+$/u.test(w) ? [] : [w])).map((k) => k.toLowerCase());
 
 // ---- incremental sections that only add annotations
 //
@@ -2101,11 +2130,11 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords) {
         if (!oldWords.length) continue;
         if (n <= finalText.length && oldWords.map((x) => x.w).join(' ') === finalText[n - 1]) continue;
         const now = new Map();
-        for (const { w } of finalWords[n - 1] || []) now.set(w, (now.get(w) || 0) + 1);
+        for (const { w } of finalWords[n - 1] || []) for (const k of wordKey(w)) now.set(k, (now.get(k) || 0) + 1);
         const removed = [];
         for (const ow of oldWords) {
-          const c = now.get(ow.w) || 0;
-          if (c > 0) now.set(ow.w, c - 1);
+          const keys = wordKey(ow.w);
+          if (keys.every((k) => (now.get(k) || 0) > 0)) for (const k of keys) now.set(k, now.get(k) - 1);
           else removed.push(ow);
         }
         if (!removed.length) continue;

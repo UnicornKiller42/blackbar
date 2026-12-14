@@ -42,6 +42,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - White text inside a thin dark frame is now reported as white text. The frame used to count as a dark background behind it.
 - An image whose decoded pixels come back in a shape blackbar does not expect now gives a warning for that image instead of failing the whole check.
 - Fewer false alarms found by checking a second set of 136 PDFs that ship with macOS and its apps: a line too long for its page, such as a long link in a LaTeX manual, that runs off the right edge of a page that was never cropped is no longer reported as text outside the visible page. Text on a cropped page, and lines set wholly off the page, are still reported. Text on the display of a device drawn on an icon-sized page is no longer reported as too small to read, and the stem of an exclamation mark drawn as a shape (in a warning sign, say) no longer gets a box width warning.
+- Fewer false alarms found by checking a third set of 140 PDFs, half of them iOS simulator artwork: a white check mark, star or exclamation mark on an icon-sized page is no longer reported as white text (white letters or digits still are), and a glyph next to a box filled through an icon-shaped clip, such as a music note, is no longer reported as black text on a black box. A box filled through a rounded clip still counts. Words in an earlier saved version that only changed case, or that the current version splits by switching font mid-word, are no longer reported as removed text.
 
 ## [0.1.0] - 2026-12-14
 

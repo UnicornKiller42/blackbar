@@ -188,9 +188,10 @@ function fontInfo(page, id, cache) {
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
- *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot, shaped }
+ *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot, shaped, shapeBox }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           shaped: filled through a non-rectangular clip that it spans;
+ *           shapeBox: then the clip's bounding box, else null;
  *           masked: solid and fully opaque, but drawn under a soft mask;
  *           pattern: filled with a pattern or gradient)
  *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm }
@@ -511,9 +512,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         const cl = g.clipShaped ? g.clip : null;
         const spans = (b) => !!cl && b[0] <= cl[0] + 0.5 && b[1] <= cl[1] + 0.5 && b[2] >= cl[2] - 0.5 && b[3] >= cl[3] - 0.5;
         for (const box of found) {
+          const shaped = spans(box);
           rects.push({
             box,
-            shaped: spans(box),
+            shaped,
+            shapeBox: shaped ? cl : null,
             idx: i,
             rgb: g.rgb,
             lum: luminance(g.rgb),
