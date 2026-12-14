@@ -903,12 +903,63 @@ function imageBox(im, view) {
   return { image: true, box: im.box, idx: im.idx, page, unread: !px, opaque, dark: opaque && px.dark, clear: im.clear };
 }
 
+// Blend modes under which a black box still paints black over the text.
+const BLACK_STAYS = new Set(['multiply', 'darken', 'color-burn', 'hard-light', 'luminosity']);
+// A box with a blend mode is a highlight: the text shows through it (a
+// yellow Multiply box), unless the box is black and the mode keeps it black.
+const blendShows = (r) => !!r.blend && !(r.lum < DARK && BLACK_STAYS.has(r.blend));
+
+// Form field rectangles on page p. A light box painted where a field is is the
+// field's background (forms filled in and flattened paint one over the old
+// value, then the new value on top), not white-out.
+const fieldBoxes = (p) => p.annotations.filter((a) => a.subtype === 'Widget' && a.rect).map((a) => normRect(a.rect));
+
+// The colour around box r on page p: the last opaque fill drawn before r that
+// holds all of it, or white paper if there is none. null if an image or a
+// shape (a gradient, a rounded box) was drawn over that fill under r, since
+// then the colour is not known.
+function backdrop(p, r) {
+  let best = null;
+  for (const b of p.rects) {
+    if (b.idx >= r.idx || !b.opaque || b.blend || b.ocHidden || b.annot || (best && b.idx <= best.idx)) continue;
+    if (coverage(r.box, b.shapeBox || b.box) >= 0.99) best = b;
+  }
+  const after = best ? best.idx : -1;
+  const lies = (x) => x.idx > after && x.idx < r.idx && !x.ocHidden && !x.annot && overlaps(x.box, r.box);
+  if (p.images.some(lies) || p.shapes.some(lies)) return null;
+  return best ? best.rgb : [1, 1, 1];
+}
+
+// Whether glyph g, hidden under box r, is printed again after r at the same
+// spot, visibly: the same character filled in a colour that stands out from
+// the box. Then the text can be read on the page anyway.
+function redrawn(p, g, r, nearRuns) {
+  for (const run of nearRuns(g.box)) {
+    if (run.idx <= r.idx || run.ocHidden || run.annot || !(run.alpha > 0)) continue;
+    if (!(run.mode % 4 === 0 || run.mode % 4 === 2) || colourDiff(run.rgb, r.rgb) < 0.2) continue;
+    for (const hi of run.glyphs) {
+      const h = p.glyphs[hi];
+      if (h.ch === g.ch && coverage(g.box, h.box) > 0.5 && coverage(h.box, g.box) > 0.5) return true;
+    }
+  }
+  return false;
+}
+
+const FIX_WHITE =
+  "Remove the text itself, not just the white box over it. Use a tool that removes the text, such as Acrobat's Redact > Apply, then save as a new file.";
+const FIX_PAGE_COLOUR =
+  "Remove the text itself, not just the box painted over it. Use a tool that removes the text, such as Acrobat's Redact > Apply, then save as a new file.";
+
 function checkUnderBox(p, out) {
   // A rectangle filled through a shaped clip (a music note, a rounded box)
   // paints at most the clip's box: an icon's glyph beside it is not on it.
+  // Light boxes over a form field are field backgrounds, and boxes with a
+  // blend mode that lets the text show are highlights: neither covers.
+  const fields = fieldBoxes(p);
   const rects = p.rects
-    .filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot)
-    .map((r) => (r.shapeBox ? { ...r, box: r.shapeBox } : r));
+    .filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot && !blendShows(r))
+    .map((r) => (r.shapeBox ? { ...r, box: r.shapeBox } : r))
+    .filter((r) => r.lum < DARK || !fields.some((f) => coverage(r.box, f) > 0.5));
   // A scan with black bars in it is checked bar by bar (checkScan).
   for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
   if (!rects.length) return new Set();
@@ -944,7 +995,26 @@ function checkUnderBox(p, out) {
     }
   }
 
-  for (const [r, list] of covered) {
+  let nearRuns = null;
+  for (let [r, list] of covered) {
+    // Text printed again on top of the box can be read anyway. Word by word,
+    // so a letter of other text that happens to land on one is not a match.
+    if (!r.image) {
+      nearRuns ??= bandIndex(p.runs);
+      const kept = [];
+      let word = [];
+      const flush = () => {
+        if (word.length && !word.every((g) => redrawn(p, g, r, nearRuns))) kept.push(...word);
+        word = [];
+      };
+      for (const g of list) {
+        if (g.space || (word.length && word[word.length - 1].run !== g.run)) flush();
+        if (g.space) kept.push(g);
+        else word.push(g);
+      }
+      flush();
+      list = kept;
+    }
     if (list.every((g) => g.space)) continue;
     const recovered = textOf(list);
     const chars = list.filter((g) => !g.space).length;
@@ -966,6 +1036,22 @@ function checkUnderBox(p, out) {
       continue;
     }
     const thin = !r.opaque;
+    // White-out: an opaque box in the colour of the page around it.
+    const bg = !thin && r.lum >= DARK ? backdrop(p, r) : null;
+    if (bg && colourDiff(r.rgb, bg) < 0.06) {
+      const white = r.lum > 0.9 && isGrey(r.rgb);
+      out.push({
+        check: 'under-box',
+        severity: 'leak',
+        page: p.n,
+        rect: round2(r.box),
+        title: white ? `Text under a white box on page ${p.n}` : `Text under a box in the page colour on page ${p.n}`,
+        detail: `The box is the same colour as the page around it, so neither the box nor the ${plural(chars, 'character')} under it can be seen: the page looks blank there. The text is still in the file. ${IN_FILE}`,
+        fix: white ? FIX_WHITE : FIX_PAGE_COLOUR,
+        recovered,
+      });
+      continue;
+    }
     out.push({
       check: 'under-box',
       severity: 'leak',

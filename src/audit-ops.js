@@ -188,12 +188,13 @@ function fontInfo(page, id, cache) {
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
- *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, ocHidden, annot, shaped, shapeBox }
+ *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           shaped: filled through a non-rectangular clip that it spans;
  *           shapeBox: then the clip's bounding box, else null;
  *           masked: solid and fully opaque, but drawn under a soft mask;
- *           pattern: filled with a pattern or gradient)
+ *           pattern: filled with a pattern or gradient;
+ *           blend: blend mode name when not Normal, else null)
  *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm }
  *          (cover: a single image placement; objId / inline: where its pixels are;
  *           ctm: maps the image's unit square onto the page)
@@ -218,6 +219,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
     pattern: false, // pattern or gradient fill
     alpha: 1,
     smask: false,
+    blend: null, // blend mode other than Normal ('multiply', 'screen'...)
     font: null,
     size: 0,
     cs: 0,
@@ -357,6 +359,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       case 'setGState':
         for (const [k, v] of args?.[0] || []) {
           if (k === 'ca') g.alpha = v;
+          // pdf.js passes the canvas name: 'source-over' for /Normal.
+          else if (k === 'BM') g.blend = typeof v === 'string' && v !== 'source-over' && v !== 'normal' ? v : null;
           // pdf.js passes false for /SMask /None, true for a real mask.
           else if (k === 'SMask') g.smask = !!v && v !== 'None' && v?.name !== 'None';
           else if (k === 'Font' && Array.isArray(v)) {
@@ -525,6 +529,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             alpha: g.fillOk && !g.smask ? g.alpha : 0,
             masked: g.smask && g.fillOk && g.alpha >= 0.99,
             pattern: g.pattern && !g.smask,
+            blend: g.blend,
             ocHidden: ocHidden(),
             annot,
           });
@@ -535,7 +540,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         if (IMAGE_OPS.has(op) && !inMask) {
           const box = bboxOf(g.ctm, 0, 0, 1, 1);
           if (op === 'paintSolidColorImageMask') {
-            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, ocHidden: ocHidden(), annot });
+            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, blend: g.blend, ocHidden: ocHidden(), annot });
           } else {
             // Only single placements of ordinary images can act as a cover;
             // stencil masks and repeats are kept for the OCR check only.

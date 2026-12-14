@@ -6,6 +6,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 ### Added
 
+- Digital white-out in ordinary (not scanned) PDFs is reported in its own words: text under an opaque box in the same colour as the page around it is "Text under a white box" (or "in the page colour" for a grey or coloured page). Light boxes over form fields, boxes with a blend mode such as a Multiply highlight, and boxes with the same words printed again on top of them in a colour that shows are no longer counted as covers, so they raise no false alarms.
 - Earlier versions are now settled from the raw bytes for files that use xref streams, object streams or a hybrid layout, so a save that only added a comment or signature is skipped without being re-read. Revisions in these files are checked faster.
 - A dark box drawn under a soft mask is reported as a warning, since it may not cover the text fully.
 - Text in the same colour as the box it sits on, such as white text under a white box, is reported once as a cover-up under Text under boxes.
