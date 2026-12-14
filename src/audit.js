@@ -930,6 +930,30 @@ function backdrop(p, r) {
   return best ? best.rgb : [1, 1, 1];
 }
 
+// Whether stroked path r (see walkOperatorList) hides glyph g of run: one of
+// its bands covers at least STROKE_SHARE of the glyph across the line and
+// more than half of it along the line, and is at least STROKE_FONT of the
+// font size thick. So an underline, a table rule, a 1 to 2 pt
+// strikethrough or a 3 pt line through 12 pt text leaves it readable, and
+// a thin vertical rule does not hide a narrow letter it runs through.
+const STROKE_SHARE = 0.8;
+const STROKE_FONT = 0.6;
+function bandCovers(g, run, r) {
+  const [gx0, gy0, gx1, gy1] = g.box;
+  const gw = gx1 - gx0, gh = gy1 - gy0;
+  if (!(gw > 0 && gh > 0)) return false;
+  for (const b of r.bands) {
+    if (b.thick < STROKE_FONT * run.size) continue;
+    const ox = Math.min(gx1, b.box[2]) - Math.max(gx0, b.box[0]);
+    const oy = Math.min(gy1, b.box[3]) - Math.max(gy0, b.box[1]);
+    if (ox <= 0 || oy <= 0) continue;
+    const across = b.horizontal ? oy / gh : ox / gw;
+    const along = b.horizontal ? ox / gw : oy / gh;
+    if (across >= STROKE_SHARE && along > 0.5) return true;
+  }
+  return false;
+}
+
 // Whether glyph g, hidden under box r, is printed again after r at the same
 // spot, visibly: the same character filled in a colour that stands out from
 // the box. Then the text can be read on the page anyway.
@@ -1002,6 +1026,12 @@ function checkUnderBox(p, out) {
       if (s.lum >= DARK && fields.some((f) => coverage(s.box, f) > 0.5)) continue;
       rects.push({ ...s, shape: true });
     }
+    // Thick near-black stroked lines and box outlines (a marker line drawn
+    // over a name): a glyph counts only when a band hides most of its height
+    // (see bandCovers), so underlines, rules and strikethroughs do not.
+    for (const s of p.strokes || []) {
+      if (s.opaque && !s.ocHidden && !s.annot && !blendShows(s) && s.lum < DARK) rects.push({ ...s, stroke: true });
+    }
   }
   // A scan with black bars in it is checked bar by bar (checkScan).
   for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
@@ -1021,10 +1051,12 @@ function checkUnderBox(p, out) {
     for (const gi of run.glyphs) {
       const g = p.glyphs[gi];
       for (const r of candidates) {
-        if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
+        if (r.stroke) {
+          if (!bandCovers(g, run, r)) continue;
+        } else if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
         const after = r.idx > g.idx;
         // Text on a light shape is a label on a button or badge: only black on black counts.
-        const onTop = !after && r.opaque && !r.image && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view);
+        const onTop = !after && r.opaque && !r.image && !r.stroke && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view);
         if (!after && !onTop) continue;
         // More than half of the glyph inside the outline itself.
         if (r.path) {
@@ -1074,7 +1106,7 @@ function checkUnderBox(p, out) {
       out.push(imageFinding(p, r, chars, recovered));
       continue;
     }
-    const what = r.shape ? 'shape' : 'box';
+    const what = r.stroke ? 'line' : r.shape ? 'shape' : 'box';
     if (softMasked(r)) {
       out.push({
         check: 'under-box',

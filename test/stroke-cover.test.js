@@ -1,0 +1,161 @@
+// Covers drawn as thick stroked lines, not filled boxes: a marker line
+// (m l S, or a flat re S) with a large line width in near black over a name,
+// or a thick stroked box whose border band hides text. A glyph counts as
+// covered when a band hides at least 80% of its height. Underlines, table
+// rules and borders, strikethroughs and a 3 pt line through 12 pt text leave
+// the text readable and raise nothing.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
+import { audit } from '../src/audit.js';
+import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
+
+function onePage(content) {
+  const pdf = new Pdf();
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const gs = pdf.add('<< /Type /ExtGState /CA 0.4 >>');
+  const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  const pg = pdf.add(
+    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R >> >> /Contents ${c} 0 R >>`,
+  );
+  pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
+  const cat = pdf.add('<< /Type /Catalog /Pages 5 0 R >>');
+  return pdf.bytes(`/Root ${cat} 0 R`);
+}
+
+const run = (content) => audit(onePage(content), { pdfjs });
+const under = (r) => r.findings.filter((f) => f.check === 'under-box');
+const titles = (r) => r.findings.map((f) => f.title);
+const f2 = (n) => +n.toFixed(2);
+
+const NAME = 'Dana Whitlock';
+const LINE = text(72, 700, 12, `Signed by ${NAME} today.`);
+const X = f2(72 + textWidth('Signed by ', 12));
+const XE = f2(X + textWidth(NAME, 12));
+// A horizontal stroke through the middle of the line of text (its glyph
+// boxes run from about 697.5 to 708.6).
+const through = (w, extra = '') => `q 0 G ${extra} ${w} w ${X} 703 m ${XE} 703 l S Q\n`;
+
+test('a thick black marker line over a name is a leak', async () => {
+  const r = await run(LINE + through(14));
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Text under a black line on page 1');
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('a marker drawn as a flat stroked rectangle (re S) is a leak', async () => {
+  const r = await run(LINE + `q 0 0 0 RG 14 w ${X} 703 ${f2(XE - X)} 0 re S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].title, 'Text under a black line on page 1');
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('a marker line under a scaled CTM is measured on the page', async () => {
+  const r = await run(LINE + `q 2 0 0 2 0 0 cm 0 G 7 w ${f2(X / 2)} 351.5 m ${f2(XE / 2)} 351.5 l S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].recovered, NAME);
+});
+
+test('square caps reach past the ends of the line, butt caps do not', async () => {
+  // The line stops 5 pt short of each end of the name, so less than half of
+  // the D and the k lie under it: a 14 pt square cap adds 7 pt at each end
+  // and hides them too.
+  const short = (cap) => LINE + `q 0 G 14 w ${cap} J ${f2(X + 5)} 703 m ${f2(XE - 5)} 703 l S Q\n`;
+  const butt = under(await run(short(0)));
+  assert.equal(butt.length, 1);
+  assert.equal(butt[0].recovered, 'ana Whitloc');
+  const square = under(await run(short(2)));
+  assert.equal(square.length, 1);
+  assert.equal(square[0].recovered, NAME);
+});
+
+test('a thick stroked box hides the text under its border band', async () => {
+  // The bottom edge of the box runs through the line of text; the sides are
+  // clear of it.
+  const r = await run(LINE + `q 0 G 14 w 50 703 400 60 re S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Text under a black line on page 1');
+  assert.equal(f[0].recovered, `Signed by ${NAME} today.`);
+});
+
+test('a thick stroked box hides only what lies under its side, not what is inside', async () => {
+  // The left side's band (x 58 to 72) hides nothing and the bottom and top
+  // edges are clear of the line; the right side's band runs through the
+  // o and c of the name, and the letters inside the box are not counted.
+  const r = await run(LINE + `q 0 G 14 w 65 680 ${f2(XE - 65 - 12)} 50 re S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].recovered, 'oc');
+});
+
+test('controls: underlines, strikethroughs and a 3 pt line through 12 pt text stay clean', async () => {
+  const cases = {
+    underline: `q 0 G 1 w ${X} 698 m ${XE} 698 l S Q\n`,
+    'thick underline': `q 0 G 2 w ${X} 696 m ${XE} 696 l S Q\n`,
+    'strikethrough 1 pt': through(1),
+    'strikethrough 2 pt': through(2),
+    '3 pt line': through(3),
+    '6 pt line': through(6),
+  };
+  for (const [what, c] of Object.entries(cases)) {
+    const r = await run(LINE + c);
+    assert.deepEqual(under(r), [], `${what}: ${titles(r).join('; ')}`);
+  }
+});
+
+test('controls: table rules and borders stay clean', async () => {
+  const rows = [
+    ['Name', 'Role', 'Since'],
+    [NAME, 'Witness', '2019'],
+    ['Quinn Arbor', 'Clerk', '2021'],
+  ];
+  let c = '';
+  rows.forEach((row, i) => row.forEach((cell, j) => (c += text(80 + j * 150, 700 - i * 20, 12, cell))));
+  // Cell rules, a 2 pt outer border and a 3 pt rule under the header row.
+  c += 'q 0 G 0.5 w';
+  for (let i = 0; i <= 3; i++) c += ` 72 ${716 - i * 20} m 522 ${716 - i * 20} l`;
+  for (let j = 0; j <= 3; j++) c += ` ${72 + j * 150} 656 m ${72 + j * 150} 716 l`;
+  c += ' S 2 w 72 656 450 60 re S 3 w 72 695.5 m 522 695.5 l S Q\n';
+  const r = await run(c);
+  assert.deepEqual(under(r), [], titles(r).join('; '));
+});
+
+test('controls: a frame around a word, a dashed or see-through marker, and white text on a marker stay clean', async () => {
+  const cases = {
+    'frame around the line': `q 0 G 14 w 50 680 450 40 re S Q\n`,
+    'dashed marker': through(14, '[6 3] 0 d'),
+    'see-through marker': through(14, '/Half gs'),
+  };
+  for (const [what, c] of Object.entries(cases)) {
+    const r = await run(LINE + c);
+    assert.deepEqual(under(r), [], `${what}: ${titles(r).join('; ')}`);
+  }
+  // White text printed on top of a black marker can be read.
+  const r = await run(through(14) + text(72, 700, 12, `Signed by ${NAME} today.`, '1 g '));
+  assert.deepEqual(under(r), [], titles(r).join('; '));
+});
+
+test('controls: thin diagonal lines across text (diagram arrows) stay clean', async () => {
+  // A thin slanted line's band has its corners next to the corners of its
+  // own bounding box: it must not be taken for a box as thick as that box
+  // is tall. Drawn plain and as in the hwloc manual's tree diagrams (a
+  // figure scaled by 0.063, line width 4.72 in its units, 0.3 pt on the
+  // page, arrows running from one label down to another).
+  const k = 0.062993;
+  const u = (v) => f2(v / k);
+  const cases = {
+    plain: `q 0 G 0.3 w ${X} 690 m ${f2(X + 54)} 726 l S Q\n`,
+    scaled: `q 0.62993 0 0 0.62993 0 0 cm q 0.1 0 0 0.1 0 0 cm 4.72425 w q 0 0 ${u(612)} ${u(792)} re W* n 0 G ${u(X + 54)} ${u(726)} m ${u(X)} ${u(690)} l S Q Q Q\n`,
+    arrowhead: `q 0 G 0.3 w ${f2(X + 2)} 701 m ${f2(X + 4)} 705 l ${f2(X + 6)} 701 l h S Q\n`,
+  };
+  for (const [what, c] of Object.entries(cases)) {
+    const r = await run(LINE + c);
+    assert.deepEqual(under(r), [], `${what}: ${titles(r).join('; ')}`);
+  }
+});

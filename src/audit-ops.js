@@ -62,6 +62,7 @@ function parseColor(args) {
 }
 
 const FILL_OPS = new Set(['fill', 'eoFill', 'fillStroke', 'eoFillStroke', 'closeFillStroke', 'closeEOFillStroke']);
+const STROKE_OPS = new Set(['stroke', 'closeStroke', 'fillStroke', 'eoFillStroke', 'closeFillStroke', 'closeEOFillStroke']);
 const IMAGE_OPS = new Set([
   'paintImageXObject', 'paintInlineImageXObject', 'paintInlineImageXObjectGroup',
   'paintImageXObjectRepeat', 'paintImageMaskXObject', 'paintImageMaskXObjectGroup',
@@ -167,6 +168,118 @@ function rectsFromPath(data, ctm, evenOdd = false) {
   result.framed = true; // a hairline frame may leave no strips: still not a filled shape
   result.mixed = out.mixed;
   return result;
+}
+
+// The bands a stroke of the straight segments of DrawOPS path data paints,
+// as axis-aligned boxes in user space after the CTM, each with its
+// thickness (the band's width across the line) and direction. A segment of
+// width w paints a band w wide centred on it; a square cap (2) adds w/2 at an
+// open end, a butt (0) or round (1) cap nothing (a round cap is left out, so
+// the end of the band is never overstated). A mitre join (0) between two
+// perpendicular segments fills the corner square, so each of them gets w/2
+// more there: the corners of a stroked rectangle. Curves and slanted bands
+// are skipped. Bands thinner than minBand are not returned. At most maxBands.
+// A dash pattern with a gap in it: its band does not hide what is under it.
+const isDashed = (arr) => (Array.isArray(arr) || ArrayBuffer.isView(arr)) ? Array.from(arr).some((v) => v > 0) : false;
+// Stroke bands thinner than this (in points) cannot hide 80% of any
+// readable glyph: rules, underlines and borders are not kept.
+const MIN_BAND = 2.5;
+
+function strokeBands(data, ctm, { width, cap, join, closeAll, minBand = 0, maxBands = 2000 }) {
+  const out = [];
+  if (!data || !(width > 0)) return out;
+  const half = width / 2;
+  const subs = []; // { pts: [[x,y]...] with null for a curve break, closed }
+  let cur = null;
+  for (let i = 0; i < data.length; ) {
+    const op = data[i++];
+    if (op === 0) {
+      cur = { pts: [[data[i++], data[i++]]], closed: false };
+      subs.push(cur);
+    } else if (op === 1) {
+      const p = [data[i++], data[i++]];
+      if (cur) cur.pts.push(p);
+      else subs.push((cur = { pts: [p], closed: false }));
+    } else if (op === 2 || op === 3) {
+      const n = op === 2 ? 6 : 4;
+      const end = [data[i + n - 2], data[i + n - 1]];
+      i += n;
+      // A curve: no band, and no join across it.
+      if (cur) cur.pts.push(null, end);
+      else subs.push((cur = { pts: [end], closed: false }));
+    } else if (op === 4) {
+      if (cur) {
+        cur.closed = true;
+        cur = { pts: [cur.pts[0]], closed: false };
+        subs.push(cur);
+      }
+    } else break;
+  }
+  for (const sub of subs) {
+    const closed = sub.closed || closeAll;
+    const pts = sub.pts.slice();
+    if (closed && pts.length > 1) pts.push(pts[0]);
+    const segs = []; // [ax, ay, bx, by] or null at a curve
+    for (let k = 0; k + 1 < pts.length; k++) {
+      const a = pts[k], b = pts[k + 1];
+      if (!a || !b) {
+        segs.push(null);
+        continue;
+      }
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-6) continue; // zero length: no direction
+      segs.push([a[0], a[1], b[0], b[1]]);
+    }
+    const dir = (s) => {
+      const l = Math.hypot(s[2] - s[0], s[3] - s[1]);
+      return [(s[2] - s[0]) / l, (s[3] - s[1]) / l];
+    };
+    const square = (s, t) => {
+      if (!s || !t) return false;
+      const [ux, uy] = dir(s), [vx, vy] = dir(t);
+      return Math.abs(ux * vx + uy * vy) < 0.01;
+    };
+    const n = segs.length;
+    for (let k = 0; k < n; k++) {
+      const s = segs[k];
+      if (!s) continue;
+      const prev = k > 0 ? segs[k - 1] : closed ? segs[n - 1] : undefined;
+      const next = k < n - 1 ? segs[k + 1] : closed ? segs[0] : undefined;
+      // prev / next undefined: an open end, gets the cap; null: a curve.
+      const ext = (adj) => (adj === undefined ? (cap === 2 ? half : 0) : join === 0 && square(s, adj) ? half : 0);
+      const e0 = ext(prev), e1 = ext(next);
+      const [ux, uy] = dir(s);
+      const nx = -uy * half, ny = ux * half;
+      const ax = s[0] - ux * e0, ay = s[1] - uy * e0, bx = s[2] + ux * e1, by = s[3] + uy * e1;
+      const tp = [
+        [ax + nx, ay + ny],
+        [bx + nx, by + ny],
+        [bx - nx, by - ny],
+        [ax - nx, ay - ny],
+      ].map(([x, y]) => apply(ctm, x, y));
+      const xs = tp.map((p) => p[0]), ys = tp.map((p) => p[1]);
+      const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+      const eps = Math.max(0.25, (x1 - x0 + y1 - y0) * 0.002);
+      const onCorner = tp.every(
+        ([x, y]) => (Math.abs(x - x0) < eps || Math.abs(x - x1) < eps) && (Math.abs(y - y0) < eps || Math.abs(y - y1) < eps),
+      );
+      if (!onCorner) continue; // slanted on the page
+      // The segment itself must run level or upright on the page. A thin
+      // slanted line has its band's corners next to its bounding box's
+      // corners too, and would pass for a band as thick as that box (the
+      // arrows of a diagram).
+      const [d0x, d0y] = apply(ctm, s[0], s[1]);
+      const [d1x, d1y] = apply(ctm, s[2], s[3]);
+      const horizontal = Math.abs(d1x - d0x) >= Math.abs(d1y - d0y);
+      const run = horizontal ? Math.abs(d1x - d0x) : Math.abs(d1y - d0y);
+      const drift = horizontal ? Math.abs(d1y - d0y) : Math.abs(d1x - d0x);
+      if (drift > Math.max(0.05, 0.005 * run)) continue;
+      const thick = horizontal ? y1 - y0 : x1 - x0;
+      if (thick < minBand) continue;
+      out.push({ box: [x0, y0, x1, y1], thick, horizontal });
+      if (out.length >= maxBands) return out;
+    }
+  }
+  return out;
 }
 
 // Flatten DrawOPS path data into closed polygons in user space after the
@@ -280,7 +393,7 @@ function fontInfo(page, id, cache) {
 }
 
 /**
- * @returns {{ glyphs, runs, rects, images, shapes }}
+ * @returns {{ glyphs, runs, rects, images, shapes, strokes }}
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
@@ -303,6 +416,12 @@ function fontInfo(page, id, cache) {
  *           path: for a solid fill, { data, ctm, evenOdd, clip }: the
  *           outline (see flattenPath), its fill rule and the clip's box, so
  *           checkUnderBox can test whether it covers a glyph; else null.)
+ *   stroke: { box, bands, idx, rgb, lum, opaque, alpha, blend, ocHidden, annot }
+ *          (a stroked path with a solid, undashed colour: bands are the
+ *           axis-aligned boxes its straight segments paint, each
+ *           { box, thick, horizontal }, at least MIN_BAND thick; box is
+ *           their union. opaque: stroke opacity 1, no soft mask, no shaped
+ *           clip. See strokeBands.)
  */
 export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const name = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k]));
@@ -312,6 +431,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const rects = [];
   const images = [];
   const shapes = [];
+  const strokes = [];
 
   const fresh = () => ({
     ctm: IDENTITY,
@@ -331,6 +451,13 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
     mode: 0,
     clip: null, // bounding box of the clip, user space after the CTM
     clipShaped: false, // the clip is not a plain rectangle (a plus sign, a rounded box...)
+    strokeRgb: [0, 0, 0],
+    strokeOk: true, // solid stroke colour (not a pattern / transparent)
+    strokeAlpha: 1,
+    lineWidth: 1,
+    lineCap: 0,
+    lineJoin: 0,
+    dashed: false,
   });
   let g = fresh();
   const stack = [];
@@ -460,6 +587,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       case 'setGState':
         for (const [k, v] of args?.[0] || []) {
           if (k === 'ca') g.alpha = v;
+          else if (k === 'CA') g.strokeAlpha = v;
+          else if (k === 'LW') g.lineWidth = v;
+          else if (k === 'LC') g.lineCap = v;
+          else if (k === 'LJ') g.lineJoin = v;
+          else if (k === 'D') g.dashed = isDashed(v?.[0]);
           // pdf.js passes the canvas name: 'source-over' for /Normal.
           else if (k === 'BM') g.blend = typeof v === 'string' && v !== 'source-over' && v !== 'normal' ? v : null;
           // pdf.js passes false for /SMask /None, true for a real mask.
@@ -494,6 +626,33 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         }
         break;
       }
+      case 'setStrokeRGBColor':
+      case 'setStrokeGray':
+      case 'setStrokeCMYKColor':
+      case 'setStrokeColor':
+      case 'setStrokeColorN': {
+        const c = parseColor(args);
+        if (c) {
+          g.strokeRgb = c;
+          g.strokeOk = true;
+        } else if (op === 'setStrokeColorN') g.strokeOk = false; // pattern stroke
+        break;
+      }
+      case 'setStrokeTransparent':
+        g.strokeOk = false;
+        break;
+      case 'setLineWidth':
+        g.lineWidth = args?.[0] ?? g.lineWidth;
+        break;
+      case 'setLineCap':
+        g.lineCap = args?.[0] ?? g.lineCap;
+        break;
+      case 'setLineJoin':
+        g.lineJoin = args?.[0] ?? g.lineJoin;
+        break;
+      case 'setDash':
+        g.dashed = isDashed(args?.[0]);
+        break;
       case 'setFillTransparent':
         g.fillOk = false;
         g.pattern = false;
@@ -597,6 +756,44 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             if (cr.length !== 1 || cr[0].some((v, k) => Math.abs(v - b[k]) > 0.5)) g.clipShaped = true;
           }
         }
+        if (STROKE_OPS.has(paintOp) && !inMask && g.strokeOk && !g.dashed) {
+          const sd = Array.isArray(args[1]) ? args[1][0] : args[1];
+          let bands = strokeBands(sd, g.ctm, {
+            width: g.lineWidth,
+            cap: g.lineCap,
+            join: g.lineJoin,
+            closeAll: paintOp.startsWith('close'),
+            minBand: MIN_BAND,
+          });
+          // Only what the clip lets through.
+          const cl = g.clip;
+          if (cl && bands.length) {
+            bands = bands
+              .map((b) => {
+                const box = [Math.max(b.box[0], cl[0]), Math.max(b.box[1], cl[1]), Math.min(b.box[2], cl[2]), Math.min(b.box[3], cl[3])];
+                return { ...b, box, thick: b.horizontal ? box[3] - box[1] : box[2] - box[0] };
+              })
+              .filter((b) => b.box[2] > b.box[0] && b.box[3] > b.box[1] && b.thick >= MIN_BAND);
+          }
+          if (bands.length) {
+            const box = bands.reduce(
+              (u, b) => [Math.min(u[0], b.box[0]), Math.min(u[1], b.box[1]), Math.max(u[2], b.box[2]), Math.max(u[3], b.box[3])],
+              bands[0].box.slice(),
+            );
+            strokes.push({
+              box,
+              bands,
+              idx: i,
+              rgb: g.strokeRgb,
+              lum: luminance(g.strokeRgb),
+              opaque: g.strokeAlpha >= 0.99 && !g.smask && !g.clipShaped,
+              alpha: g.smask ? 0 : g.strokeAlpha,
+              blend: g.blend,
+              ocHidden: ocHidden(),
+              annot,
+            });
+          }
+        }
         if (!FILL_OPS.has(paintOp) || inMask) break;
         const data = Array.isArray(args[1]) ? args[1][0] : args[1];
         const found = rectsFromPath(data, g.ctm, paintOp.startsWith('eo') || paintOp.includes('EO'));
@@ -680,5 +877,5 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         }
     }
   }
-  return { glyphs, runs, rects, images, shapes };
+  return { glyphs, runs, rects, images, shapes, strokes };
 }
