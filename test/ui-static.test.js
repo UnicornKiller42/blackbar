@@ -129,3 +129,29 @@ test('motion respects prefers-reduced-motion', () => {
   assert.match(read('style.css'), /@media \(prefers-reduced-motion: reduce\)/);
   assert.match(read('src/viewer.js'), /prefers-reduced-motion: reduce/);
 });
+
+test('several files can be picked, and the report export stays on the device', () => {
+  const html = read('index.html');
+  assert.match(html, /<input[^>]*type="file"[^>]*\bmultiple\b/);
+  for (const id of ['files', 'file-list', 'export', 'download-report', 'copy-report']) {
+    assert.ok(html.includes(`id="${id}"`), `#${id} missing`);
+  }
+  assert.ok(html.includes('>Download report<') && html.includes('>Copy as text<'));
+  const app = read('src/app.js');
+  assert.match(app, /URL\.createObjectURL\(new Blob\(/);
+  assert.match(app, /\.download = reportFileName\(/);
+  assert.match(app, /navigator\.clipboard/);
+  assert.match(app, /crypto\?\.subtle/);
+});
+
+test('CSP is unchanged and still blocks the network', () => {
+  const csp = read('index.html').match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)[1];
+  assert.equal(csp, "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'");
+});
+
+test('every engine module is precached for offline use', () => {
+  const sw = read('sw.js');
+  for (const m of read('src/audit.js').matchAll(/^import\s[^'"]*['"]\.\/([^'"]+)['"]/gm)) {
+    assert.ok(sw.includes(`'src/${m[1]}'`), `src/${m[1]} is not precached`);
+  }
+});

@@ -100,6 +100,208 @@ export function looksLikePdf(bytes) {
   return head.includes('%PDF-');
 }
 
+
+export function isPdfFile(file) {
+  return file?.type === 'application/pdf' || /\.pdf$/i.test(file?.name || '');
+}
+
+// ---------------------------------------------------------------------------
+// Several files: one summary per file, worst first
+// ---------------------------------------------------------------------------
+
+function severityCounts(report) {
+  let leaks = 0;
+  let warns = 0;
+  for (const f of report?.findings || []) {
+    if (f.severity === 'leak') leaks++;
+    else if (f.severity === 'warn') warns++;
+  }
+  return { leaks, warns };
+}
+
+/**
+ * The one-line summary of a file in the file list.
+ * entry: { state: 'queued'|'checking'|'done'|'error', report? }
+ */
+export function fileSummary(entry) {
+  if (entry?.state === 'error') return { tone: 'error', glyph: GLYPH.na, text: "Couldn't check", leaks: 0, warns: 0 };
+  if (entry?.state !== 'done' || !entry.report) {
+    return { tone: 'busy', glyph: '·', text: entry?.state === 'checking' ? 'Checking…' : 'Waiting', leaks: 0, warns: 0 };
+  }
+  const { leaks, warns } = severityCounts(entry.report);
+  if (leaks) return { tone: 'leak', glyph: GLYPH.leak, text: plural(leaks, 'leak'), leaks, warns };
+  if (warns) return { tone: 'warn', glyph: GLYPH.warn, text: plural(warns, 'warning'), leaks, warns };
+  return { tone: 'pass', glyph: GLYPH.pass, text: 'No leaks found', leaks, warns };
+}
+
+const TONE_RANK = { leak: 0, error: 1, warn: 2, pass: 3, busy: 4 };
+
+/**
+ * Worst first: files with leaks (most leaks first), then files that couldn't
+ * be checked, then warnings (most first), then clean files, then files still
+ * waiting. Ties keep the order the files were given in.
+ */
+export function orderFiles(entries) {
+  return (entries || [])
+    .map((entry, i) => ({ entry, i: Number.isFinite(entry?.index) ? entry.index : i, s: fileSummary(entry) }))
+    .sort((a, b) => (TONE_RANK[a.s.tone] - TONE_RANK[b.s.tone])
+      || (b.s.leaks - a.s.leaks)
+      || (b.s.warns - a.s.warns)
+      || (a.i - b.i))
+    .map((x) => x.entry);
+}
+
+/** Status line once a batch of files is done. */
+export function batchStatusLine(entries, ms) {
+  const done = entries.filter((e) => e.state === 'done' && e.report);
+  const failed = entries.length - done.length;
+  const pages = done.reduce((sum, e) => sum + (e.report.pageCount ?? (e.report.pages || []).length), 0);
+  const time = ms < 50 ? 'under 0.1 s' : `${(ms / 1000).toFixed(1)} s`;
+  let line = `Checked ${plural(entries.length, 'file')} (${plural(pages, 'page')}) in ${time}`;
+  if (failed) line += `. ${failed} couldn't be checked`;
+  return line;
+}
+
+// ---------------------------------------------------------------------------
+// Report export (Markdown)
+// ---------------------------------------------------------------------------
+
+const STATUS_LABEL = { leak: 'Leak', warn: 'Warning', pass: 'Passed', na: 'Not applicable' };
+
+/** blackbar-report-<name>.md, with the name reduced to plain file-name characters. */
+export function reportFileName(name) {
+  const base = String(name || '')
+    .replace(/\.pdf$/i, '')
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^\w.-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 80);
+  return `blackbar-report-${base || 'file'}.md`;
+}
+
+/** Escape text for one Markdown line. */
+function md(text) {
+  return String(text ?? '').replace(/\s*\n\s*/g, ' ').replace(/[\\`*_[\]<>|#]/g, '\\$&').trim();
+}
+
+function longestRun(text, ch) {
+  let best = 0;
+  let cur = 0;
+  for (const c of text) {
+    cur = c === ch ? cur + 1 : 0;
+    if (cur > best) best = cur;
+  }
+  return best;
+}
+
+/** An inline code span that survives backticks in the text. */
+function codeSpan(text) {
+  const s = String(text ?? '').replace(/\s*\n\s*/g, ' ');
+  const fence = '`'.repeat(longestRun(s, '`') + 1);
+  const pad = s.startsWith('`') || s.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${s}${pad}${fence}`;
+}
+
+/** A fenced code block that survives backtick fences in the text. */
+function codeBlock(text) {
+  const s = String(text ?? '');
+  const fence = '`'.repeat(Math.max(3, longestRun(s, '`') + 1));
+  return [`${fence}text`, s, fence];
+}
+
+function formatDate(date) {
+  const d = date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date();
+  const iso = d.toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
+/** Findings in check order (the engine's order within a check), numbered from 1. */
+function numberedFindings(report) {
+  const rank = (id) => {
+    const i = CHECK_ORDER.indexOf(id);
+    return i === -1 ? CHECK_ORDER.length : i;
+  };
+  return (report.findings || [])
+    .map((f, i) => ({ f, i }))
+    .sort((a, b) => rank(a.f.check) - rank(b.f.check) || a.i - b.i)
+    .map((x, k) => ({ ...x, n: k + 1 }));
+}
+
+const whereOf = (f) => (f.page != null ? `Page ${f.page}` : 'Whole file');
+
+/**
+ * The audit as a Markdown document: file, SHA-256, date, verdict, every check
+ * and every finding. Recovered text is left out unless includeRecovered is
+ * set, and then sits under its own heading at the end.
+ */
+export function buildReportText({ name, sha256, date, report, includeRecovered = false }) {
+  const r = report || {};
+  const v = verdictFor(r);
+  const checks = orderedChecks(r);
+  const nameOf = new Map(checks.map((c) => [c.id, c.name]));
+  const list = numberedFindings(r);
+  const pages = r.pageCount ?? (r.pages || []).length;
+
+  const out = ['# blackbar report', ''];
+  out.push(`- File: ${codeSpan(name || 'unnamed.pdf')}`);
+  out.push(`- SHA-256: ${sha256 ? codeSpan(sha256) : 'not available in this browser'}`);
+  out.push(`- Date: ${formatDate(date)}`);
+  out.push(`- Pages: ${pages}`);
+  out.push(`- Verdict: **${md(v.line)}**`);
+  out.push('', md(v.sub), '');
+
+  out.push('## Checks', '', '| Check | Status | Found |', '| --- | --- | --- |');
+  for (const c of checks) {
+    const status = `${GLYPH[c.status] || GLYPH.na} ${STATUS_LABEL[c.status] || md(c.status)}`;
+    out.push(`| ${md(c.name)} | ${status} | ${c.status === 'na' ? '–' : c.count} |`);
+  }
+  out.push('');
+
+  out.push('## Findings', '');
+  if (!list.length) out.push('None.', '');
+  let lastCheck;
+  for (const { f, n } of list) {
+    if (f.check !== lastCheck) {
+      lastCheck = f.check;
+      out.push(`### ${md(nameOf.get(f.check) || f.check || 'Other')}`, '');
+    }
+    out.push(`${n}. **${whereOf(f)}** (${f.severity === 'leak' ? 'Leak' : 'Warning'}): ${md(f.title)}`);
+    const chars = Number.isFinite(f.chars) ? `Fits about ${plural(Math.round(f.chars), 'character')}.` : '';
+    const detail = [md(f.detail), chars].filter(Boolean).join(' ');
+    if (detail) out.push('', `   ${detail}`);
+    if (f.fix) out.push('', `   How to fix: ${md(f.fix)}`);
+    out.push('');
+  }
+
+  if (includeRecovered) {
+    out.push('## Recovered text', '');
+    out.push('> Included because "Show recovered text" was on. This is text that can still be read out of the file. Handle this report as carefully as the unredacted document.', '');
+    const withText = list.filter(({ f }) => typeof f.recovered === 'string' && f.recovered.length);
+    if (!withText.length) out.push('No recovered text in this file.', '');
+    for (const { f, n } of withText) {
+      out.push(`Finding ${n}, ${whereOf(f).toLowerCase()} (${md(nameOf.get(f.check) || f.check)}):`, '');
+      out.push(...codeBlock(f.recovered), '');
+    }
+  }
+
+  out.push('---', '', 'Checked on this device by blackbar. The file was not uploaded.');
+  return `${out.join('\n')}\n`;
+}
+
+/** SHA-256 of the bytes as lowercase hex, or '' where crypto.subtle is missing. */
+export async function sha256Hex(bytes) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return '';
+  try {
+    const digest = new Uint8Array(await subtle.digest('SHA-256', bytes));
+    return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return '';
+  }
+}
+
 // ---------------------------------------------------------------------------
 // DOM
 // ---------------------------------------------------------------------------
@@ -115,9 +317,16 @@ function init() {
     dropzone: $('dropzone'),
     empty: $('empty'),
     panel: $('checks-panel'),
+    files: $('files'),
+    fileList: $('file-list'),
+    fileCount: $('file-count'),
     verdict: $('verdict'),
     verdictLine: $('verdict-line'),
     verdictSub: $('verdict-sub'),
+    exportBox: $('export'),
+    downloadBtn: $('download-report'),
+    copyBtn: $('copy-report'),
+    checksHead: $('checks-head'),
     checks: $('checks'),
     showRecovered: $('show-recovered'),
     viewerEl: $('viewer'),
@@ -127,7 +336,12 @@ function init() {
 
   const viewer = new Viewer(el.pages, el.viewerEl, { onMarkClick: focusFinding });
   let run = 0;          // generation counter: a newer file cancels the older UI work
-  let report = null;
+  let view = 0;         // generation counter for switching between files of a batch
+  let report = null;    // report shown in the panel
+  let current = null;   // { name, sha, report } of the shown file, for export
+  let entries = [];     // the files of a batch (empty for a single file)
+  let selectedId = null;
+  let userPicked = false;
 
   // ---- status -------------------------------------------------------------
   function setStatus(text, tone = '') {
@@ -139,10 +353,10 @@ function init() {
   // ---- opening files ------------------------------------------------------
   el.openBtn.addEventListener('click', () => el.fileInput.click());
   el.dropzone.addEventListener('click', () => el.fileInput.click());
-  el.fileInput.addEventListener('change', async () => {
-    const file = el.fileInput.files?.[0];
+  el.fileInput.addEventListener('change', () => {
+    const files = Array.from(el.fileInput.files || []);
     el.fileInput.value = '';
-    if (file) openFile(file);
+    openFiles(files);
   });
 
   el.sampleBtn.addEventListener('click', () => openSample(SAMPLE_CASE_FILE));
@@ -150,11 +364,21 @@ function init() {
     chip.addEventListener('click', () => openSample(chip.dataset.sample));
   }
 
+  /** One PDF opens as before; two or more PDFs are checked one after another. */
+  function openFiles(files) {
+    if (!files.length) return;
+    const pdfs = files.filter(isPdfFile);
+    if (pdfs.length > 1) checkMany(pdfs);
+    else openFile(pdfs[0] || files[0]);
+  }
+
   async function openFile(file) {
     let bytes;
     try {
       bytes = new Uint8Array(await file.arrayBuffer());
     } catch {
+      run++;
+      endBatch();
       showError(file.name, "This file couldn't be opened.");
       return;
     }
@@ -164,6 +388,7 @@ function init() {
   async function openSample(path) {
     const name = path.split('/').pop();
     const mine = ++run;
+    endBatch();
     showBusy(name, 'Loading sample…');
     let bytes;
     try {
@@ -201,9 +426,7 @@ function init() {
     e.preventDefault();
     dragDepth = 0;
     el.body.classList.remove('is-dragging');
-    const files = Array.from(e.dataTransfer.files || []);
-    const file = files.find((f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) || files[0];
-    if (file) openFile(file);
+    openFiles(Array.from(e.dataTransfer.files || []));
   });
 
   // ---- recovered text toggle ---------------------------------------------
@@ -211,77 +434,265 @@ function init() {
     el.body.classList.toggle('show-recovered', el.showRecovered.checked);
   });
 
+  // ---- export ---------------------------------------------------------------
+  function reportText() {
+    if (!current?.report) return '';
+    return buildReportText({
+      name: current.name,
+      sha256: current.sha,
+      date: new Date(),
+      report: current.report,
+      includeRecovered: el.showRecovered.checked,
+    });
+  }
+
+  el.downloadBtn.addEventListener('click', () => {
+    const text = reportText();
+    if (!text) return;
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = reportFileName(current.name);
+    a.hidden = true;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  let copyTimer = 0;
+  el.copyBtn.addEventListener('click', async () => {
+    const text = reportText();
+    if (!text) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(text);
+      el.copyBtn.textContent = 'Copied';
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { el.copyBtn.textContent = 'Copy as text'; }, 1500);
+    } catch {
+      setStatus("Couldn't copy to the clipboard. Use Download report instead.", 'error');
+    }
+  });
+
+  function setExport(entry) {
+    current = entry && entry.report ? entry : null;
+    el.exportBox.hidden = !current;
+    clearTimeout(copyTimer);
+    el.copyBtn.textContent = 'Copy as text';
+  }
+
   // ---- states -------------------------------------------------------------
+  function setTitle(name) {
+    el.filename.textContent = name;
+    el.filename.title = name;
+    document.title = name ? `${name} · blackbar` : 'blackbar: check a redacted PDF before you publish';
+  }
+
   function showWorkspace(name) {
     el.body.classList.remove('is-empty');
     el.empty.hidden = true;
     el.panel.hidden = false;
-    el.filename.textContent = name;
-    el.filename.title = name;
-    document.title = `${name} · blackbar`;
+    setTitle(name);
     el.showRecovered.checked = false;
     el.body.classList.remove('show-recovered');
   }
 
-  function showBusy(name, text) {
-    showWorkspace(name);
+  function clearPanel(tone, line, sub) {
     viewer.destroy();
     el.viewerEl.hidden = true;
     report = null;
-    el.verdict.dataset.tone = 'busy';
-    el.verdictLine.textContent = 'Checking…';
-    el.verdictSub.textContent = '';
+    setExport(null);
+    el.verdict.dataset.tone = tone;
+    el.verdictLine.textContent = line;
+    el.verdictSub.textContent = sub;
     el.checks.replaceChildren();
+    el.checksHead.hidden = false;
+  }
+
+  function showBusy(name, text) {
+    showWorkspace(name);
+    clearPanel('busy', 'Checking…', '');
     setStatus(text);
   }
 
   function showError(name, message) {
     showWorkspace(name);
-    viewer.destroy();
-    el.viewerEl.hidden = true;
-    report = null;
-    el.verdict.dataset.tone = 'none';
-    el.verdictLine.textContent = "This file couldn't be checked";
-    el.verdictSub.textContent = message;
-    el.checks.replaceChildren();
+    clearPanel('none', "This file couldn't be checked", message);
     setStatus(message, 'error');
+  }
+
+  /** Read, fingerprint and audit one file's bytes. Throws a plain sentence. */
+  async function auditBytes(bytes, onProgress) {
+    if (!looksLikePdf(bytes)) throw new Error("This file isn't a PDF.");
+    const sha = await sha256Hex(bytes);
+    const t0 = performance.now();
+    let result;
+    try {
+      result = await audit(bytes, { pdfjs, onProgress });
+    } catch (err) {
+      throw new Error(plainError(err));
+    }
+    const ms = Number.isFinite(result.stats?.ms) ? result.stats.ms : performance.now() - t0;
+    return { report: result, sha, ms };
   }
 
   async function check(bytes, name) {
     const mine = ++run;
+    endBatch();
     showBusy(name, 'Reading file…');
-    if (!looksLikePdf(bytes)) {
-      showError(name, "This file isn't a PDF.");
-      return;
-    }
-    const t0 = performance.now();
-    let result;
+    let res;
     try {
-      result = await audit(bytes, {
-        pdfjs,
-        onProgress(done, total) {
-          if (mine === run && total) setStatus(`Checking page ${Math.min(done, total)} of ${total}…`);
-        },
+      res = await auditBytes(bytes, (done, total) => {
+        if (mine === run && total) setStatus(`Checking page ${Math.min(done, total)} of ${total}…`);
       });
     } catch (err) {
-      if (mine === run) showError(name, plainError(err));
+      if (mine === run) showError(name, err.message);
       return;
     }
     if (mine !== run) return;
-    report = result;
-    const ms = Number.isFinite(result.stats?.ms) ? result.stats.ms : performance.now() - t0;
-    renderReport(result);
-    setStatus(statusLine(result, ms));
+    report = res.report;
+    renderReport(res.report);
+    setExport({ name, ...res });
+    setStatus(statusLine(res.report, res.ms));
+    await showPages(bytes, res.report, () => mine === run, statusLine(res.report, res.ms));
+  }
 
+  async function showPages(bytes, r, stillMine, okStatus) {
     el.viewerEl.hidden = false;
     el.viewerEl.scrollTop = 0;
     try {
-      await viewer.load(bytes, pdfjs, result);
+      await viewer.load(bytes, pdfjs, r);
     } catch (err) {
-      if (mine !== run) return;
+      if (!stillMine()) return;
       el.viewerEl.hidden = true;
-      setStatus(`${statusLine(result, ms)}. The pages couldn't be drawn: ${plainError(err)}`, 'error');
+      setStatus(`${okStatus}. The pages couldn't be drawn: ${plainError(err)}`, 'error');
     }
+  }
+
+  // ---- several files --------------------------------------------------------
+  function endBatch() {
+    entries = [];
+    selectedId = null;
+    el.files.hidden = true;
+    el.fileList.replaceChildren();
+  }
+
+  async function checkMany(files) {
+    const mine = ++run;
+    view++;
+    const list = files.map((file, index) => ({ id: index, index, name: file.name, file, state: 'queued', report: null, sha: '', ms: 0, error: '' }));
+    entries = list;
+    selectedId = null;
+    userPicked = false;
+
+    showWorkspace(`${files.length} files`);
+    clearPanel('busy', 'Checking…', `Checking ${plural(files.length, 'file')} one after another.`);
+    el.checksHead.hidden = true;
+    el.files.hidden = false;
+    el.fileCount.textContent = String(files.length);
+    renderFiles();
+
+    const t0 = performance.now();
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      const prefix = `File ${i + 1} of ${list.length}`;
+      entry.state = 'checking';
+      renderFiles();
+      setStatus(`${prefix}: reading…`);
+      let bytes;
+      try {
+        bytes = new Uint8Array(await entry.file.arrayBuffer());
+      } catch {
+        if (mine !== run) return;
+        Object.assign(entry, { state: 'error', error: "This file couldn't be opened." });
+        renderFiles();
+        continue;
+      }
+      if (mine !== run) return;
+      try {
+        const res = await auditBytes(bytes, (done, total) => {
+          if (mine === run && total) setStatus(`${prefix}: checking page ${Math.min(done, total)} of ${total}…`);
+        });
+        Object.assign(entry, { state: 'done', ...res });
+      } catch (err) {
+        Object.assign(entry, { state: 'error', error: err.message });
+      }
+      bytes = null;
+      if (mine !== run) return;
+      renderFiles();
+    }
+
+    setStatus(batchStatusLine(list, performance.now() - t0));
+    if (!userPicked) {
+      const first = orderFiles(list)[0];
+      if (first) await selectEntry(first.id, { keepStatus: true });
+    }
+  }
+
+  function renderFiles() {
+    // Rows are rebuilt (and re-sorted) as files finish; keep keyboard focus.
+    const focused = document.activeElement?.closest?.('.file-row')?.dataset.id;
+    const items = orderFiles(entries).map((entry) => {
+      const s = fileSummary(entry);
+      const li = document.createElement('li');
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'file-row';
+      row.dataset.tone = s.tone;
+      row.dataset.id = String(entry.id);
+      row.disabled = s.tone === 'busy';
+      if (entry.id === selectedId) row.setAttribute('aria-current', 'true');
+      const glyph = span('glyph', s.glyph);
+      glyph.setAttribute('aria-hidden', 'true');
+      const name = span('file-name', entry.name);
+      name.title = entry.name;
+      row.append(glyph, name, span('file-sum', s.text));
+      row.addEventListener('click', () => {
+        userPicked = true;
+        selectEntry(entry.id);
+      });
+      li.append(row);
+      return li;
+    });
+    el.fileList.replaceChildren(...items);
+    if (focused != null) el.fileList.querySelector(`.file-row[data-id="${focused}"]`)?.focus({ preventScroll: true });
+  }
+
+  /** Show one file of the batch: its verdict, checks and pages. */
+  async function selectEntry(id, { keepStatus = false } = {}) {
+    const entry = entries.find((e) => e.id === id);
+    if (!entry || (entry.state !== 'done' && entry.state !== 'error')) return;
+    const mine = run;
+    const myView = ++view;
+    const stillMine = () => mine === run && myView === view;
+    selectedId = id;
+    renderFiles();
+    setTitle(entry.name);
+
+    if (entry.state === 'error') {
+      clearPanel('none', "This file couldn't be checked", entry.error);
+      el.checksHead.hidden = true;
+      if (!keepStatus) setStatus(entry.error, 'error');
+      return;
+    }
+
+    clearPanel('busy', '', '');   // frees the previous file's pdf.js document
+    report = entry.report;
+    renderReport(entry.report);
+    setExport(entry);
+    const okStatus = statusLine(entry.report, entry.ms);
+    if (!keepStatus) setStatus(okStatus);
+
+    let bytes;
+    try {
+      bytes = new Uint8Array(await entry.file.arrayBuffer());
+    } catch {
+      if (stillMine()) setStatus(`${okStatus}. The pages couldn't be drawn: the file can no longer be read.`, 'error');
+      return;
+    }
+    if (!stillMine()) return;
+    await showPages(bytes, entry.report, stillMine, okStatus);
   }
 
   // ---- rendering the report ----------------------------------------------
@@ -290,6 +701,7 @@ function init() {
     el.verdict.dataset.tone = v.tone;
     el.verdictLine.textContent = v.line;
     el.verdictSub.textContent = v.sub;
+    el.checksHead.hidden = false;
 
     const findings = r.findings || [];
     const items = orderedChecks(r).map((c) => {

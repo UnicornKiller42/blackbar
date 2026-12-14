@@ -43,6 +43,30 @@ export function fitScale(availableWidth, pages) {
   return Math.min(MAX_CSS_SCALE, Math.max(MIN_CSS_SCALE, s));
 }
 
+/**
+ * Width and height of a page as it is shown: /Rotate 90 or 270 swaps them.
+ * width/height are the unrotated view box from the audit report.
+ */
+export function rotatedSize(width, height, rotate = 0) {
+  const quarter = ((Math.round((Number(rotate) || 0) / 90) % 4) + 4) % 4;
+  return quarter % 2 ? { width: height, height: width } : { width, height };
+}
+
+/**
+ * Display size of one page at scale 1. Prefers the page proxy's own viewport
+ * (rotation, UserUnit and view box all applied); falls back to the report's
+ * unrotated size with width and height swapped for 90/270 rotations.
+ */
+export function pageDisplaySize(reportPage, pageProxy) {
+  const width = reportPage?.width || 612;
+  const height = reportPage?.height || 792;
+  try {
+    const vp = pageProxy?.getViewport?.({ scale: 1 });
+    if (vp && vp.width > 0 && vp.height > 0) return { width: vp.width, height: vp.height };
+  } catch { /* fall through */ }
+  return rotatedSize(width, height, pageProxy?.rotate);
+}
+
 function prefersReducedMotion() {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
@@ -87,12 +111,15 @@ export class Viewer {
     if (gen !== this.generation) { doc.destroy(); return; }
     this.doc = doc;
 
+    // Size every placeholder from its rotation-aware viewport up front, so
+    // /Rotate 90 pages don't change shape when they are drawn.
     const count = doc.numPages;
-    this.pageInfo = [];
-    for (let n = 1; n <= count; n++) {
-      const p = (report.pages || []).find((q) => q.n === n);
-      this.pageInfo.push({ n, width: p?.width || 612, height: p?.height || 792 });
-    }
+    const byN = new Map((report.pages || []).map((q) => [q.n, q]));
+    const sizes = await Promise.all(Array.from({ length: count }, (_, i) => doc.getPage(i + 1)
+      .then((page) => pageDisplaySize(byN.get(i + 1), page))
+      .catch(() => pageDisplaySize(byN.get(i + 1), null))));
+    if (gen !== this.generation) return;
+    this.pageInfo = sizes.map((size, i) => ({ n: i + 1, ...size }));
     this.layout();
     this.watchResize();
   }

@@ -1,7 +1,7 @@
 // Pure geometry helpers of the page viewer, run without a browser.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { toViewportRect, pixelRatioFor, fitScale } from '../src/viewer.js';
+import { toViewportRect, pixelRatioFor, fitScale, rotatedSize, pageDisplaySize } from '../src/viewer.js';
 
 // A minimal stand-in for a pdf.js PageViewport (6.x has only convertToViewportPoint).
 function fakeViewport({ width, height, scale, rotation = 0 }) {
@@ -54,4 +54,29 @@ test('fit scale fits the widest page and stays within limits', () => {
   assert.equal(fitScale(660, [{ width: 612 }, { width: 400 }]), 1);
   assert.equal(fitScale(100, [{ width: 612 }]), 0.3);
   assert.equal(fitScale(4000, [{ width: 612 }]), 1.6);
+});
+
+test('rotated pages swap width and height for 90 and 270', () => {
+  assert.deepEqual(rotatedSize(612, 792, 0), { width: 612, height: 792 });
+  assert.deepEqual(rotatedSize(612, 792, 90), { width: 792, height: 612 });
+  assert.deepEqual(rotatedSize(612, 792, 180), { width: 612, height: 792 });
+  assert.deepEqual(rotatedSize(612, 792, 270), { width: 792, height: 612 });
+  assert.deepEqual(rotatedSize(612, 792, -90), { width: 792, height: 612 });
+  assert.deepEqual(rotatedSize(612, 792, 450), { width: 792, height: 612 });
+  assert.deepEqual(rotatedSize(612, 792, undefined), { width: 612, height: 792 });
+});
+
+test('page display size prefers the rotation-aware viewport', () => {
+  const proxy = { rotate: 90, getViewport: ({ scale }) => ({ width: 792 * scale, height: 612 * scale }) };
+  assert.deepEqual(pageDisplaySize({ width: 612, height: 792 }, proxy), { width: 792, height: 612 });
+  // Without a usable viewport, fall back to the report size, swapped for /Rotate 90.
+  assert.deepEqual(pageDisplaySize({ width: 612, height: 792 }, { rotate: 90 }), { width: 792, height: 612 });
+  assert.deepEqual(pageDisplaySize({ width: 612, height: 792 }, { rotate: 270, getViewport() { throw new Error('x'); } }),
+    { width: 792, height: 612 });
+  assert.deepEqual(pageDisplaySize(undefined, null), { width: 612, height: 792 });
+});
+
+test('fit scale uses the rotated width', () => {
+  const pages = [rotatedSize(612, 792, 90)];
+  assert.equal(fitScale(840, pages), 1);
 });

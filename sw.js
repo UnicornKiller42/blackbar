@@ -3,7 +3,7 @@
 // through here; sample PDFs are cached like any other app file.
 // Bump CACHE_VERSION whenever a precached file changes.
 
-const CACHE_VERSION = 'v3';
+const CACHE_VERSION = 'v4';
 const CACHE_NAME = `blackbar-${CACHE_VERSION}`;
 
 const PRECACHE = [
@@ -15,6 +15,8 @@ const PRECACHE = [
   'src/app.js',
   'src/viewer.js',
   'src/audit.js',
+  'src/audit-ops.js',
+  'src/audit-polyfills.js',
   'vendor/pdfjs/pdf.min.mjs',
   'vendor/pdfjs/pdf.worker.min.mjs',
 ];

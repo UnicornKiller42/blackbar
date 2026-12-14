@@ -225,6 +225,59 @@ body.is-empty .workspace { grid-template-columns: 1fr; }
 .verdict-sub { margin-top: 4px; color: var(--ink-2); }
 .verdict-sub:empty { display: none; }
 
+/* Export: quiet buttons under the verdict line */
+.export {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 8px 0 -4px -8px;
+}
+.btn-small { height: 24px; padding: 0 8px; font-size: 12px; }
+
+/* File list (two or more files): worst first */
+.files { padding: 10px 8px 8px; border-bottom: 1px solid var(--hair); }
+.files-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 0 8px 4px;
+}
+.files-count { font: 11px/1.4 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.file-list { max-height: 196px; overflow-y: auto; overscroll-behavior: contain; }
+.file-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.file-row:hover { background: var(--paper); }
+.file-row[aria-current="true"] { background: var(--paper); border-color: var(--hair); }
+.file-row:disabled { cursor: default; color: var(--ink-3); }
+.file-row:disabled:hover { background: transparent; }
+@media (hover: none) { .file-row:hover { background: transparent; } }
+.file-name {
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-row[aria-current="true"] .file-name { font-weight: 600; }
+.file-sum { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.file-row[data-tone="leak"] .glyph, .file-row[data-tone="leak"] .file-sum { color: var(--leak); }
+.file-row[data-tone="warn"] .glyph, .file-row[data-tone="warn"] .file-sum { color: var(--warn); }
+.file-row[data-tone="pass"] .glyph { color: var(--pass); }
+.file-row[data-tone="error"] .glyph, .file-row[data-tone="busy"] .glyph { color: var(--ink-3); }
+.file-row[data-tone="busy"] .file-sum { color: var(--ink-3); }
+
 .checks-head {
   display: flex;
   align-items: center;
@@ -495,6 +548,8 @@ body.is-dragging .drop-veil { display: flex; }
   }
   body.is-empty .empty { min-height: calc(100dvh - var(--top) - var(--status)); }
   .check-row { min-height: 44px; }
+  .file-row { min-height: 40px; }
+  .file-list { max-height: none; }
 }
 
 @media (max-width: 340px) {
