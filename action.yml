@@ -10,6 +10,12 @@ inputs:
   fail-on:
     description: "Lowest severity that fails the step: leak, warn or none."
     default: leak
+  sarif:
+    description: >-
+      Optional file to write a SARIF 2.1.0 log to, for
+      github/codeql-action/upload-sarif. Recovered text is never included.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -20,6 +26,9 @@ runs:
       env:
         BLACKBAR_PATHS: ${{ inputs.path }}
         BLACKBAR_FAIL_ON: ${{ inputs.fail-on }}
+        BLACKBAR_SARIF: ${{ inputs.sarif }}
       run: |
+        sarif=()
+        if [ -n "$BLACKBAR_SARIF" ]; then sarif=(--sarif "$BLACKBAR_SARIF"); fi
         # Word-splitting on purpose: path takes several space-separated entries.
-        node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "$BLACKBAR_FAIL_ON" $BLACKBAR_PATHS
+        node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "$BLACKBAR_FAIL_ON" "${sarif[@]}" $BLACKBAR_PATHS

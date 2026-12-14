@@ -70,7 +70,15 @@ npx github:UnicornKiller42/blackbar --fail-on warn ./outgoing/
 npx github:UnicornKiller42/blackbar --json --quiet ./outgoing/ > blackbar.jsonl
 ```
 
+```bash
+npx github:UnicornKiller42/blackbar --format sarif ./outgoing/ > blackbar.sarif
+```
+
 Folders are searched for PDFs. The exit code is 0 when nothing at or above `--fail-on` (default `leak`) was found, 1 when something was, and 2 when a file couldn't be read. Recovered text is left out unless you pass `--show-recovered`. Run with `--help` for all options.
+
+`--format sarif` prints one [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) log for all files (`--format json` is the same as `--json`), and `--sarif <file>` writes that log to a file next to the normal output. There is one rule per check, linked to its section of [How redactions leak](https://unicornkiller42.github.io/blackbar/how-it-works.html), and one result per finding: `error` for a leak, `warning` for a warning, with the page number in the result's properties. Recovered text is never in the SARIF log unless you pass `--show-recovered`.
+
+Inside GitHub Actions (`GITHUB_ACTIONS=true`), each finding is also printed as an `::error` or `::warning` workflow command, so it shows up as an annotation on the run and the pull request. They are left out when `--json` or `--format sarif` writes to stdout.
 
 ### GitHub Action
 
@@ -80,6 +88,28 @@ Folders are searched for PDFs. The exit code is 0 when nothing at or above `--fa
   with:
     path: outgoing/
     fail-on: leak
+```
+
+To see the findings in the repository's Security tab, write a SARIF log and upload it to code scanning. The upload step runs even when blackbar fails the build:
+
+```yaml
+jobs:
+  redactions:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: UnicornKiller42/blackbar@main
+        with:
+          path: outgoing/
+          sarif: blackbar.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: success() || failure()
+        with:
+          sarif_file: blackbar.sarif
+          category: blackbar
 ```
 
 ## Run it locally

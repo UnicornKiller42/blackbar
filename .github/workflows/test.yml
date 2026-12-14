@@ -13,3 +13,6 @@ jobs:
         uses: ./
         with:
           path: examples/good.pdf
+          sarif: blackbar.sarif
+      - name: The action wrote a SARIF log
+        run: node -e "const s=JSON.parse(require('fs').readFileSync('blackbar.sarif','utf8')); if (s.version !== '2.1.0') process.exit(1)"

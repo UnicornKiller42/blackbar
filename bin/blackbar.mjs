@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // blackbar on the command line: audit redacted PDFs in scripts and CI.
 //
-//   blackbar file.pdf [more.pdf | folder ...] [--json] [--fail-on leak|warn|none]
+//   blackbar file.pdf [more.pdf | folder ...] [--format text|json|sarif]
+//            [--sarif <file>] [--fail-on leak|warn|none]
 //
 // Exit codes: 0 nothing at or above --fail-on, 1 findings at or above it,
 // 2 a file could not be read (or bad usage).
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const HELP = `blackbar - check redacted PDFs for leaks before you publish them
 
@@ -20,12 +22,20 @@ Folders are searched recursively for *.pdf files.
 Options:
   --json             One JSON object per file (one per line): the engine report
                      plus "file" and "sha256". Recovered text is left out.
-  --show-recovered   Include the recovered text (in JSON and in the plain
+  --format <fmt>     text (default), json (same as --json) or sarif (one
+                     SARIF 2.1.0 log for all files, for GitHub code scanning).
+  --sarif <file>     Also write a SARIF 2.1.0 log to <file>, next to the
+                     normal output.
+  --show-recovered   Include the recovered text (in JSON, SARIF and the plain
                      output). Handle the output like the unredacted document.
   --fail-on <level>  leak (default), warn or none. Exit 1 if any finding is at
                      or above this level.
   --quiet            Only print files that have findings (and read errors).
   --help             Show this help.
+
+In GitHub Actions (GITHUB_ACTIONS=true) each finding is also printed as an
+::error or ::warning workflow command, so it shows as an annotation. Not
+with --json or --format sarif, which keep stdout machine-readable.
   --version          Show the version.
 
 Exit codes:
@@ -49,6 +59,83 @@ if (!process.env.BLACKBAR_DEBUG) {
 
 const LEVELS = { none: Infinity, warn: 1, leak: 2 };
 const RANK = { warn: 1, leak: 2 };
+const FORMATS = ['text', 'json', 'sarif'];
+
+// One SARIF rule per check. The anchors are the section ids in how-it-works.html.
+const DOCS = 'https://unicornkiller42.github.io/blackbar/how-it-works.html';
+const RULES = [
+  ['under-box', 'Text under boxes', 'Text is still in the page under a black box or a pasted image.', 'error'],
+  ['unapplied', 'Unapplied redactions', 'A redaction or a dark annotation was placed over text but never applied.', 'error'],
+  ['revisions', 'Earlier versions', 'An earlier saved version inside the file still has text the final version removed.', 'error'],
+  ['hidden', 'Hidden text', 'White, invisible, tiny, off-page, clipped-out or switched-off text is still in the file.', 'error'],
+  ['metadata', 'Metadata', 'Document properties or XMP metadata name a person or describe the document.', 'warning'],
+  ['attachments', 'Attachments', 'Files are embedded in the PDF or pinned to a page.', 'warning'],
+  ['widths', 'Box widths', 'A redaction box is sized to its hidden word, so its width tells how many characters it hides.', 'warning'],
+].map(([id, name, text, level]) => ({
+  id,
+  name,
+  shortDescription: { text },
+  helpUri: `${DOCS}#${id}`,
+  help: { text: `${text} See ${DOCS}#${id}` },
+  defaultConfiguration: { level },
+  properties: { tags: ['security', 'redaction'] },
+}));
+const RULE_INDEX = new Map(RULES.map((r, i) => [r.id, i]));
+const SARIF_LEVEL = { leak: 'error', warn: 'warning' };
+
+// A path as a SARIF artifact URI: relative with forward slashes, or file:// when absolute.
+function artifactUri(file) {
+  if (isAbsolute(file)) return pathToFileURL(file).href;
+  return file.split(sep).join('/').split('/').map(encodeURIComponent).join('/');
+}
+
+function sarifResult(file, f, showRecovered) {
+  const page = f.page ?? null;
+  const properties = { severity: f.severity };
+  if (page != null) properties.page = page;
+  if (f.fix) properties.fix = f.fix;
+  if (showRecovered && typeof f.recovered === 'string' && f.recovered) properties.recovered = f.recovered;
+  const result = {
+    ruleId: f.check,
+    level: SARIF_LEVEL[f.severity] ?? 'warning',
+    message: { text: f.detail ? `${f.title}. ${f.detail}` : f.title },
+    locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }],
+    // GitHub matches alerts across runs by fingerprint; a PDF has no lines to hash.
+    partialFingerprints: {
+      'blackbarFinding/v1': createHash('sha256').update([file, f.check, page ?? '', f.title].join('\0')).digest('hex'),
+    },
+    properties,
+  };
+  if (RULE_INDEX.has(f.check)) result.ruleIndex = RULE_INDEX.get(f.check);
+  return result;
+}
+
+function sarifLog(version, results, notifications) {
+  return {
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+    version: '2.1.0',
+    runs: [{
+      tool: {
+        driver: {
+          name: 'blackbar',
+          version,
+          semanticVersion: version,
+          informationUri: 'https://unicornkiller42.github.io/blackbar/',
+          rules: RULES,
+        },
+      },
+      invocations: [{ executionSuccessful: notifications.length === 0, toolExecutionNotifications: notifications }],
+      results,
+    }],
+  };
+}
+
+// GitHub workflow commands: https://docs.github.com/actions/reference/workflow-commands-for-github-actions
+const escapeData = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+const escapeProperty = (s) => escapeData(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
+function annotation(kind, file, title, message) {
+  return `::${kind} file=${escapeProperty(file)},title=${escapeProperty(title)}::${escapeData(message)}\n`;
+}
 
 function usageError(msg) {
   process.stderr.write(`blackbar: ${msg}\nRun blackbar --help for usage.\n`);
@@ -56,17 +143,27 @@ function usageError(msg) {
 }
 
 function parseArgs(argv) {
-  const opts = { json: false, showRecovered: false, failOn: 'leak', quiet: false, paths: [] };
+  const opts = { format: 'text', sarifFile: null, showRecovered: false, failOn: 'leak', quiet: false, paths: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    const value = (flag) => (flag.includes('=') ? flag.slice(flag.indexOf('=') + 1) : argv[++i]);
     if (a === '--') { opts.paths.push(...argv.slice(i + 1)); break; }
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--version' || a === '-v') opts.version = true;
-    else if (a === '--json') opts.json = true;
+    else if (a === '--json') opts.format = 'json';
+    else if (a === '--format' || a.startsWith('--format=')) {
+      const v = value(a);
+      if (!FORMATS.includes(v)) usageError(`--format must be text, json or sarif (got ${v === undefined ? 'nothing' : JSON.stringify(v)})`);
+      opts.format = v;
+    } else if (a === '--sarif' || a.startsWith('--sarif=')) {
+      const v = value(a);
+      if (!v) usageError('--sarif needs a file name');
+      opts.sarifFile = v;
+    }
     else if (a === '--show-recovered') opts.showRecovered = true;
     else if (a === '--quiet' || a === '-q') opts.quiet = true;
     else if (a === '--fail-on' || a.startsWith('--fail-on=')) {
-      const v = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i];
+      const v = value(a);
       if (!(v in LEVELS)) usageError(`--fail-on must be leak, warn or none (got ${v === undefined ? 'nothing' : JSON.stringify(v)})`);
       opts.failOn = v;
     } else if (a.startsWith('-') && a !== '-') usageError(`unknown option ${a}`);
@@ -135,6 +232,11 @@ async function main() {
   const { verdictFor } = await import('../src/app.js');
 
   const threshold = LEVELS[opts.failOn];
+  const json = opts.format === 'json';
+  const sarif = opts.format === 'sarif' || opts.sarifFile != null;
+  const annotate = process.env.GITHUB_ACTIONS === 'true' && opts.format === 'text';
+  const results = [];
+  const notifications = [];
   let failed = false;
   let unreadable = false;
   let printed = 0;
@@ -148,20 +250,48 @@ async function main() {
     } catch (err) {
       unreadable = true;
       const message = err?.code === 'ENOENT' ? 'No such file.' : err?.code === 'EISDIR' ? 'Is a directory.' : err?.message || String(err);
-      if (opts.json) process.stdout.write(JSON.stringify({ file, error: message }) + '\n');
+      if (json) process.stdout.write(JSON.stringify({ file, error: message }) + '\n');
       else process.stderr.write(`${red('error')}  ${file}: ${message}\n`);
+      if (annotate) process.stdout.write(annotation('error', file, 'blackbar could not read this file', message));
+      if (sarif) {
+        notifications.push({
+          level: 'error',
+          message: { text: `${file}: ${message}` },
+          locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }],
+        });
+      }
       continue;
     }
     if (report.findings.some((f) => RANK[f.severity] >= threshold)) failed = true;
+    if (sarif) for (const f of report.findings) results.push(sarifResult(file, f, opts.showRecovered));
     if (opts.quiet && !report.findings.length) continue;
 
-    if (opts.json) {
+    if (opts.format === 'sarif') {
+      // Printed once, after the last file.
+    } else if (json) {
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const findings = opts.showRecovered ? report.findings : report.findings.map(({ recovered, ...f }) => f);
       process.stdout.write(JSON.stringify({ file, sha256, ...report, findings }) + '\n');
     } else {
       if (printed++) process.stdout.write('\n');
       process.stdout.write(plainSummary(file, report, verdictFor(report), opts.showRecovered) + '\n');
+      if (annotate) {
+        for (const f of report.findings) {
+          process.stdout.write(annotation(f.severity === 'leak' ? 'error' : 'warning', file, f.title, f.detail || f.title));
+        }
+      }
+    }
+  }
+  if (sarif) {
+    const log = JSON.stringify(sarifLog(pkg.version ?? '0.0.0', results, notifications), null, 2) + '\n';
+    if (opts.format === 'sarif') process.stdout.write(log);
+    if (opts.sarifFile != null) {
+      try {
+        writeFileSync(opts.sarifFile, log);
+      } catch (err) {
+        process.stderr.write(`blackbar: could not write ${opts.sarifFile}: ${err?.message || err}\n`);
+        return 2;
+      }
     }
   }
   return unreadable ? 2 : failed ? 1 : 0;
