@@ -87,6 +87,17 @@ export function markOrder(findings, n) {
     .map((x) => x.index);
 }
 
+const validRect = (r) => Array.isArray(r) && r.length === 4 && r.every(Number.isFinite);
+
+/**
+ * The boxes outlined for a finding: each of f.rects when it lists any valid
+ * ones (a scan's black bars), otherwise f.rect.
+ */
+export function markRects(f) {
+  const many = Array.isArray(f?.rects) ? f.rects.filter(validRect) : [];
+  return many.length ? many : validRect(f?.rect) ? [f.rect] : [];
+}
+
 function prefersReducedMotion() {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
@@ -300,25 +311,30 @@ export class Viewer {
     const layer = new Map(order.map((index, k) => [index, k + 1]));
     this.findings.forEach((f, index) => {
       if (!layer.has(index)) return;
-      const r = toViewportRect(slot.viewport, f.rect);
-      const mark = document.createElement('button');
-      mark.type = 'button';
-      mark.className = 'mark';
-      mark.dataset.index = String(index);
-      mark.dataset.severity = f.severity === 'leak' ? 'leak' : 'warn';
-      mark.style.left = `${r.left}px`;
-      mark.style.top = `${r.top}px`;
-      mark.style.width = `${r.width}px`;
-      mark.style.height = `${r.height}px`;
-      mark.style.zIndex = String(layer.get(index));
-      mark.setAttribute('aria-label', `${f.severity === 'leak' ? 'Leak' : 'Warning'} on page ${slot.n}: ${f.title}`);
-      if (index === this.current) mark.classList.add('is-current');
-      mark.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.setCurrent(index);
-        this.onMarkClick(index);
-      });
-      slot.el.append(mark);
+      // A finding about several boxes (the black bars of a scan) outlines each.
+      for (const [k, rect] of markRects(f).entries()) {
+        const r = toViewportRect(slot.viewport, rect);
+        const mark = document.createElement('button');
+        mark.type = 'button';
+        mark.className = 'mark';
+        mark.dataset.index = String(index);
+        mark.dataset.severity = f.severity === 'leak' ? 'leak' : 'warn';
+        mark.style.left = `${r.left}px`;
+        mark.style.top = `${r.top}px`;
+        mark.style.width = `${r.width}px`;
+        mark.style.height = `${r.height}px`;
+        mark.style.zIndex = String(layer.get(index));
+        mark.setAttribute('aria-label', `${f.severity === 'leak' ? 'Leak' : 'Warning'} on page ${slot.n}: ${f.title}`);
+        // One tab stop per finding: the extra outlines are for the eye and the mouse.
+        if (k > 0) mark.tabIndex = -1;
+        if (index === this.current) mark.classList.add('is-current');
+        mark.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.setCurrent(index);
+          this.onMarkClick(index);
+        });
+        slot.el.append(mark);
+      }
     });
   }
 

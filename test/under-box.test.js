@@ -60,6 +60,21 @@ test('black text printed on top of a black box is a leak', async () => {
   assert.equal(f[0].recovered, 'Hidden Name');
 });
 
+test('CMYK black text on an RGB black box is black on black', async () => {
+  // K=100% comes out as a dark grey (luminance about 0.18), the box as 0.
+  const content = `q 0 0 0 rg 70 697 120 14 re f Q\nq 0 0 0 1 k ${text(72, 700, 12, 'Hidden Name').trim()} Q\n`;
+  const f = of(await run(onePage(content)), 'under-box');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.match(f[0].title, /^Black text on a black box/);
+  assert.equal(f[0].recovered, 'Hidden Name');
+});
+
+test('dark blue text on a black box is not called the same colour', async () => {
+  const content = `q 0 0 0 rg 70 697 120 14 re f Q\nq 0 0 0.35 rg ${text(72, 700, 12, 'Hidden Name').trim()} Q\n`;
+  assert.equal(of(await run(onePage(content)), 'under-box').length, 0);
+});
+
 test('white text on a black box drawn first is fine', async () => {
   const r = await run(onePage(box(70, 697, 120, 14) + `q 1 g ${text(72, 700, 12, 'Section 4').trim()} Q\n`));
   assert.equal(statuses(r)['under-box'], 'pass');

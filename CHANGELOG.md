@@ -15,6 +15,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - The command line can print a SARIF 2.1.0 log with `--format sarif` or write one with `--sarif <file>`, and the GitHub Action can pass it to code scanning. Inside GitHub Actions each finding also shows as an annotation on the run and the pull request.
 - How it works has a new section, Redacting properly in common tools, with the steps and the most common mistake for Adobe Acrobat, macOS Preview, LibreOffice and Microsoft Word.
 
+- Scanned pages with a text layer are checked for black bars painted into the image. Each bar is outlined on its own, and only the OCR words under a bar are reported: real words are a leak, stray OCR characters give a "nothing readable under N black bars" warning.
+
 ### Changed
 
 - Large documents are checked up to twice as fast. A 300-page file went from 2.5 to 1.3 seconds, with the same results.
@@ -24,6 +26,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- A scanned page is no longer treated as one big box: blackbar used to outline the whole page and list all of its OCR text, and an image covering most but not all of the page read as a leak.
+- Black text in one black on a box in another, such as CMYK 100% K text on an RGB black box, is now reported as black text on a black box.
 - Fewer false alarms on ordinary PDFs made by macOS and WebKit: paragraphs printed across page breaks, white text on rounded, gradient or half-transparent dark fills, transparent signatures over text, and the "Untitled" title macOS writes.
 - Fewer false alarms on forms and comments saved with macOS PDFKit: fields that draw their own text over a dark band, blue pen lines counted as black ink, and redaction marks that had already been applied.
 - A thin black pen line through a word is no longer reported as a redaction, since the word stays readable.

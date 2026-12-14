@@ -74,7 +74,7 @@ export function verdictFor(report) {
   return {
     tone: 'pass',
     line: 'No leaks found by these checks',
-    sub: "These checks don't read scanned images, and can't judge what the visible words themselves reveal.",
+    sub: "In scanned images these checks only look for black bars, and they can't judge what the visible words themselves reveal.",
   };
 }
 
