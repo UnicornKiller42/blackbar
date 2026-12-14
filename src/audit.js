@@ -6,7 +6,7 @@
 // See the contract in the README for the Report shape.
 
 import './audit-polyfills.js';
-import { walkOperatorList, luminance } from './audit-ops.js';
+import { walkOperatorList, luminance, flattenPath, insidePolys } from './audit-ops.js';
 
 export const CHECKS = [
   ['under-box', 'Text under boxes'],
@@ -950,16 +950,59 @@ const FIX_WHITE =
 const FIX_PAGE_COLOUR =
   "Remove the text itself, not just the box painted over it. Use a tool that removes the text, such as Acrobat's Redact > Apply, then save as a new file.";
 
+// Share of box b that a filled outline (a shape's or rect's path, see
+// walkOperatorList) paints, from a grid of points over b tested against the
+// true outline under its fill rule, so the round corners of a box, the
+// outside of an ellipse and the hole of a ring do not count. Points outside
+// the clip are not painted. null if the outline is too large to test.
+const SAMPLES = 5;
+function pathCoverage(b, path) {
+  if (path.polys === undefined) path.polys = flattenPath(path.data, path.ctm);
+  if (!path.polys) return null;
+  const c = path.clip;
+  let n = 0;
+  for (let i = 0; i < SAMPLES; i++) {
+    const x = b[0] + ((b[2] - b[0]) * (i + 0.5)) / SAMPLES;
+    for (let j = 0; j < SAMPLES; j++) {
+      const y = b[1] + ((b[3] - b[1]) * (j + 0.5)) / SAMPLES;
+      if (c && !contains(c, x, y)) continue;
+      if (insidePolys(path.polys, path.evenOdd, x, y)) n++;
+    }
+  }
+  return n / (SAMPLES * SAMPLES);
+}
+
+// A filled shape that is part of a drawing rather than laid over words: a
+// narrow stroke of a letter drawn as outlines, or a badge, key cap or logo
+// with a symbol or picture drawn on it in another colour.
+function shapeInDrawing(p, s) {
+  const [x0, y0, x1, y1] = s.box;
+  if (x1 - x0 < 0.35 * (y1 - y0)) return true;
+  const on = (o) => o !== s && o.idx > s.idx && !o.annot && !o.ocHidden && contains(s.box, ...center(o.box));
+  return p.images.some(on) || [...p.rects, ...p.shapes].some((o) => on(o) && (o.pattern || (o.lum != null && Math.abs(o.lum - s.lum) > 0.3)));
+}
+
 function checkUnderBox(p, out) {
   // A rectangle filled through a shaped clip (a music note, a rounded box)
   // paints at most the clip's box: an icon's glyph beside it is not on it.
   // Light boxes over a form field are field backgrounds, and boxes with a
   // blend mode that lets the text show are highlights: neither covers.
   const fields = fieldBoxes(p);
+  const covers = (r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot && !blendShows(r);
   const rects = p.rects
-    .filter((r) => (r.opaque || seeThrough(r) || softMasked(r)) && !r.ocHidden && !r.annot && !blendShows(r))
+    .filter(covers)
     .map((r) => (r.shapeBox ? { ...r, box: r.shapeBox } : r))
     .filter((r) => r.lum < DARK || !fields.some((f) => coverage(r.box, f) > 0.5));
+  // Filled shapes that are not rectangles (rounded boxes, ellipses,
+  // polygons) cover what lies inside their outline, on the same rules. Not
+  // on an icon-sized page, where every shape is part of the picture.
+  if (!iconPage(p.view)) {
+    for (const s of p.shapes) {
+      if (!s.path || !covers(s) || shapeInDrawing(p, s)) continue;
+      if (s.lum >= DARK && fields.some((f) => coverage(s.box, f) > 0.5)) continue;
+      rects.push({ ...s, shape: true });
+    }
+  }
   // A scan with black bars in it is checked bar by bar (checkScan).
   for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
   if (!rects.length) return new Set();
@@ -979,13 +1022,22 @@ function checkUnderBox(p, out) {
       const g = p.glyphs[gi];
       for (const r of candidates) {
         if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
-        if (r.idx > g.idx) {
+        const after = r.idx > g.idx;
+        // Text on a light shape is a label on a button or badge: only black on black counts.
+        const onTop = !after && r.opaque && !r.image && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view);
+        if (!after && !onTop) continue;
+        // More than half of the glyph inside the outline itself.
+        if (r.path) {
+          const share = pathCoverage(g.box, r.path);
+          if (share === null ? r.shape : share <= 0.5) continue;
+        }
+        if (after) {
           if (!covered.has(r)) covered.set(r, []);
           covered.get(r).push(g);
           coveredGlyphs.add(gi);
           break;
         }
-        if (r.opaque && !r.image && sameColourOnTop(run, r, p.view)) {
+        if (onTop) {
           if (!textOnTop.has(r)) textOnTop.set(r, []);
           textOnTop.get(r).push(g);
           coveredGlyphs.add(gi);
@@ -1022,14 +1074,15 @@ function checkUnderBox(p, out) {
       out.push(imageFinding(p, r, chars, recovered));
       continue;
     }
+    const what = r.shape ? 'shape' : 'box';
     if (softMasked(r)) {
       out.push({
         check: 'under-box',
         severity: 'warn',
         page: p.n,
         rect: round2(r.box),
-        title: `Text under a soft-masked box on page ${p.n}`,
-        detail: `The box is drawn under a soft mask, so coverage could not be proven: the ${plural(chars, 'character')} under it may show through. Either way, the text is still in the file. Anyone can select it, copy it or search for it.`,
+        title: `Text under a soft-masked ${what} on page ${p.n}`,
+        detail: `The ${what} is drawn under a soft mask, so coverage could not be proven: the ${plural(chars, 'character')} under it may show through. Either way, the text is still in the file. Anyone can select it, copy it or search for it.`,
         fix: FIX_REMOVE,
         recovered,
       });
@@ -1045,8 +1098,8 @@ function checkUnderBox(p, out) {
         severity: 'leak',
         page: p.n,
         rect: round2(r.box),
-        title: white ? `Text under a white box on page ${p.n}` : `Text under a box in the page colour on page ${p.n}`,
-        detail: `The box is the same colour as the page around it, so neither the box nor the ${plural(chars, 'character')} under it can be seen: the page looks blank there. The text is still in the file. ${IN_FILE}`,
+        title: white ? `Text under a white ${what} on page ${p.n}` : `Text under a ${what} in the page colour on page ${p.n}`,
+        detail: `The ${what} is the same colour as the page around it, so neither the ${what} nor the ${plural(chars, 'character')} under it can be seen: the page looks blank there. The text is still in the file. ${IN_FILE}`,
         fix: white ? FIX_WHITE : FIX_PAGE_COLOUR,
         recovered,
       });
@@ -1057,16 +1110,17 @@ function checkUnderBox(p, out) {
       severity: 'leak',
       page: p.n,
       rect: round2(r.box),
-      title: thin ? `Text under a see-through box on page ${p.n}` : `Text under a ${colourWord(r.lum)} box on page ${p.n}`,
+      title: thin ? `Text under a see-through ${what} on page ${p.n}` : `Text under a ${colourWord(r.lum)} ${what} on page ${p.n}`,
       detail: thin
-        ? `The box is see-through (${Math.round(r.alpha * 100)}% opaque), so the ${plural(chars, 'character')} under it can be read on the page, and the text is still in the file. Anyone can select it, copy it or search for it.`
-        : `The box hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`,
-      fix: thin ? `Make the box fully opaque, and ${FIX_REMOVE.charAt(0).toLowerCase()}${FIX_REMOVE.slice(1)}` : FIX_REMOVE,
+        ? `The ${what} is see-through (${Math.round(r.alpha * 100)}% opaque), so the ${plural(chars, 'character')} under it can be read on the page, and the text is still in the file. Anyone can select it, copy it or search for it.`
+        : `The ${what} hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`,
+      fix: thin ? `Make the ${what} fully opaque, and ${FIX_REMOVE.charAt(0).toLowerCase()}${FIX_REMOVE.slice(1)}` : FIX_REMOVE,
       recovered,
     });
   }
   for (const [r, list] of textOnTop) {
     if (list.every((g) => g.space)) continue;
+    const what = r.shape ? 'shape' : 'box';
     const black = r.lum < DARK && isGrey(r.rgb);
     const white = r.lum > LIGHT && isGrey(r.rgb);
     out.push({
@@ -1075,11 +1129,11 @@ function checkUnderBox(p, out) {
       page: p.n,
       rect: round2(r.box),
       title: black
-        ? `Black text on a black box on page ${p.n}`
+        ? `Black text on a black ${what} on page ${p.n}`
         : white
           ? `White text on a white box on page ${p.n}`
-          : `Text in the same colour as its box on page ${p.n}`,
-      detail: `The text is printed in the same colour as the box, so it cannot be seen, but it is still in the file. Anyone can select it, copy it or search for it.`,
+          : `Text in the same colour as its ${what} on page ${p.n}`,
+      detail: `The text is printed in the same colour as the ${what}, so it cannot be seen, but it is still in the file. Anyone can select it, copy it or search for it.`,
       fix: FIX_REMOVE,
       recovered: textOf(list),
     });

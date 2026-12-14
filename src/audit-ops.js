@@ -73,13 +73,17 @@ const IMAGE_OPS = new Set([
 // A rectangle inside another one of the same path is a hole when the fill is
 // even-odd or the two wind in opposite directions: that is a frame (a
 // bordered label or box outline), so only its border strips are returned.
+// The result's mixed flag is set when other subpaths (curves, polygons) were
+// left out: a curved hole may then cut into the rectangles.
 function rectsFromPath(data, ctm, evenOdd = false) {
   const out = [];
   const winds = [];
   if (!data) return out;
   let pts = [];
   let curved = false;
+  let skipped = false; // a subpath that is not a rectangle was left out
   const flush = () => {
+    const before = out.length;
     if (!curved && pts.length >= 4 && pts.length <= 6) {
       const tp = pts.map(([x, y]) => apply(ctm, x, y));
       const xs = tp.map((p) => p[0]);
@@ -99,6 +103,7 @@ function rectsFromPath(data, ctm, evenOdd = false) {
         winds.push(Math.sign(area));
       }
     }
+    if (out.length === before && (pts.length >= 3 || curved)) skipped = true;
     pts = [];
     curved = false;
   };
@@ -124,6 +129,7 @@ function rectsFromPath(data, ctm, evenOdd = false) {
     }
   }
   flush();
+  out.mixed = skipped && out.length > 0;
   if (out.length < 2) return out;
   const inside = (b, a) => b !== a && b[0] >= a[0] && b[1] >= a[1] && b[2] <= a[2] && b[3] <= a[3];
   const holes = new Set();
@@ -159,7 +165,97 @@ function rectsFromPath(data, ctm, evenOdd = false) {
     for (const b of strips) if (b[2] - b[0] > 0.5 && b[3] - b[1] > 0.5) result.push(b);
   });
   result.framed = true; // a hairline frame may leave no strips: still not a filled shape
+  result.mixed = out.mixed;
   return result;
+}
+
+// Flatten DrawOPS path data into closed polygons in user space after the
+// matrix m: one flat [x0, y0, x1, y1, ...] array per subpath, Bézier curves
+// cut into short lines. A fill closes every subpath, so these are the areas a
+// fill paints. Returns null for a path too large to be worth testing.
+export function flattenPath(data, m, maxPoints = 20000) {
+  const polys = [];
+  if (!data) return polys;
+  let cur = null;
+  let px = 0, py = 0, sx = 0, sy = 0, count = 0;
+  const put = (x, y) => {
+    cur.push(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+    count++;
+  };
+  const start = (x, y) => {
+    if (cur && cur.length >= 6) polys.push(cur);
+    cur = [];
+    sx = px = x;
+    sy = py = y;
+    put(x, y);
+  };
+  // Pieces per curve: enough that a corner of a box stays within about a
+  // tenth of a point of the true curve at the size it is drawn.
+  const scale = Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2])) || 1;
+  const pieces = (len) => Math.max(4, Math.min(24, Math.ceil(Math.sqrt(len * scale) * 1.5)));
+  for (let i = 0; i < data.length; ) {
+    const op = data[i++];
+    if (op === 0) {
+      start(data[i++], data[i++]);
+    } else if (op === 1) {
+      if (!cur) start(px, py);
+      px = data[i++];
+      py = data[i++];
+      put(px, py);
+    } else if (op === 2 || op === 3) {
+      if (!cur) start(px, py);
+      let x1, y1, x2, y2, x3, y3;
+      if (op === 2) {
+        [x1, y1, x2, y2, x3, y3] = [data[i], data[i + 1], data[i + 2], data[i + 3], data[i + 4], data[i + 5]];
+        i += 6;
+      } else {
+        // Raise the quadratic to a cubic.
+        const qx = data[i], qy = data[i + 1];
+        x3 = data[i + 2];
+        y3 = data[i + 3];
+        i += 4;
+        x1 = px + (2 / 3) * (qx - px);
+        y1 = py + (2 / 3) * (qy - py);
+        x2 = x3 + (2 / 3) * (qx - x3);
+        y2 = y3 + (2 / 3) * (qy - y3);
+      }
+      const n = pieces(Math.hypot(x1 - px, y1 - py) + Math.hypot(x2 - x1, y2 - y1) + Math.hypot(x3 - x2, y3 - y2));
+      for (let k = 1; k <= n; k++) {
+        const t = k / n, u = 1 - t;
+        const a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+        put(a * px + b * x1 + c * x2 + d * x3, a * py + b * y1 + c * y2 + d * y3);
+      }
+      px = x3;
+      py = y3;
+    } else if (op === 4) {
+      if (cur && cur.length >= 6) polys.push(cur);
+      cur = null;
+      px = sx;
+      py = sy;
+    } else {
+      break;
+    }
+    if (count > maxPoints) return null;
+  }
+  if (cur && cur.length >= 6) polys.push(cur);
+  return polys;
+}
+
+// Whether point (x, y) is inside polygons polys (from flattenPath) under the
+// fill rule: nonzero winding, or even-odd.
+export function insidePolys(polys, evenOdd, x, y) {
+  let wind = 0, cross = 0;
+  for (const p of polys) {
+    const n = p.length;
+    for (let k = 0; k < n; k += 2) {
+      const ax = p[k], ay = p[k + 1];
+      const bx = p[(k + 2) % n], by = p[(k + 3) % n];
+      if (ay <= y) {
+        if (by > y && (bx - ax) * (y - ay) - (x - ax) * (by - ay) > 0) wind++, cross++;
+      } else if (by <= y && (bx - ax) * (y - ay) - (x - ax) * (by - ay) < 0) wind--, cross++;
+    }
+  }
+  return evenOdd ? cross % 2 === 1 : wind !== 0;
 }
 
 function fontInfo(page, id, cache) {
@@ -188,20 +284,25 @@ function fontInfo(page, id, cache) {
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
- *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox }
+ *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           shaped: filled through a non-rectangular clip that it spans;
  *           shapeBox: then the clip's bounding box, else null;
  *           masked: solid and fully opaque, but drawn under a soft mask;
  *           pattern: filled with a pattern or gradient;
- *           blend: blend mode name when not Normal, else null)
+ *           blend: blend mode name when not Normal, else null;
+ *           path: the whole outline, as for shapes, when the same path also
+ *           had subpaths that are not rectangles, else null)
  *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm }
  *          (cover: a single image placement; objId / inline: where its pixels are;
  *           ctm: maps the image's unit square onto the page)
- *   shape: { box, idx, rgb, lum, alpha, pattern, ocHidden, annot }
+ *   shape: { box, idx, rgb, lum, alpha, pattern, opaque, masked, blend, ocHidden, annot, path }
  *          (bounding box of a fill that is not a rectangle: rounded boxes,
- *           circles, and gradient fills (sh) of the clip. Only used to tell
- *           whether light text sits on something coloured, never as a cover.)
+ *           circles, polygons, and gradient fills (sh) of the clip.
+ *           opaque / masked / blend: as for rects.
+ *           path: for a solid fill, { data, ctm, evenOdd, clip }: the
+ *           outline (see flattenPath), its fill rule and the clip's box, so
+ *           checkUnderBox can test whether it covers a glyph; else null.)
  */
 export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const name = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k]));
@@ -501,24 +602,42 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         const found = rectsFromPath(data, g.ctm, paintOp.startsWith('eo') || paintOp.includes('EO'));
         const mm = args?.[2];
         if (!found.length && !found.framed && mm && mm.length === 4 && [...mm].every(Number.isFinite) && mm[0] < mm[2] && mm[1] < mm[3]) {
-          shapes.push({
+          const solid = g.fillOk && !g.pattern;
+          const s = {
             box: bboxOf(g.ctm, mm[0], mm[1], mm[2], mm[3]),
             idx: i,
             rgb: g.rgb,
             lum: luminance(g.rgb),
             alpha: g.fillOk && !g.smask ? g.alpha : 0,
             pattern: g.pattern && !g.smask,
+            opaque: solid && g.alpha >= 0.99 && !g.smask,
+            masked: g.smask && solid && g.alpha >= 0.99,
+            blend: g.blend,
             ocHidden: ocHidden(),
             annot,
-          });
+            path: null,
+          };
+          // The outline itself, kept only for a solid fill that could hide
+          // text (see checkUnderBox), so it can be tested point by point.
+          // Through a shaped clip the painted area is not known: no outline.
+          if (solid && g.alpha > 0 && !s.ocHidden && !annot && !g.clipShaped && data) {
+            s.path = { data, ctm: g.ctm, evenOdd: paintOp.startsWith('eo') || paintOp.includes('EO'), clip: g.clip };
+          }
+          shapes.push(s);
         }
         // A rectangle filled through a shaped clip it spans paints the clip's
         // shape (Quartz draws icons this way), not a box.
         const cl = g.clipShaped ? g.clip : null;
         const spans = (b) => !!cl && b[0] <= cl[0] + 0.5 && b[1] <= cl[1] + 0.5 && b[2] >= cl[2] - 0.5 && b[3] >= cl[3] - 0.5;
+        // Rectangles from a path that also has curved or slanted subpaths
+        // (a box with a round hole) keep the whole outline too.
+        const mixedPath = found.mixed && g.fillOk && !g.pattern && !g.clipShaped && !annot
+          ? { data, ctm: g.ctm, evenOdd: paintOp.startsWith('eo') || paintOp.includes('EO'), clip: g.clip }
+          : null;
         for (const box of found) {
           const shaped = spans(box);
           rects.push({
+            path: mixedPath,
             box,
             shaped,
             shapeBox: shaped ? cl : null,
