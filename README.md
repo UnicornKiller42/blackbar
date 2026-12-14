@@ -6,6 +6,39 @@
 
 ![blackbar checking a sample case file: 5 leaks on 3 pages, with each leak outlined on the page](docs/screenshot.jpg)
 
+## How to use
+
+### In the browser
+
+1. Open https://unicornkiller42.github.io/blackbar/. Nothing to install, and the file never leaves your computer.
+2. Drop your redacted PDF on the page, or click the drop area to choose a file. To see what a result looks like first, press **Try a sample** or one of the sample buttons under the drop area.
+3. Read the verdict at the top, for example "2 leaks on 1 page". The sentence under it says what the result means and what to do next.
+4. Open a check in the list and click one of its findings. blackbar outlines it on the page, so you can see exactly where the problem is.
+5. To see what leaked, turn on **Show recovered text**, or press **Show it** next to a single finding. The text appears under a label such as "Text found under the box:".
+6. Fix the source document (the finding's **How to fix** note says how), save it as a new PDF, and drop that new file in to check it again.
+
+### On the command line
+
+With Node 22 or later, run:
+
+```bash
+npx github:UnicornKiller42/blackbar file.pdf
+```
+
+You can pass a folder instead of a file. The exit code is 0 when nothing at or above `--fail-on` (default `leak`) was found, 1 when something was, and 2 when a file couldn't be read. All options and output formats are in [Command line](#command-line).
+
+### In GitHub Actions
+
+Add the `UnicornKiller42/blackbar@main` step to a workflow to check PDFs on every push or pull request. The setup is in [GitHub Action](#github-action).
+
+### Reading the result
+
+| Result | What it means | What to do |
+| --- | --- | --- |
+| Leak ("N leaks on N pages") | Text you meant to hide can still be copied out of the file. | Don't publish this file. Open each finding, fix the source document, save a new PDF and check it again. |
+| Warning ("No leaks, N warnings to review") | No leak was found, but some spots need a person to judge them, such as metadata, attachments or box widths. | Open each warning, decide whether it matters for this document, and fix it if it does. |
+| Clean ("No leaks found by these checks") | None of the checks found leftover text. | Publish this exact file. The checks can't judge what the visible words give away, so read [What it can't catch](#what-it-cant-catch). |
+
 ## Why
 
 A black rectangle drawn over text hides it from the eye, not from the file. The words stay in the PDF, and anyone can select them and copy them out. This keeps happening to courts, governments, law firms and newsrooms, because most PDF tools make it easy to draw a box and hard to see that nothing was removed. blackbar is the check you run in the last two minutes before a document goes out.

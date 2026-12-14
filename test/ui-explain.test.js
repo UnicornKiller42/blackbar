@@ -74,7 +74,8 @@ test('findings link to their outlines on the page, by click and by keyboard focu
 test('the Scanned page sample chip opens examples/scanned.pdf', () => {
   const html = read('index.html');
   assert.match(html, /<button type="button" class="chip" data-sample="examples\/scanned\.pdf">Scanned page<\/button>/);
-  assert.match(read('sw.js'), /const CACHE_VERSION = 'v21';/);
+  const v = Number(read('sw.js').match(/const CACHE_VERSION = 'v(\d+)';/)[1]);
+  assert.ok(v >= 21, 'cache version bumped for the new sample');
 });
 
 test('the scanned sample gives a leak verdict with the scan sentence and labelled outlines', async () => {
