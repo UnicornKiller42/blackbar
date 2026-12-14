@@ -1090,8 +1090,9 @@ function checkUnderBox(p, out) {
           if (!band) continue;
         } else if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
         const after = r.idx > g.idx;
-        // Text on a light shape is a label on a button or badge: only black on black counts.
-        const onTop = !after && r.opaque && !r.image && !r.stroke && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view);
+        // Text on a light shape is a label on a button or badge: only black on
+        // black counts. On a stroke only glyphs a band hides (bandCovers above).
+        const onTop = !after && r.opaque && !r.image && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view);
         if (!after && !onTop) continue;
         // More than half of the glyph inside the outline itself.
         if (r.path) {
@@ -1109,6 +1110,7 @@ function checkUnderBox(p, out) {
           if (!textOnTop.has(r)) textOnTop.set(r, []);
           textOnTop.get(r).push(g);
           coveredGlyphs.add(gi);
+          if (band) hitBand.set(g, band);
           break;
         }
       }
@@ -1195,7 +1197,8 @@ function checkUnderBox(p, out) {
   }
   for (const [r, list] of textOnTop) {
     if (list.every((g) => g.space)) continue;
-    const what = r.shape ? 'shape' : 'box';
+    const what = r.stroke ? 'line' : r.shape ? 'shape' : 'box';
+    const bands = r.stroke ? [...new Set(list.map((g) => hitBand.get(g)).filter(Boolean))] : [];
     const black = r.lum < DARK && isGrey(r.rgb);
     const white = r.lum > LIGHT && isGrey(r.rgb);
     out.push({
@@ -1203,10 +1206,11 @@ function checkUnderBox(p, out) {
       severity: 'leak',
       page: p.n,
       rect: round2(r.box),
+      ...(bands.length ? { rects: bands.map((b) => round2(b.box)) } : {}),
       title: black
         ? `Black text on a black ${what} on page ${p.n}`
         : white
-          ? `White text on a white box on page ${p.n}`
+          ? `White text on a white ${what} on page ${p.n}`
           : `Text in the same colour as its ${what} on page ${p.n}`,
       detail: `The text is printed in the same colour as the ${what}, so it cannot be seen, but it is still in the file. Anyone can select it, copy it or search for it.`,
       fix: FIX_REMOVE,
@@ -1608,9 +1612,36 @@ function segDist(x, y, x0, y0, x1, y1) {
 // is centred on its edges. A glyph counts when at least BAND_SHARE of a
 // 5 x 5 grid of points over its box falls in the band, so a thin frame
 // around a word and a word inside a thick frame stay readable.
-function bandHides(a, rect, glyphs) {
+// When the annotation has an appearance stream of its own that strokes,
+// what it draws decides instead of /BS: the bands of its near-black opaque
+// strokes (drawn, from the page walk), each tested at its own width.
+const nearBlack = (c) => luminance(c) < DARK && Math.max(...c) < 0.35;
+function bandHides(a, rect, glyphs, drawn = []) {
+  if (drawn.length) {
+    const bands = drawn.filter((s) => s.opaque && !s.ocHidden && !blendShows(s) && nearBlack(s.rgb)).flatMap((s) => s.bands);
+    if (!bands.length) return null;
+    const hidden = new Set();
+    for (const g of glyphs) {
+      if (g.space) continue;
+      const [gx0, gy0, gx1, gy1] = g.box;
+      if (!((gx1 - gx0) * (gy1 - gy0) > 0)) continue;
+      // A band thinner than 40% of the glyph's height cannot hide 80% of it.
+      const thick = bands.filter((b) => b.thick >= 0.4 * (gy1 - gy0));
+      if (!thick.length) continue;
+      const inBand = (x, y) =>
+        thick.some((b) =>
+          b.quad ? (!b.clip || contains(b.clip, x, y)) && insidePolys([b.quad], false, x, y) : contains(b.box, x, y),
+        );
+      let n = 0;
+      for (let i = 0; i < 5; i++)
+        for (let j = 0; j < 5; j++)
+          if (inBand(gx0 + ((i + 0.5) / 5) * (gx1 - gx0), gy0 + ((j + 0.5) / 5) * (gy1 - gy0))) n++;
+      if (n >= BAND_SHARE * 25) hidden.add(g);
+    }
+    return hidden;
+  }
   const col = annotationColour(a);
-  if (!col || !(luminance(col) < DARK && Math.max(...col) < 0.35)) return null;
+  if (!col || !nearBlack(col)) return null;
   if (a.borderStyle?.style === DASHED) return null;
   const w = inkWidth(a);
   let inBand;
@@ -1690,12 +1721,17 @@ function checkUnapplied(p, out) {
     const col = annotationColour(a);
     const fillsDark = (r) => r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5;
     const drawnDark = p.rects.some(fillsDark) || p.shapes.some(fillsDark);
+    // A Square, Circle or Polygon whose appearance paints an opaque fill of
+    // any tone over the text hides it, as a filled box of that tone on the
+    // page does (a white box with a black frame).
+    const fills = (r) => r.annot === a.id && r.opaque && !blendShows(r) && coverage(rect, r.box) > 0.5;
+    const drawnFill = !drawnDark && OUTLINED.has(a.subtype) ? p.rects.find(fills) || p.shapes.find(fills) : null;
     // By colour alone, only near black: pure blue is dark by luminance, but a
     // blue pen line is not a black box. For a Square, Circle or Polygon the
     // colour is the outline's (the fill is /IC): only a dark fill in its
     // appearance counts here, so a thin black frame around a word is not a
     // cover (a border thick enough to hide glyphs is handled by bandHides).
-    const dark = drawnDark || (!OUTLINED.has(a.subtype) && col && luminance(col) < DARK && Math.max(...col) < 0.35);
+    const dark = drawnDark || !!drawnFill || (!OUTLINED.has(a.subtype) && col && luminance(col) < DARK && Math.max(...col) < 0.35);
     // An outline with no dark fill still hides what lies under a stroke band
     // thick enough: only the glyphs under the band count.
     const band = !dark && OUTLINED.has(a.subtype);
@@ -1704,7 +1740,8 @@ function checkUnapplied(p, out) {
     let list = glyphsUnder(p, [rect]);
     if (!list.some((g) => !g.space)) continue;
     if (band) {
-      const hidden = bandHides(a, rect, list);
+      const drawn = a.hasAppearance ? (p.strokes || []).filter((s) => s.annot === a.id) : [];
+      const hidden = bandHides(a, rect, list, drawn);
       if (!hidden?.size) continue;
       // Keep the hidden glyphs and the spaces between two of them.
       list = list.filter((g, i) => hidden.has(g) || (g.space && hidden.has(list[i - 1]) && hidden.has(list[i + 1])));
@@ -1736,7 +1773,7 @@ function checkUnapplied(p, out) {
       page: p.n,
       rect: round2(rect),
       ...marks,
-      title: `Black ${kind} annotation over text on page ${p.n}`,
+      title: `${drawnFill ? colourWord(drawnFill.lum).replace(/^./, (c) => c.toUpperCase()) : 'Black'} ${kind} annotation over text on page ${p.n}`,
       detail: `An annotation sits on top of the page, but the ${plural(list.filter((g) => !g.space).length, 'character')} underneath are untouched. Anyone can hide or delete the annotation, or copy the text through it.`,
       fix: "Delete the annotation and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file.",
       recovered: textOf(list),

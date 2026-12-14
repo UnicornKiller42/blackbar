@@ -38,6 +38,13 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- A path stroked with `s` (or filled and stroked with `b` or `b*`) now closes only its last subpath, as the PDF spec says. Earlier subpaths left open no longer get a phantom band from their last point back to their first, so text under where that band would run is not reported.
+- A thin line that climbs a few points along its length is measured at its true width. A 0.8 pt line drawn at a slight slant over a small label was taken for a band as thick as the climb and reported as "Text under a black line".
+- A square, circle or polygon annotation with a black frame and an opaque fill of another tone, such as `/IC [1 1 1]`, over text is reported again, as "White square annotation over text" (or "Filled ..." for other tones). A thin black frame with no fill still raises nothing.
+- The border of a square, circle or polygon annotation that has its own appearance stream is measured from the strokes that appearance draws, not from `/BS`. A `/BS` width of 15 with an appearance that strokes a 1 pt frame raises nothing, and an appearance that strokes a 14 pt frame over text is reported even without `/BS`.
+- Black text printed on top of a black marker line, which cannot be seen, is now reported as "Black text on a black line". Only glyphs a band of the line hides count, so white text on the line, black text on a thin rule and text inside a thick frame clear of its border raise nothing.
+- A clip set in the same path as a stroke (`re W S`) now takes effect after the stroke, as the PDF spec says, so it no longer trims the band of that stroke.
+
 - A thin black outline drawn around text with a square, circle or polygon annotation is no longer reported as a black annotation over text. For these the annotation colour is the outline's, so only a dark fill counts. A thick black marker stroke (ink annotation) whose box is only as tall as the stroke is now caught; pdf.js reported it as a 1 pt pen.
 - A scanned page is no longer treated as one big box: blackbar used to outline the whole page and list all of its OCR text, and an image covering most but not all of the page read as a leak.
 - Black text in one black on a box in another, such as CMYK 100% K text on an RGB black box, is now reported as black text on a black box.

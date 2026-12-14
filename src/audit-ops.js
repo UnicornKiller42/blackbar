@@ -190,7 +190,7 @@ const isDashed = (arr) => (Array.isArray(arr) || ArrayBuffer.isView(arr)) ? Arra
 // readable glyph: rules, underlines and borders are not kept.
 const MIN_BAND = 2.5;
 
-function strokeBands(data, ctm, { width, cap, join, closeAll, minBand = 0, maxBands = 2000 }) {
+function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxBands = 2000 }) {
   const out = [];
   if (!data || !(width > 0)) return out;
   const half = width / 2;
@@ -221,7 +221,8 @@ function strokeBands(data, ctm, { width, cap, join, closeAll, minBand = 0, maxBa
     } else break;
   }
   for (const sub of subs) {
-    const closed = sub.closed || closeAll;
+    // s, b and b* close only the last subpath (they are h S, h B, h B*).
+    const closed = sub.closed || (closeLast && sub === subs[subs.length - 1]);
     const pts = sub.pts.slice();
     if (closed && pts.length > 1) pts.push(pts[0]);
     const segs = []; // [ax, ay, bx, by] or null at a curve
@@ -276,11 +277,16 @@ function strokeBands(data, ctm, { width, cap, join, closeAll, minBand = 0, maxBa
       const horizontal = Math.abs(d1x - d0x) >= Math.abs(d1y - d0y);
       const run = horizontal ? Math.abs(d1x - d0x) : Math.abs(d1y - d0y);
       const drift = horizontal ? Math.abs(d1y - d0y) : Math.abs(d1x - d0x);
-      if (!onCorner || drift > Math.max(0.05, 0.005 * run)) {
-        const ex = tp[1][0] - tp[0][0], ey = tp[1][1] - tp[0][1];
-        const len = Math.hypot(ex, ey);
-        if (!(len > 0)) continue;
-        const thick = Math.abs(ex * (tp[3][1] - tp[0][1]) - ey * (tp[3][0] - tp[0][0])) / len;
+      // The band's true width on the page, measured across the line.
+      const ex = tp[1][0] - tp[0][0], ey = tp[1][1] - tp[0][1];
+      const len = Math.hypot(ex, ey);
+      if (!(len > 0)) continue;
+      const across = Math.abs(ex * (tp[3][1] - tp[0][1]) - ey * (tp[3][0] - tp[0][0])) / len;
+      // A level band's box is as thick as the width plus the drift: only a
+      // drift small next to the width keeps it level, so a thin line that
+      // climbs a few points is not taken for a thick band.
+      if (!onCorner || drift > Math.max(0.05, Math.min(0.005 * run, 0.1 * across))) {
+        const thick = across;
         if (!(thick >= minBand)) continue;
         out.push({ box: [x0, y0, x1, y1], thick, quad: tp.flat() });
         if (out.length >= maxBands) return out;
@@ -761,6 +767,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         break;
       case 'constructPath': {
         const paintOp = name[args?.[0]];
+        // W takes effect after the path is painted: the stroke of a "W S"
+        // is not clipped by its own path.
+        const clipBefore = g.clip, shapedBefore = g.clipShaped;
         if (pendingClip) {
           pendingClip = false;
           const mm = args?.[2];
@@ -773,17 +782,20 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             if (cr.length !== 1 || cr[0].some((v, k) => Math.abs(v - b[k]) > 0.5)) g.clipShaped = true;
           }
         }
-        if (STROKE_OPS.has(paintOp) && !inMask && g.strokeOk && !g.dashed) {
+        // Inside an annotation's appearance every stroke is kept, with no
+        // bands when it cannot hide anything, so the annotation check can
+        // tell an appearance that strokes thin from one that strokes nothing.
+        if (STROKE_OPS.has(paintOp) && !inMask && (annot || (g.strokeOk && !g.dashed))) {
           const sd = Array.isArray(args[1]) ? args[1][0] : args[1];
-          let bands = strokeBands(sd, g.ctm, {
+          let bands = !g.strokeOk || g.dashed ? [] : strokeBands(sd, g.ctm, {
             width: g.lineWidth,
             cap: g.lineCap,
             join: g.lineJoin,
-            closeAll: paintOp.startsWith('close'),
+            closeLast: paintOp.startsWith('close'),
             minBand: MIN_BAND,
           });
           // Only what the clip lets through.
-          const cl = g.clip;
+          const cl = clipBefore;
           if (cl && bands.length) {
             bands = bands
               .map((b) => {
@@ -794,10 +806,10 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
               })
               .filter((b) => b.box[2] > b.box[0] && b.box[3] > b.box[1] && b.thick >= MIN_BAND);
           }
-          if (bands.length) {
+          if (bands.length || annot) {
             const box = bands.reduce(
               (u, b) => [Math.min(u[0], b.box[0]), Math.min(u[1], b.box[1]), Math.max(u[2], b.box[2]), Math.max(u[3], b.box[3])],
-              bands[0].box.slice(),
+              bands[0]?.box.slice() ?? [0, 0, 0, 0],
             );
             strokes.push({
               box,
@@ -805,7 +817,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
               idx: i,
               rgb: g.strokeRgb,
               lum: luminance(g.strokeRgb),
-              opaque: g.strokeAlpha >= 0.99 && !g.smask && !g.clipShaped,
+              opaque: g.strokeAlpha >= 0.99 && !g.smask && !shapedBefore,
               alpha: g.smask ? 0 : g.strokeAlpha,
               blend: g.blend,
               ocHidden: ocHidden(),

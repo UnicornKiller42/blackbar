@@ -352,3 +352,41 @@ test('a thin black frame tight around a name is not reported', async () => {
     assert.equal(statuses(r).unapplied, 'pass', `width ${w}`);
   }
 });
+
+// ---- review fixes
+
+test('a Square with a black frame and an opaque white fill over a name is a leak', async () => {
+  const a = `<< /Type /Annot /Subtype /Square /C [0 0 0] /IC [1 1 1] /BS << /W 1 >> ${RECT} /F 4 >>`;
+  const r = await run(page(NAME_LINE, [a]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'White square annotation over text on page 1');
+  assert.match(f[0].recovered, /Dana Whitlock/);
+});
+
+// A Square over the name's line whose own appearance strokes its border.
+const FRAME = [NAME_X0 - 2, 395, NAME_X1 + 2, 445];
+const apFrame = (bs, content) => (pdf) => {
+  const w = FRAME[2] - FRAME[0], h = FRAME[3] - FRAME[1];
+  const n = ap(pdf, w, h, content(w, h));
+  return `<< /Type /Annot /Subtype /Square /C [0 0 0]${bs} /Rect [${FRAME.join(' ')}] /F 4 /AP << /N ${n} 0 R >> >>`;
+};
+
+test('a thin border stroked by the appearance is not widened by /BS', async () => {
+  // /BS says 15 pt, but the appearance strokes a 1 pt frame: nothing hidden.
+  const thin = apFrame(' /BS << /W 15 >>', (w, h) => `0 G 1 w 0.5 0.5 ${w - 1} ${h - 1} re S`);
+  const r = await run(page(NAME_LINE, [thin]));
+  assert.deepEqual(of(r, 'unapplied'), []);
+});
+
+test('a thick border stroked by the appearance is caught without /BS', async () => {
+  // No /BS (1 pt by default), but the appearance strokes a 14 pt frame whose
+  // bottom band runs over the name.
+  const thick = apFrame('', (w, h) => `0 G 14 w 7 7 ${w - 14} ${h - 14} re S`);
+  const r = await run(page(NAME_LINE, [thick]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, 'Black square annotation over text on page 1');
+  assert.match(f[0].recovered, /Dana Whitlock/);
+});

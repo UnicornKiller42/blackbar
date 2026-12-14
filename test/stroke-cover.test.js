@@ -279,3 +279,53 @@ test('controls: thin or grazing slanted lines across text stay clean', async () 
     assert.deepEqual(under(r), [], `${what}: ${titles(r).join('; ')}`);
   }
 });
+
+// ---- review fixes
+
+test('s closes only the last subpath: no phantom band across an open first one', async () => {
+  // The first subpath is an open L; s must not close it from (300,750) back
+  // to (100,600). The label sits under where that phantom diagonal would run.
+  const path = '10 w 0 G 100 600 m 300 600 l 300 750 l 400 500 m 500 500 l 500 520 l';
+  const label = text(196, 672.5, 8, 'ID');
+  assert.deepEqual(under(await run(label + `q ${path} s Q\n`)).map((f) => f.title), []);
+  // The same diagonal drawn for real hides the label.
+  const real = under(await run(label + `q 10 w 0 G 300 750 m 100 600 l S Q\n`));
+  assert.equal(real.length, 1, 'control: a real diagonal band is caught');
+});
+
+test('a thin line that climbs a little is as thin as it is drawn', async () => {
+  // 0.8 pt line rising 2.5 pt over 500 pt, after a 4 pt label it crosses.
+  const r = await run(text(60, 100.4, 4, 'Label') + 'q 0.8 w 0 G 50 100 m 550 102.5 l S Q\n');
+  assert.deepEqual(under(r), [], titles(r).join('; '));
+});
+
+test('black text printed on a black marker line is reported', async () => {
+  const r = await run('q 14 w 0 G 100 704 m 200 704 l S Q BT /F1 10 Tf 0 g 105 700 Td (J. Smith) Tj ET\n');
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Black text on a black line on page 1');
+  assert.equal(f[0].recovered, 'J. Smith');
+});
+
+test('white text on a black line, black text on a thin rule or inside a thick frame are not', async () => {
+  const controls = {
+    'white text on a marker': 'q 14 w 0 G 100 704 m 200 704 l S Q BT /F1 10 Tf 1 g 105 700 Td (J. Smith) Tj ET\n',
+    'black text on a 1 pt rule': 'q 1 w 0 G 100 704 m 200 704 l S Q BT /F1 10 Tf 0 g 105 700 Td (J. Smith) Tj ET\n',
+    'black text on a 2 pt rule': 'q 2 w 0 G 100 704 m 200 704 l S Q BT /F1 10 Tf 0 g 105 700 Td (J. Smith) Tj ET\n',
+    // The frame's box spans the text, its bands do not.
+    'black text inside a thick frame': 'q 14 w 0 G 80 670 160 70 re S Q BT /F1 10 Tf 0 g 105 700 Td (J. Smith) Tj ET\n',
+  };
+  for (const [name, c] of Object.entries(controls)) {
+    const r = await run(c);
+    assert.deepEqual(under(r), [], `${name}: ${titles(r).join('; ')}`);
+  }
+});
+
+test('W in the same path as the stroke clips only after the stroke is painted', async () => {
+  // re W S: the clip is the flat rectangle, set after the marker is drawn.
+  const r = await run(LINE + `q 0 G 14 w ${X} 703 ${f2(XE - X)} 0 re W S Q\n`);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].recovered, NAME);
+});
