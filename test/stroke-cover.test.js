@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { audit } from '../src/audit.js';
+import { MAX_PAGE_BANDS } from '../src/audit-ops.js';
 import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
 import { markRects } from '../src/viewer.js';
 import { recoveredLabel } from '../src/app.js';
@@ -19,7 +20,7 @@ function onePage(content) {
   const dash = pdf.add('<< /Type /ExtGState /D [[3 3] 0] >>');
   const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
   const pg = pdf.add(
-    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R /Dash ${dash} 0 R >> >> /Contents ${c} 0 R >>`,
+    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R /Dash ${dash} 0 R /Faint << /CA 0.05 >> /Mul << /BM /Multiply >> >> >> /Contents ${c} 0 R >>`,
   );
   pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
   const cat = pdf.add('<< /Type /Catalog /Pages 5 0 R >>');
@@ -409,4 +410,102 @@ test('perf: 3000 glyphs under 30 thick 500-segment polylines are checked within 
   console.log(`perf: ${Math.round(ms)} ms`);
   assert.ok(under(r).length > 0, 'the polylines over text are found');
   assert.ok(ms < 3000, `took ${Math.round(ms)} ms`);
+});
+
+// ---- review 2: paint between a line and the text on it, band budgets
+
+test('a dark map label on a light inner line over a dark road casing is not reported', async () => {
+  // QGIS / Mapnik: 14 pt black casing, 7 pt light yellow inner line, then
+  // a black 8 pt label along the road. The label sits on the light line.
+  const road = 'q 14 w 0 G 100 704 m 300 704 l S Q q 7 w 1 1 0.6 RG 100 704 m 300 704 l S Q\n';
+  const r = await run(road + 'BT /F1 8 Tf 0 g 110 702 Td (Main Street) Tj ET\n');
+  assert.deepEqual(under(r), [], titles(r).join('; '));
+});
+
+test('a black label with a white halo on a black line is not reported', async () => {
+  // Render mode 2: filled black, stroked white round each letter.
+  const r = await run('q 14 w 0 G 100 704 m 200 704 l S Q BT /F1 10 Tf 2 Tr 0 g 1 G 1.5 w 105 700 Td (J. Smith) Tj ET\n');
+  assert.deepEqual(under(r), [], titles(r).join('; '));
+});
+
+test('black text on a white inset of a black box is not reported', async () => {
+  const r = await run('0 g 100 690 200 30 re f 1 g 104 694 192 22 re f BT /F1 10 Tf 0 g 110 700 Td (J. Smith) Tj ET\n');
+  assert.deepEqual(under(r), [], titles(r).join('; '));
+});
+
+test('black text on a black marker is still a leak when the light paint between lies elsewhere', async () => {
+  const c = 'q 14 w 0 G 100 704 m 200 704 l S Q q 7 w 1 G 300 600 m 400 600 l S Q BT /F1 10 Tf 0 g 105 700 Td (J. Smith) Tj ET\n';
+  const r = await run(c);
+  const f = under(r);
+  assert.equal(f.length, 1, titles(r).join('; '));
+  assert.equal(f[0].title, 'Black text on a black line on page 1');
+  assert.equal(f[0].recovered, 'J. Smith');
+});
+
+const TOO_MANY = (r) => under(r).filter((f) => f.title === 'Too many stroked lines to check on page 1');
+
+test('a page with tens of thousands of thick strokes finishes quickly, with the warning', async () => {
+  // 26000 small thick corners (3 bands each with the mitre disc): past the
+  // page's band budget.
+  const parts = ['q 4 w 0 G'];
+  for (let k = 0; k < 26000; k++) {
+    const x = 40 + (k % 500), y = 40 + Math.floor(k / 500) * 6;
+    parts.push(`${x} ${y} m ${x + 1} ${y} l ${x + 1} ${y + 1} l S`);
+  }
+  const bytes = onePage(parts.join('\n') + ' Q\n');
+  const t0 = performance.now();
+  const r = await audit(bytes, { pdfjs });
+  const ms = performance.now() - t0;
+  assert.equal(TOO_MANY(r).length, 1, titles(r).join('; '));
+  assert.ok(ms < 2000, `took ${Math.round(ms)} ms`);
+});
+
+// One level line of n segments 0.01 pt long, 4 pt wide: n bands.
+const flatLine = (n) => {
+  const pts = ['50 100 m'];
+  for (let k = 1; k <= n; k++) pts.push(`${(50 + k * 0.01).toFixed(2)} 100 l`);
+  return `q 4 w 0 G ${pts.join(' ')} S Q\n`;
+};
+
+test('a page that lands exactly on the band budget gives no warning; one band more does', async () => {
+  const exact = await run(LINE + flatLine(MAX_PAGE_BANDS));
+  assert.deepEqual(TOO_MANY(exact), [], titles(exact).join('; '));
+  const over = await run(LINE + flatLine(MAX_PAGE_BANDS + 1));
+  assert.equal(TOO_MANY(over).length, 1, titles(over).join('; '));
+});
+
+// ---- review 3: clipped paint between, thin paints, halo opacity
+
+const SMITH = 'BT /F1 10 Tf 0 g 110 700 Td (J. Smith) Tj ET\n';
+const BOX = '0 g 100 690 200 30 re f\n';
+const smithLeak = (r, what) => {
+  const f = under(r);
+  assert.equal(f.length, 1, `${what}: ${titles(r).join('; ')}`);
+  assert.equal(f[0].severity, 'leak', what);
+  assert.equal(f[0].recovered, 'J. Smith', what);
+};
+
+test('a white page fill clipped to a logo elsewhere does not clear black text on a black box', async () => {
+  // Skia / Quartz: a full-page fill through a small clip paints only the clip.
+  const clipped = 'q 450 100 50 50 re W n 1 g 0 0 612 792 re f Q\n';
+  smithLeak(await run(BOX + clipped + SMITH), 'rect clip');
+  // The same through a round clip (an ellipse) away from the text.
+  const round = 'q 450 125 m 450 139 461 150 475 150 c 489 150 500 139 500 125 c 500 111 489 100 475 100 c 461 100 450 111 450 125 c W n 1 g 0 0 612 792 re f Q\n';
+  smithLeak(await run(BOX + round + SMITH), 'round clip');
+  // A clip over the text itself still lets the white paint count.
+  const over = 'q 104 694 192 22 re W n 1 g 0 0 612 792 re f Q\n';
+  assert.deepEqual(under(await run(BOX + over + SMITH)), []);
+});
+
+test('thin light bars between a black box and black text do not clear it', async () => {
+  let bars = '1 g';
+  for (let y = 690; y < 720; y += 2) bars += ` 100 ${y} 200 1 re`;
+  smithLeak(await run(BOX + bars + ' f\n' + SMITH), 'hatching');
+});
+
+test('a faint or Multiply white outline on black-on-black text does not make it readable', async () => {
+  smithLeak(await run(BOX + 'BT /F1 10 Tf 2 Tr 0 g 1 G 1.5 w /Faint gs 110 700 Td (J. Smith) Tj ET\n'), '5% outline');
+  smithLeak(await run(BOX + 'BT /F1 10 Tf 2 Tr 0 g 1 G 1.5 w /Mul gs 110 700 Td (J. Smith) Tj ET\n'), 'Multiply outline');
+  // An opaque white outline still does.
+  assert.deepEqual(under(await run(BOX + 'BT /F1 10 Tf 2 Tr 0 g 1 G 1.5 w 110 700 Td (J. Smith) Tj ET\n')), []);
 });

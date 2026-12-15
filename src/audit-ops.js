@@ -185,18 +185,29 @@ function rectsFromPath(data, ctm, evenOdd = false) {
 // four corners as a flat [x0, y0, ... x3, y3] polygon) }, so a thin slanted
 // line (a diagram arrow) is as thin as it is drawn and a thick one (a marker
 // over rotated or scanned text) is tested against its own outline. Bands
-// thinner than minBand are not returned. At most maxBands: when that is
-// reached the result has cut set, and the caller reports it.
+// thinner than minBand are not returned. At most maxBands: when a band past
+// that is dropped the result has cut set, and the caller reports it.
 // A dash pattern with a gap in it: its band does not hide what is under it.
 const isDashed = (arr) => (Array.isArray(arr) || ArrayBuffer.isView(arr)) ? Array.from(arr).some((v) => v > 0) : false;
 // Stroke bands thinner than this (in points) cannot hide 80% of any
 // readable glyph: rules, underlines and borders are not kept.
 const MIN_BAND = 2.5;
-const MAX_PAGE_BANDS = 200000;
+// Bands kept per page for the page's own content, about 15 MB at most;
+// annotation appearances have a budget of their own (they come after the
+// page content and are few), and the whole file one shared by its pages.
+export const MAX_PAGE_BANDS = 50000;
+export const MAX_ANNOT_BANDS = 5000;
+export const MAX_DOC_BANDS = 400000;
 
-function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxBands = 50000 }) {
+function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxBands = 50000, miterLimit = 10 }) {
   const out = [];
   if (!data || !(width > 0)) return out;
+  // Add band b; true (with cut set, b dropped) when maxBands are kept already.
+  const push = (b) => {
+    if (out.length >= maxBands) return (out.cut = true);
+    out.push(b);
+    return false;
+  };
   const half = width / 2;
   const k = Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])) || 1;
   const thickOnPage = minBand > 0 && width * k >= minBand;
@@ -205,15 +216,14 @@ function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxB
   const shortest = Math.sqrt(Math.max(0, (T - Math.sqrt(Math.max(0, T * T - 4 * k ** 4))) / 2));
   const discThick = width * shortest;
   // Push a disc of radius half (a 12-gon inside it) at (cx, cy); true when
-  // maxBands is reached.
+  // it was dropped because maxBands are kept already.
   const disc = (cx, cy) => {
     if (!(discThick >= minBand)) return false;
     const r = half * Math.cos(Math.PI / 12);
     const quad = [];
     for (let a = 0; a < 12; a++) quad.push(...apply(ctm, cx + r * Math.cos((a * Math.PI) / 6), cy + r * Math.sin((a * Math.PI) / 6)));
     const xs = quad.filter((_, q) => q % 2 === 0), ys = quad.filter((_, q) => q % 2 === 1);
-    out.push({ box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], thick: discThick * Math.cos(Math.PI / 12), quad });
-    return out.length >= maxBands;
+    return push({ box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], thick: discThick * Math.cos(Math.PI / 12), quad });
   };
   const subs = []; // { pts: [[x,y]...] with null for a curve break, closed }
   let cur = null;
@@ -285,18 +295,18 @@ function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxB
       const next = k < n - 1 ? segs[k + 1] : closed ? segs[0] : undefined;
       // Round caps at open ends, and the join where the line turns: a disc
       // of radius half, which a round join paints and a mitre join (within
-      // the default limit of 10) paints and more. Fills the wedges between
+      // the mitre limit, M or /ML) paints and more. Fills the wedges between
       // the bands of a freehand line. Bevel joins get none.
-      if (prev === undefined && cap === 1 && disc(s[0], s[1])) return ((out.cut = true), out);
-      if (next === undefined && cap === 1 && disc(s[2], s[3])) return ((out.cut = true), out);
+      if (prev === undefined && cap === 1 && disc(s[0], s[1])) return out;
+      if (next === undefined && cap === 1 && disc(s[2], s[3])) return out;
       if (next && (join === 1 || join === 0)) {
         const [ux, uy] = dir(s), [vx, vy] = dir(next);
         const cos = ux * vx + uy * vy;
         // Turn of more than about a degree; a mitre within its limit:
-        // 1 / sin(half the angle between the segments) <= 10, where that
-        // sine is cos(half the turn).
-        const mitreOk = join === 1 || Math.sqrt((1 + cos) / 2) >= 0.1;
-        if (cos < 0.9998 && mitreOk && disc(s[2], s[3])) return ((out.cut = true), out);
+        // 1 / sin(half the angle between the segments) <= the limit, where
+        // that sine is cos(half the turn). Past it the join is a bevel.
+        const mitreOk = join === 1 || Math.sqrt((1 + cos) / 2) * Math.max(1, miterLimit) >= 1;
+        if (cos < 0.9998 && mitreOk && disc(s[2], s[3])) return out;
       }
       // prev / next undefined: an open end, gets the cap; null: a curve.
       const ext = (adj) => (adj === undefined ? (cap === 2 ? half : 0) : join === 0 && square(s, adj) ? half : 0);
@@ -336,14 +346,12 @@ function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxB
       if (!onCorner || drift > Math.max(0.05, Math.min(0.005 * run, 0.1 * across))) {
         const thick = across;
         if (!(thick >= minBand)) continue;
-        out.push({ box: [x0, y0, x1, y1], thick, quad: tp.flat() });
-        if (out.length >= maxBands) return ((out.cut = true), out);
+        if (push({ box: [x0, y0, x1, y1], thick, quad: tp.flat() })) return out;
         continue;
       }
       const thick = horizontal ? y1 - y0 : x1 - x0;
       if (thick < minBand) continue;
-      out.push({ box: [x0, y0, x1, y1], thick, horizontal });
-      if (out.length >= maxBands) return ((out.cut = true), out);
+      if (push({ box: [x0, y0, x1, y1], thick, horizontal })) return out;
     }
   }
   return out;
@@ -460,11 +468,14 @@ function fontInfo(page, id, cache) {
 }
 
 /**
- * @returns {{ glyphs, runs, rects, images, shapes, strokes }}
+ * @returns {{ glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut }}
+ *   strokesCut / annotsCut: the page's own strokes / its annotation
+ *   appearances had more bands than their budget (or the file's), so the rest
+ *   were not banded.
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
- *   run:   { idx, str, box, mode, rgb, lum, alpha, size, ocHidden, annot, clip, glyphs:[i...] }
+ *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, blend, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
- *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path }
+ *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path, clip }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           shaped: filled through a non-rectangular clip that it spans;
  *           shapeBox: then the clip's bounding box, else null;
@@ -472,11 +483,13 @@ function fontInfo(page, id, cache) {
  *           pattern: filled with a pattern or gradient;
  *           blend: blend mode name when not Normal, else null;
  *           path: the whole outline, as for shapes, when the same path also
- *           had subpaths that are not rectangles, else null)
+ *           had subpaths that are not rectangles, else null;
+ *           clip: bounding box of the active clipping path, or null: box
+ *           itself is not cut to it)
  *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm }
  *          (cover: a single image placement; objId / inline: where its pixels are;
  *           ctm: maps the image's unit square onto the page)
- *   shape: { box, idx, rgb, lum, alpha, pattern, opaque, masked, blend, ocHidden, annot, path }
+ *   shape: { box, idx, rgb, lum, alpha, pattern, opaque, masked, blend, ocHidden, annot, path, clip }
  *          (bounding box of a fill that is not a rectangle: rounded boxes,
  *           circles, polygons, and gradient fills (sh) of the clip.
  *           opaque / masked / blend: as for rects.
@@ -491,7 +504,7 @@ function fontInfo(page, id, cache) {
  *           their union. opaque: stroke opacity 1, no soft mask, no shaped
  *           clip. See strokeBands.)
  */
-export function walkOperatorList(opList, { OPS, page, ocConfig }) {
+export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { left: MAX_DOC_BANDS } }) {
   const name = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k]));
   const fonts = new Map();
   const glyphs = [];
@@ -502,9 +515,13 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
   const strokes = [];
   // Bands of thick strokes kept per page. Each is indexed on its own, so a
   // long scribble costs only the glyphs near it; past this the rest of the
-  // page's strokes are not banded and strokesCut says so.
-  let bandBudget = MAX_PAGE_BANDS;
+  // page's strokes are not banded and strokesCut says so. docBands is shared
+  // by the pages of one file, so a plan set of many dense sheets stays
+  // within MAX_DOC_BANDS in all.
+  let bandBudget = Math.min(MAX_PAGE_BANDS, Math.max(0, docBands.left));
+  let annotBudget = MAX_ANNOT_BANDS;
   let strokesCut = false;
+  let annotsCut = false; // an annotation appearance ran out of bands
 
   const fresh = () => ({
     ctm: IDENTITY,
@@ -530,6 +547,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
     lineWidth: 1,
     lineCap: 0,
     lineJoin: 0,
+    miterLimit: 10,
     dashed: false,
   });
   let g = fresh();
@@ -569,6 +587,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
       rgb: g.rgb,
       lum: luminance(g.rgb),
       alpha: g.fillOk ? g.alpha : 0,
+      // The outline's colour, for text drawn with a stroke (modes 1, 2, 5, 6):
+      // a white halo round black letters. null for a pattern stroke.
+      strokeRgb: g.strokeOk ? g.strokeRgb : null,
+      strokeAlpha: g.strokeOk && !g.smask ? g.strokeAlpha : 0,
+      blend: g.blend,
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
       xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
       m, // text space to the page: a glyph's own box is m over [tx, yLo, tx + tw, yHi]
@@ -667,6 +690,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
           else if (k === 'LW') g.lineWidth = v;
           else if (k === 'LC') g.lineCap = v;
           else if (k === 'LJ') g.lineJoin = v;
+          else if (k === 'ML') g.miterLimit = v;
           else if (k === 'D') g.dashed = isDashed(v?.[0]);
           // pdf.js passes the canvas name: 'source-over' for /Normal.
           else if (k === 'BM') g.blend = typeof v === 'string' && v !== 'source-over' && v !== 'normal' ? v : null;
@@ -725,6 +749,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         break;
       case 'setLineJoin':
         g.lineJoin = args?.[0] ?? g.lineJoin;
+        break;
+      case 'setMiterLimit':
+        g.miterLimit = args?.[0] ?? g.miterLimit;
         break;
       case 'setDash':
         g.dashed = isDashed(args?.[0]);
@@ -846,10 +873,14 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             join: g.lineJoin,
             closeLast: paintOp.startsWith('close'),
             minBand: MIN_BAND,
-            maxBands: Math.max(1, bandBudget),
+            maxBands: annot ? Math.min(annotBudget, Math.max(0, docBands.left)) : bandBudget,
+            miterLimit: g.miterLimit,
           });
-          bandBudget -= bands.length;
-          if (bands.cut) strokesCut = true;
+          // Annotation bands count against the file's budget too.
+          if (annot) annotBudget -= bands.length;
+          else bandBudget -= bands.length;
+          docBands.left -= bands.length;
+          if (bands.cut) annot ? (annotsCut = true) : (strokesCut = true);
           // Only what the clip lets through.
           const cl = clipBefore;
           if (cl && bands.length) {
@@ -899,12 +930,14 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             blend: g.blend,
             ocHidden: ocHidden(),
             annot,
+            clip: g.clip,
             path: null,
           };
           // The outline itself, kept only for a solid fill that could hide
           // text (see checkUnderBox), so it can be tested point by point.
           // Through a shaped clip the painted area is not known: no outline.
-          if (solid && g.alpha > 0 && !s.ocHidden && !annot && !g.clipShaped && data) {
+          // Kept in annotation appearances too, for checkUnapplied.
+          if (solid && g.alpha > 0 && !s.ocHidden && !g.clipShaped && data) {
             s.path = { data, ctm: g.ctm, evenOdd: paintOp.startsWith('eo') || paintOp.includes('EO'), clip: g.clip };
           }
           shapes.push(s);
@@ -935,6 +968,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
             blend: g.blend,
             ocHidden: ocHidden(),
             annot,
+            clip: g.clip,
           });
         }
         break;
@@ -943,7 +977,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         if (IMAGE_OPS.has(op) && !inMask) {
           const box = bboxOf(g.ctm, 0, 0, 1, 1);
           if (op === 'paintSolidColorImageMask') {
-            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, blend: g.blend, ocHidden: ocHidden(), annot });
+            rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, blend: g.blend, ocHidden: ocHidden(), annot, clip: g.clip });
           } else {
             // Only single placements of ordinary images can act as a cover;
             // stencil masks and repeats are kept for the OCR check only.
@@ -964,5 +998,5 @@ export function walkOperatorList(opList, { OPS, page, ocConfig }) {
         }
     }
   }
-  return { glyphs, runs, rects, images, shapes, strokes, strokesCut };
+  return { glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut };
 }

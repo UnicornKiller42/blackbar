@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { audit } from '../src/audit.js';
+import { MAX_PAGE_BANDS, MAX_ANNOT_BANDS, walkOperatorList } from '../src/audit-ops.js';
 import { Pdf, text, box, textWidth } from '../scripts/make-samples.mjs';
 import { markRects } from '../src/viewer.js';
 import { recoveredLabel } from '../src/app.js';
@@ -389,4 +390,133 @@ test('a thick border stroked by the appearance is caught without /BS', async () 
   assert.equal(f.length, 1);
   assert.equal(f[0].title, 'Black square annotation over text on page 1');
   assert.match(f[0].recovered, /Dana Whitlock/);
+});
+
+// ---- review 2: annotation opacity, fill outlines, band budget, border tones
+
+// A cover annotation over the name with its own appearance.
+const apOver = (subtype, rect, content, extra = '') => (pdf) => {
+  const w = rect[2] - rect[0], h = rect[3] - rect[1];
+  const n = ap(pdf, w, h, content(w, h));
+  return `<< /Type /Annot /Subtype /${subtype} /C [1 0.8 0] /IC [1 0.8 0]${extra} /Rect [${rect.join(' ')}] /F 4 /AP << /N ${n} 0 R >> >>`;
+};
+const yellowFill = (w, h) => `1 0.8 0 rg 0 0 ${w} ${h} re f`;
+
+test('a 30% yellow Square with its own appearance is a see-through highlight, not a filled cover', async () => {
+  for (const extra of [' /CA 0.3', ' /ca 0.3', ' /CA 0.3 /ca 0.3']) {
+    const r = await run(page(NAME_LINE, [apOver('Square', NAME_RECT, yellowFill, extra)]));
+    assert.deepEqual(of(r, 'unapplied'), [], extra);
+  }
+  // The same Square drawn opaque hides the name.
+  const r = await run(page(NAME_LINE, [apOver('Square', NAME_RECT, yellowFill)]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, 'Filled square annotation over text on page 1');
+});
+
+test('a filled Circle hides only the text inside its ellipse, not in the corners of its /Rect', async () => {
+  const rect = [60, 360, 260, 440];
+  const ellipse = (w, h) =>
+    `0.5 g ${w} ${h / 2} m ${w} ${h / 2 + 22.09} ${w / 2 + 55.23} ${h} ${w / 2} ${h} c ${w / 2 - 55.23} ${h} 0 ${h / 2 + 22.09} 0 ${h / 2} c ` +
+    `0 ${h / 2 - 22.09} ${w / 2 - 55.23} 0 ${w / 2} 0 c ${w / 2 + 55.23} 0 ${w} ${h / 2 - 22.09} ${w} ${h / 2} c f`;
+  const body = text(62, 363, 8, 'Corner') + text(130, 397, 10, 'Inside');
+  const r = await run(page(body, [apOver('Circle', rect, ellipse)]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.match(f[0].recovered, /Inside/);
+  assert.doesNotMatch(f[0].recovered, /Corner/);
+  // Only the corner text: nothing.
+  const corner = await run(page(text(62, 363, 8, 'Corner'), [apOver('Circle', rect, ellipse)]));
+  assert.deepEqual(of(corner, 'unapplied'), []);
+});
+
+test('a thick annotation border is checked in full after the page used up its band budget', async () => {
+  // A level line of more bands than the page keeps, well clear of the text.
+  const pts = ['50 100 m'];
+  for (let k = 1; k <= MAX_PAGE_BANDS + 10; k++) pts.push(`${(50 + k * 0.01).toFixed(2)} 100 l`);
+  const content = NAME_LINE + `q 4 w 0 G ${pts.join(' ')} S Q\n`;
+  // The frame starts with its left side; the bottom side over the name is
+  // its second segment.
+  const frame = apFrame('', (w, h) => `0 G 14 w 7 ${h - 7} m 7 7 l ${w - 7} 7 l ${w - 7} ${h - 7} l h S`);
+  const r = await run(page(content, [frame]));
+  const f = of(r, 'unapplied');
+  assert.equal(f.length, 1);
+  assert.match(f[0].recovered, /Dana Whitlock/);
+});
+
+test('a thick navy or dark grey border stroked by the appearance hides the name, as on the page', async () => {
+  for (const col of ['0 0 0.5 RG', '0.3 G']) {
+    const r = await run(page(NAME_LINE, [apFrame('', (w, h) => `${col} 14 w 7 7 ${w - 14} ${h - 14} re S`)]));
+    const f = of(r, 'unapplied');
+    assert.equal(f.length, 1, col);
+    assert.match(f[0].recovered, /Dana Whitlock/, col);
+  }
+});
+
+// ---- review 3: opacity of colour-only covers, the raw /CA scan, annotation budgets
+
+// A black Ink annotation over "budget" whose own appearance strokes a 16 pt pen line.
+const INK_X0 = 72 + textWidth('Quarterly ', 12);
+const INK_X1 = INK_X0 + textWidth('budget', 12);
+const apInk = (extra = '') => (pdf) => {
+  const rect = [INK_X0 - 2, 394, INK_X1 + 2, 414];
+  const w = rect[2] - rect[0];
+  const n = ap(pdf, w, 20, `0 G 16 w 2 10 m ${w - 2} 10 l S`);
+  return `<< /Type /Annot /Subtype /Ink /C [0 0 0]${extra} /BS << /W 16 >> /InkList [[${INK_X0} 404 ${INK_X1} 404]] /Rect [${rect.join(' ')}] /F 4 /AP << /N ${n} 0 R >> >>`;
+};
+
+test('a black Ink annotation drawn at 30% opacity is a see-through pen, not a cover', async () => {
+  assert.deepEqual(of(await run(page(BODY, [apInk(' /CA 0.3')])), 'unapplied'), []);
+  // The same pen drawn opaque hides the word.
+  const f = of(await run(page(BODY, [apInk()])), 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].recovered, 'budget');
+});
+
+test('the raw /CA is found past strings holding << or >>, and through a reference', async () => {
+  const cases = {
+    'Contents with >>': ' /Contents (see >> note \\) and \\( here) /CA 0.3',
+    'Contents with <<': ' /Contents (open << only) /CA 0.3',
+    'hex string': ' /NM <3e3e3e3e> /CA 0.3',
+  };
+  for (const [what, extra] of Object.entries(cases)) {
+    const r = await run(page(NAME_LINE, [apOver('Square', NAME_RECT, yellowFill, extra)]));
+    assert.deepEqual(of(r, 'unapplied'), [], what);
+  }
+  const indirect = (pdf) => apOver('Square', NAME_RECT, yellowFill, ` /CA ${pdf.add('0.3')} 0 R`)(pdf);
+  assert.deepEqual(of(await run(page(NAME_LINE, [indirect])), 'unapplied'), [], 'indirect /CA');
+});
+
+test('an annotation drawing more bands than its budget warns about the annotations, under one title', async () => {
+  const pts = ['10 100 m'];
+  for (let k = 1; k <= MAX_ANNOT_BANDS + 10; k++) pts.push(`${(10 + k * 0.01).toFixed(2)} 100 l`);
+  const many = (pdf) => {
+    const n = ap(pdf, 200, 200, `0 G 4 w ${pts.join(' ')} S`);
+    return `<< /Type /Annot /Subtype /Square /C [0 0 0] /Rect [300 300 500 500] /F 4 /AP << /N ${n} 0 R >> >>`;
+  };
+  const r = await run(page(NAME_LINE, [many]));
+  const f = r.findings.filter((x) => x.title === 'Too many stroked lines to check on page 1');
+  assert.equal(f.length, 1, r.findings.map((x) => x.title).join('; '));
+  assert.match(f[0].detail, /annotation/);
+  assert.doesNotMatch(f[0].detail, /^Page 1 draws more thick line segments/);
+});
+
+test('annotation bands count against the whole file budget', async () => {
+  const bytes = page(NAME_LINE, [apFrame('', (w, h) => `0 G 14 w 7 7 ${w - 14} ${h - 14} re S`)]);
+  await run(bytes); // sets the worker
+  const task = pdfjs.getDocument({ data: bytes.slice(), isEvalSupported: false });
+  try {
+    const pg = await (await task.promise).getPage(1);
+    const opList = await pg.getOperatorList({ annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1 });
+    const docBands = { left: 1000 };
+    const model = walkOperatorList(opList, { OPS: pdfjs.OPS, page: pg, docBands });
+    const annotBands = model.strokes.filter((s) => s.annot).reduce((n, s) => n + s.bands.length, 0);
+    assert.ok(annotBands > 0);
+    assert.equal(docBands.left, 1000 - annotBands);
+    // With the file budget spent, the annotation is not banded and the page says so.
+    const spent = walkOperatorList(opList, { OPS: pdfjs.OPS, page: pg, docBands: { left: 0 } });
+    assert.ok(spent.annotsCut);
+  } finally {
+    await task.destroy();
+  }
 });

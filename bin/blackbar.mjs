@@ -5,7 +5,7 @@
 //            [--sarif <file>] [--fail-on leak|warn|none]
 //
 // Exit codes: 0 nothing at or above --fail-on, 1 findings at or above it,
-// 2 a file could not be read (or bad usage).
+// 2 a file could not be read, the --sarif file could not be written, or bad usage.
 
 import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -30,20 +30,22 @@ Options:
                      output). Handle the output like the unredacted document.
   --fail-on <level>  leak (default), warn or none. Exit 1 if any finding is at
                      or above this level.
-  --quiet            Only print files that have findings (and read errors).
-  --help             Show this help.
+  -q, --quiet        Only print files that have findings (and read errors).
+  -h, --help         Show this help.
+  -v, --version      Show the version.
 
 In GitHub Actions (GITHUB_ACTIONS=true) each finding is also printed as an
 ::error or ::warning workflow command, so it shows as an annotation. Not
 with --json or --format sarif, which keep stdout machine-readable.
-  --version          Show the version.
 
 Exit codes:
   0  no findings at or above --fail-on
   1  findings at or above --fail-on
-  2  a file could not be read, or the command line was wrong
+  2  a file could not be read, the --sarif file could not be written, or
+     the command line was wrong
 
-"No leaks found by these checks" is the strongest result, never "safe".
+"No leaks found by these checks" is the strongest result it gives, and it
+never promises more than that.
 `;
 
 // pdf.js prints "Warning: ..." lines on stderr (missing canvas package,
@@ -64,8 +66,8 @@ const FORMATS = ['text', 'json', 'sarif'];
 // One SARIF rule per check. The anchors are the section ids in how-it-works.html.
 const DOCS = 'https://unicornkiller42.github.io/blackbar/how-it-works.html';
 const RULES = [
-  ['under-box', 'Text under boxes', 'Text is still in the page under a black box or a pasted image.', 'error'],
-  ['unapplied', 'Unapplied redactions', 'A redaction or a dark annotation was placed over text but never applied.', 'error'],
+  ['under-box', 'Text under boxes', 'Text is still in the page under a box, a filled shape, a thick line or a pasted image.', 'error'],
+  ['unapplied', 'Unapplied redactions', 'A redaction mark or a covering annotation was placed over text but never applied.', 'error'],
   ['revisions', 'Earlier versions', 'An earlier saved version inside the file still has text the final version removed.', 'error'],
   ['hidden', 'Hidden text', 'White, invisible, tiny, off-page, clipped-out or switched-off text is still in the file.', 'error'],
   ['metadata', 'Metadata', 'Document properties or XMP metadata name a person or describe the document.', 'warning'],

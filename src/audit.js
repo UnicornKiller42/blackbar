@@ -6,7 +6,7 @@
 // See the contract in the README for the Report shape.
 
 import './audit-polyfills.js';
-import { walkOperatorList, luminance, flattenPath, insidePolys } from './audit-ops.js';
+import { walkOperatorList, luminance, flattenPath, insidePolys, MAX_DOC_BANDS } from './audit-ops.js';
 
 export const CHECKS = [
   ['under-box', 'Text under boxes'],
@@ -790,10 +790,10 @@ function wordsIn(s) {
 // The page model keeps no pdf.js objects: the page's decoded images (a few MB
 // each on a scan) are dropped with page.cleanup() as soon as it is read, so
 // a 500-page scan never holds more than one page's pixels.
-async function loadPage(pdfjs, doc, n, ocConfig) {
+async function loadPage(pdfjs, doc, n, ocConfig, docBands) {
   const page = await doc.getPage(n);
   try {
-    return await readPage(pdfjs, page, n, ocConfig);
+    return await readPage(pdfjs, page, n, ocConfig, docBands);
   } finally {
     try {
       page.cleanup();
@@ -803,12 +803,12 @@ async function loadPage(pdfjs, doc, n, ocConfig) {
   }
 }
 
-async function readPage(pdfjs, page, n, ocConfig) {
+async function readPage(pdfjs, page, n, ocConfig, docBands) {
   const [x0, y0, x1, y1] = page.view;
   const opList = await page.getOperatorList({
     annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1,
   });
-  const model = walkOperatorList(opList, { OPS: pdfjs.OPS, page, ocConfig });
+  const model = walkOperatorList(opList, { OPS: pdfjs.OPS, page, ocConfig, ...(docBands && { docBands }) });
   const annotations = await page.getAnnotations().catch(() => []);
   const textAnnots = annotations.filter((a) => a.rect && annotText(a)?.text).map((a) => normRect(a.rect));
   // Read pixels only for images drawn after some text they overlap, over a
@@ -882,6 +882,14 @@ function sameColourOnTop(run, r, view) {
   if (!(run.alpha > 0)) return false;
   const fills = run.mode % 4 === 0 || run.mode % 4 === 2;
   if (!fills) return false;
+  // Letters outlined in a colour that stands out from the box (a white halo
+  // round black map labels) can be read on it.
+  // Only an outline that shows: at least half opaque, and not blended away
+  // (a white Multiply outline paints nothing).
+  if (
+    run.mode % 4 === 2 && run.strokeRgb && run.strokeAlpha >= 0.5 && colourDiff(run.strokeRgb, r.rgb) >= 0.2 &&
+    !blendShows({ blend: run.blend, lum: luminance(run.strokeRgb) })
+  ) return false;
   // Two blacks: CMYK K=100% text (luminance about 0.18) on an RGB black box.
   if (r.lum < DARK && (run.lum < DARK || Math.abs(run.lum - r.lum) < 0.1) && isGrey(r.rgb) && isGrey(run.rgb)) return true;
   if (colourDiff(run.rgb, r.rgb) >= 0.06) return false;
@@ -1027,6 +1035,37 @@ function redrawn(p, g, r, nearRuns) {
   return false;
 }
 
+// Whether something opaque in a tone that stands out from cover r was
+// painted after r and before glyph g, under at least half of the glyph's
+// grid: a map draws a road as a dark casing, then a light inner line, then
+// a dark label on it, which is readable. list holds the candidate paints
+// near g's run (see checkUnderBox), with rect boxes cut to their clip.
+// Only paints at least BETWEEN_THICK of the glyph's height thick count, as
+// for covers: light hairlines or hatching between a box and the text leave
+// most of each letter on the box, even when together they hit half the grid.
+const BETWEEN_THICK = 0.4;
+function paintedBetween(g, run, r, list) {
+  const h = run.m && run.yHi > run.yLo ? (run.yHi - run.yLo) * Math.hypot(run.m[2], run.m[3]) : g.box[3] - g.box[1];
+  const thick = (x) => (x.bands ? Math.max(0, ...x.bands.map((b) => b.thick)) : Math.min(x.box[2] - x.box[0], x.box[3] - x.box[1]));
+  const mine = list.filter((x) => x.idx > r.idx && x.idx < g.idx && overlaps(x.box, g.box) && thick(x) >= BETWEEN_THICK * h);
+  if (!mine.length) return false;
+  const pts = glyphGrid(g, run);
+  let n = 0;
+  for (const [x, y] of pts) if (mine.some((o) => paints(o, x, y))) n++;
+  return n >= 0.5 * pts.length;
+}
+
+// Whether paint o (a rect, shape or stroke of the page model) covers (x, y).
+function paints(o, x, y) {
+  if (o.bands) return o.bands.some((b) => inBand(b, x, y));
+  if (!contains(o.shapeBox || o.box, x, y)) return false;
+  const path = o.path;
+  if (!path) return true;
+  if (path.polys === undefined) path.polys = flattenPath(path.data, path.ctm);
+  if (!path.polys) return true;
+  return (!path.clip || contains(path.clip, x, y)) && insidePolys(path.polys, path.evenOdd, x, y);
+}
+
 const FIX_WHITE =
   "Remove the text itself, not just the white box over it. Use a tool that removes the text, such as Acrobat's Redact > Apply, then save as a new file.";
 const FIX_PAGE_COLOUR =
@@ -1064,16 +1103,28 @@ function shapeInDrawing(p, s) {
   return p.images.some(on) || [...p.rects, ...p.shapes].some((o) => on(o) && (o.pattern || (o.lum != null && Math.abs(o.lum - s.lum) > 0.3)));
 }
 
+// Which thick line segments on page p went unchecked: the page's own, its
+// annotations' borders and pen lines, or both.
+function strokesDetail(p) {
+  const limit = '(or the file as a whole has more than it checks)';
+  const what = p.strokesCut && p.annotsCut
+    ? `Page ${p.n} and its annotations draw more thick line segments than blackbar checks ${limit}`
+    : p.strokesCut
+      ? `Page ${p.n} draws more thick line segments than blackbar checks on one page ${limit}`
+      : `The annotations on page ${p.n} draw more thick line segments (borders, pen lines) than blackbar checks ${limit}`;
+  return `${what}, so text under the last of them was not checked for being hidden by a line.`;
+}
+
 function checkUnderBox(p, out) {
   // More stroke segments than the walker bands on one page: the rest were
   // not checked, which is said rather than left out quietly.
-  if (p.strokesCut) {
+  if (p.strokesCut || p.annotsCut) {
     out.push({
       check: 'under-box',
       severity: 'warn',
       page: p.n,
       title: `Too many stroked lines to check on page ${p.n}`,
-      detail: `Page ${p.n} draws more thick line segments than blackbar checks on one page, so text under the last of them was not checked for being hidden by a line.`,
+      detail: strokesDetail(p),
       fix: 'Check that page by eye, or flatten the drawing and run the check again.',
     });
   }
@@ -1132,6 +1183,30 @@ function checkUnderBox(p, out) {
     return list;
   };
 
+  // Opaque paint that may lie between a cover and text drawn on top of it
+  // (see paintedBetween), indexed once and looked up per run.
+  let paintNear = null;
+  let paintRun = null, paintList = null;
+  // A rect or shape paints at most its clip's box: a white page fill through
+  // a clip round a logo paints only the logo's area. Pattern and gradient
+  // fills have no known colour and are left out.
+  const clipped = (x) => {
+    if (x.bands || !x.clip) return x;
+    const box = intersect(x.box, x.clip);
+    return box[2] > box[0] && box[3] > box[1] ? { ...x, box, shapeBox: null } : null;
+  };
+  const between = (g, run, r) => {
+    if (!paintNear) {
+      const all = [...p.rects, ...p.shapes, ...(p.strokes || [])]
+        .filter((x) => x.opaque && x.rgb && !x.pattern && !x.ocHidden && !x.annot && !blendShows(x))
+        .map(clipped)
+        .filter(Boolean);
+      paintNear = bandIndex(all);
+    }
+    if (paintRun !== run) (paintRun = run), (paintList = paintNear(run.box));
+    return paintedBetween(g, run, r, paintList.filter((x) => colourDiff(x.rgb, r.rgb) >= 0.2));
+  };
+
   for (const run of p.runs) {
     if (run.ocHidden || run.annot) continue;
     // Opaque boxes first, so a glyph is credited to the box that surely hides it.
@@ -1150,7 +1225,9 @@ function checkUnderBox(p, out) {
         const after = r.idx > g.idx;
         // Text on a light shape is a label on a button or badge: only black on
         // black counts. On a stroke only glyphs a band hides (bandCovers above).
-        const onTop = !after && r.opaque && !r.image && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view);
+        // Not when a lighter paint lies between the cover and the text.
+        const onTop =
+          !after && r.opaque && !r.image && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view) && !between(g, run, r);
         if (!after && !onTop) continue;
         // More than half of the glyph inside the outline itself.
         if (r.path) {
@@ -1671,14 +1748,18 @@ function segDist(x, y, x0, y0, x1, y1) {
 // 5 x 5 grid of points over its box falls in the band, so a thin frame
 // around a word and a word inside a thick frame stay readable.
 // When the annotation has an appearance stream of its own that strokes,
-// what it draws decides instead of /BS: the bands of its near-black opaque
-// strokes (drawn, from the page walk), each tested at its own width.
+// what it draws decides instead of /BS: the bands of its opaque strokes in
+// any tone, as for strokes on the page (drawn, from the page walk, with the
+// annotation's own /CA applied), each tested at its own width. The result
+// has lum set to the luminance of the lightest of those strokes.
 const nearBlack = (c) => luminance(c) < DARK && Math.max(...c) < 0.35;
 function bandHides(a, rect, glyphs, drawn = []) {
   if (drawn.length) {
-    const bands = drawn.filter((s) => s.opaque && !s.ocHidden && !blendShows(s) && nearBlack(s.rgb)).flatMap((s) => s.bands);
+    const opaque = drawn.filter((s) => s.opaque && !s.ocHidden && !blendShows(s) && s.bands.length);
+    const bands = opaque.flatMap((s) => s.bands);
     if (!bands.length) return null;
     const hidden = new Set();
+    hidden.lum = Math.max(...opaque.map((s) => s.lum));
     for (const g of glyphs) {
       if (g.space) continue;
       const [gx0, gy0, gx1, gy1] = g.box;
@@ -1777,30 +1858,48 @@ function checkUnapplied(p, out) {
     }
     if (!COVER_TYPES.has(a.subtype)) continue;
     const col = annotationColour(a);
-    const fillsDark = (r) => r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5;
-    const drawnDark = p.rects.some(fillsDark) || p.shapes.some(fillsDark);
+    // The annotation's own /CA (and /ca for fills) applies to everything its
+    // appearance paints: a 30% yellow Square is a see-through highlight box.
+    // pdf.js leaves it out when it draws the file's own appearance.
+    const fillSeen = (a.rawCa ?? a.rawCA ?? 1) >= 0.99;
+    const strokeSeen = (a.rawCA ?? 1) >= 0.99;
+    const fillsDark = (r) => fillSeen && r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5;
+    const darkFill = p.rects.find(fillsDark) || p.shapes.find(fillsDark);
+    const drawnDark = !!darkFill;
     // A Square, Circle or Polygon whose appearance paints an opaque fill of
     // any tone over the text hides it, as a filled box of that tone on the
     // page does (a white box with a black frame).
-    const fills = (r) => r.annot === a.id && r.opaque && !blendShows(r) && coverage(rect, r.box) > 0.5;
+    const fills = (r) => fillSeen && r.annot === a.id && r.opaque && !blendShows(r) && coverage(rect, r.box) > 0.5;
     const drawnFill = !drawnDark && OUTLINED.has(a.subtype) ? p.rects.find(fills) || p.shapes.find(fills) : null;
+    // The fill's own outline when it has one (an ellipse, a cloud): only
+    // glyphs more than half inside it are under the fill, not those in the
+    // empty corners of the /Rect.
+    const fillPath = (darkFill || drawnFill)?.path;
     // By colour alone, only near black: pure blue is dark by luminance, but a
     // blue pen line is not a black box. For a Square, Circle or Polygon the
     // colour is the outline's (the fill is /IC): only a dark fill in its
     // appearance counts here, so a thin black frame around a word is not a
     // cover (a border thick enough to hide glyphs is handled by bandHides).
-    const dark = drawnDark || !!drawnFill || (!OUTLINED.has(a.subtype) && col && luminance(col) < DARK && Math.max(...col) < 0.35);
+    // Its own /CA applies here too: a black Ink pen at 30% is see-through.
+    const colourSeen = a.subtype === 'Ink' ? strokeSeen : fillSeen;
+    const dark =
+      drawnDark || !!drawnFill || (!OUTLINED.has(a.subtype) && colourSeen && col && luminance(col) < DARK && Math.max(...col) < 0.35);
     // An outline with no dark fill still hides what lies under a stroke band
     // thick enough: only the glyphs under the band count.
     const band = !dark && OUTLINED.has(a.subtype);
     if (!dark && !band) continue;
     let marks = {};
     let list = glyphsUnder(p, [rect]);
+    if (fillPath) list = list.filter((g) => (pathCoverage(g.box, fillPath) ?? 1) > 0.5);
     if (!list.some((g) => !g.space)) continue;
+    let bandLum = null;
     if (band) {
-      const drawn = a.hasAppearance ? (p.strokes || []).filter((s) => s.annot === a.id) : [];
+      const drawn = a.hasAppearance
+        ? (p.strokes || []).filter((s) => s.annot === a.id).map((s) => (strokeSeen ? s : { ...s, opaque: false }))
+        : [];
       const hidden = bandHides(a, rect, list, drawn);
       if (!hidden?.size) continue;
+      bandLum = hidden.lum ?? null;
       // Keep the hidden glyphs and the spaces between two of them.
       list = list.filter((g, i) => hidden.has(g) || (g.space && hidden.has(list[i - 1]) && hidden.has(list[i + 1])));
       // The /Rect spans the whole frame: outline the hidden text instead, one
@@ -1831,7 +1930,7 @@ function checkUnapplied(p, out) {
       page: p.n,
       rect: round2(rect),
       ...marks,
-      title: `${drawnFill ? colourWord(drawnFill.lum).replace(/^./, (c) => c.toUpperCase()) : 'Black'} ${kind} annotation over text on page ${p.n}`,
+      title: `${drawnFill || bandLum != null ? colourWord(drawnFill ? drawnFill.lum : bandLum).replace(/^./, (c) => c.toUpperCase()) : 'Black'} ${kind} annotation over text on page ${p.n}`,
       detail: `An annotation sits on top of the page, but the ${plural(list.filter((g) => !g.space).length, 'character')} underneath are untouched. Anyone can hide or delete the annotation, or copy the text through it.`,
       fix: "Delete the annotation and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file.",
       recovered: textOf(list),
@@ -2446,6 +2545,67 @@ async function objectBody(ctx, num, entry, list) {
   return end < 0 ? null : src.slice(entry.offset + head[0].length, end);
 }
 
+// The /CA and /ca of page p's cover annotations that draw an appearance of
+// their own, read from the raw annotation dicts (pdf.js applies them only to
+// appearances it builds itself), as a.rawCA and a.rawCa. Left unset when the
+// file cannot be read this way.
+async function annotOpacity(p, rawIndex) {
+  const list = p.annotations.filter((a) => a.hasAppearance && COVER_TYPES.has(a.subtype) && /^\d+R\d*$/.test(a.id || ''));
+  if (!list.length) return;
+  const raw = await rawIndex();
+  if (!raw?.sections) return;
+  for (const a of list) {
+    const [, num, gen] = /^(\d+)R(\d*)$/.exec(a.id);
+    const entry = latestEntry(raw.sections, +num);
+    if (!entry || entry.free || (entry.stm == null && entry.gen !== (+gen || 0))) continue;
+    const body = await objectBody(raw.ctx, +num, entry, raw.sections);
+    if (body == null) continue;
+    const top = topLevel(body);
+    for (const [key, prop] of [['CA', 'rawCA'], ['ca', 'rawCa']]) {
+      const m = new RegExp(`/${key}\\s+(?:(\\d+)\\s+(\\d+)\\s+R\\b|([+-]?(?:\\d+\\.?\\d*|\\.\\d+))(?![\\d.]))`).exec(top);
+      if (!m) continue;
+      let v = m[3];
+      if (m[1] != null) {
+        // An indirect number: read the object it points to.
+        const e = latestEntry(raw.sections, +m[1]);
+        const ref = e && !e.free && (e.stm != null || e.gen === +m[2]) ? await objectBody(raw.ctx, +m[1], e, raw.sections) : null;
+        v = ref != null && /^\s*[+-]?(?:\d+\.?\d*|\.\d+)\s*$/.test(ref) ? ref.trim() : null;
+      }
+      if (v != null) a[prop] = Math.min(1, Math.max(0, +v));
+    }
+  }
+}
+
+// The top level of the first dictionary in body, with nested dicts left out
+// (/MK, /BS and the like) and strings blanked, so a << or >> inside a
+// literal string (with its escapes and balanced parentheses) or a hex string
+// does not throw the depth off, and a /CA inside one is not read.
+function topLevel(body) {
+  let top = '';
+  for (let i = 0, depth = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '(') {
+      let j = i + 1;
+      for (let n = 1; j < body.length; j++) {
+        if (body[j] === '\\') j++;
+        else if (body[j] === '(') n++;
+        else if (body[j] === ')' && --n === 0) break;
+      }
+      i = j; // past the end when the string is never closed
+      if (depth === 1) top += ' () ';
+    } else if (body.startsWith('<<', i)) depth++, i++;
+    else if (body.startsWith('>>', i)) {
+      depth--, i++;
+      if (depth <= 0) break;
+    } else if (c === '<') {
+      const j = body.indexOf('>', i);
+      i = j < 0 ? body.length : j;
+      if (depth === 1) top += ' <> ';
+    } else if (depth === 1) top += c;
+  }
+  return top;
+}
+
 // Whether page p shows its whole MediaBox (no crop box cuts it down), read
 // from the raw page object and the page tree above it. null when unknown.
 async function shownWhole(raw, p) {
@@ -2774,10 +2934,13 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       for (let n = 1; n <= doc.numPages; n++) words.push(await pageWords(doc, n));
       return words;
     };
+    // Stroke bands kept across all pages, which stay in memory until the
+    // checks run.
+    const docBands = { left: MAX_DOC_BANDS };
     for (let n = 1; n <= doc.numPages; n++) {
       let p;
       try {
-        p = await loadPage(pdfjs, doc, n, ocConfig);
+        p = await loadPage(pdfjs, doc, n, ocConfig, docBands);
       } catch (err) {
         throw new Error(`Page ${n} of this PDF could not be read${err?.message ? `: ${err.message}` : '.'}`);
       }
@@ -2810,6 +2973,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     };
     for (const [k, p] of pages.entries()) {
       if (p.glyphs.some((g) => !g.space && g.box[0] >= p.view[2])) p.shownWhole = await shownWhole(await rawIndex(), p).catch(() => null);
+      await annotOpacity(p, rawIndex).catch(() => null);
       const under = checkUnderBox(p, by['under-box']);
       checkScan(p, by['under-box'], under);
       checkAnnotText(p, by['under-box']);
