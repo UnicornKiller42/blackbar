@@ -36,6 +36,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 ### Changed
 
+- Large documents need about half the memory: each page is checked as soon as the page after it is read, and its per-letter data is dropped once its neighbours are checked, so only a few pages' letters are held at a time. Earlier versions keep only the current version's text per page, and pages are released after their text is read. A 283-page licence with three saved versions went from about 900 MB to about 550 MB at its peak, with the same results.
 - Text outside the page, page thumbnails and squeezed-letter detection cost less: hidden annotations are read in the same pdf.js call as the page's others instead of a second one that read each page's text again for its links, thumbnails are only looked for when some object names one, and words are folded once. A 296-page manual with many links went from 5.1 to 2.9 seconds, with the same results.
 - Large documents are checked up to twice as fast. A 300-page file went from 2.5 to 1.3 seconds, with the same results.
 - Long scans use far less memory and are checked faster. Each page's decoded image is let go as soon as the page is read, so a 120-page scan (850x1100 grey pages with a text layer) went from about 365 MB of memory held at the end of reading to about 45 MB, and its check time from about 5 to 3.3 seconds.

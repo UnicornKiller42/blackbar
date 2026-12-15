@@ -606,6 +606,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     const yHi = ty + g.rise + fi.ascent * Math.abs(size);
     run.yLo = yLo;
     run.yHi = yHi;
+    // Characters joined once at the end: a string grown one character at a
+    // time is kept as a chain of pieces, several times its size.
+    const chars = [];
     for (const gl of arr) {
       if (typeof gl === 'number') {
         M -= (gl * size) / 1000;
@@ -620,12 +623,13 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       const ch = gl.unicode ?? '';
       glyphs.push({ ch, box, idx, run: runIndex, space: !!gl.isSpace || /^\s*$/.test(ch), adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) });
       run.glyphs.push(glyphs.length - 1);
-      run.str += ch;
+      chars.push(ch);
       run.box = run.box
         ? [Math.min(run.box[0], box[0]), Math.min(run.box[1], box[1]), Math.max(run.box[2], box[2]), Math.max(run.box[3], box[3])]
         : box;
       M += adv;
     }
+    run.str = chars.join('');
     if (fi.vertical) ty -= M;
     else tx += M * g.hs;
     if (run.glyphs.length) runs.push(run);

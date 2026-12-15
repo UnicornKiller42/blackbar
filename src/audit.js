@@ -806,6 +806,20 @@ async function loadPage(pdfjs, doc, n, ocConfig, docBands) {
   }
 }
 
+// Once a page's own checks have run, the checks on the whole file (Text
+// outside the page, Attachments, Earlier versions, page thumbnails) only
+// need its runs' text, boxes and colours, its covers and its annotations:
+// the glyphs, which take most of the memory, are dropped.
+function slimPage(p) {
+  if (p.slim) return;
+  p.slim = true;
+  p.glyphs = [];
+  for (const r of p.runs) {
+    r.glyphs = null;
+    r.m = null;
+  }
+}
+
 const ANNOT_WIDGET = 20; // pdf.js AnnotationType.WIDGET
 
 async function readPage(pdfjs, page, n, ocConfig, docBands) {
@@ -2315,7 +2329,16 @@ const itemBox = (it) => {
 // "ine") continues that item's last word.
 async function pageWords(doc, n) {
   const page = await doc.getPage(n);
-  const tc = await page.getTextContent();
+  let tc;
+  try {
+    tc = await page.getTextContent();
+  } finally {
+    try {
+      page.cleanup();
+    } catch {
+      // nothing to free
+    }
+  }
   const words = [];
   let prev = null; // previous item, if it ended in a letter, digit or mark
   for (const it of tc.items) {
@@ -2720,7 +2743,7 @@ async function onlyAddsAnnotations(ctx, sections, cut) {
   return true;
 }
 
-async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords, images = null) {
+async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images = null) {
   let eofs = findEOFs(bytes);
   // Text after the last marker is ignored; the last marker is the current file.
   const last = eofs.length ? eofs[eofs.length - 1] : bytes.length;
@@ -2741,8 +2764,9 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords, image
     }
   }
   // Per-page text of the current version, to skip pages that did not change.
-  const finalWords = await getFinalWords();
-  const finalText = finalWords.map((ws) => ws.map((x) => x.w).join(' '));
+  const finalText = await getFinalText();
+  // The words, split back out of the text (a word holds no white space).
+  const finalWords = (n) => (finalText[n - 1] ? finalText[n - 1].split(' ') : []);
 
   let loaded = 0;
   const seen = new Set(); // recovered text already reported (page|text)
@@ -2774,7 +2798,7 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords, image
         if (!oldWords.length) continue;
         if (n <= finalText.length && oldWords.map((x) => x.w).join(' ') === finalText[n - 1]) continue;
         const now = new Map();
-        for (const { w } of finalWords[n - 1] || []) for (const k of wordKey(w)) now.set(k, (now.get(k) || 0) + 1);
+        for (const w of finalWords(n)) for (const k of wordKey(w)) now.set(k, (now.get(k) || 0) + 1);
         const removed = [];
         for (const ow of oldWords) {
           const keys = wordKey(ow.w);
@@ -4487,33 +4511,32 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     }
 
     const pages = [];
-    // Words per page of the current version, only needed (and only read) when
-    // the file has earlier versions to compare against.
-    const finalWords = async () => {
-      const words = [];
-      for (let n = 1; n <= doc.numPages; n++) words.push(await pageWords(doc, n));
-      return words;
+    // Text per page of the current version (its words joined by spaces),
+    // only needed (and only read) when the file has earlier versions to
+    // compare against.
+    const finalText = async () => {
+      const text = [];
+      for (let n = 1; n <= doc.numPages; n++) text.push((await pageWords(doc, n)).map((x) => x.w).join(' '));
+      return text;
     };
     // Stroke bands kept across all pages, which stay in memory until the
     // checks run.
     const docBands = { left: MAX_DOC_BANDS };
-    for (let n = 1; n <= doc.numPages; n++) {
-      let p;
-      try {
-        p = await loadPage(pdfjs, doc, n, ocConfig, docBands);
-      } catch (err) {
-        throw new Error(`Page ${n} of this PDF could not be read${err?.message ? `: ${err.message}` : '.'}`);
-      }
-      pages.push(p);
-      tick();
-    }
 
-    // Median glyph width over the whole document, for pages with too little
-    // text of their own. Only computed if a page needs it.
+    // Glyph widths over the whole document, for the median used on pages
+    // with too little text of their own. Kept per page as plain numbers, as
+    // a page's glyphs are dropped once its checks have run.
+    const docAdvs = [];
     let docMedianValue = null;
-    const docMedian = () =>
-      (docMedianValue ??= median(pages.flatMap((p) => p.glyphs.filter((g) => !g.space && !p.runs[g.run].ocHidden && p.runs[g.run].size >= 2).map((g) => g.adv))));
-    const anyText = pages.some((p) => p.runs.some((r) => clean(r.str)));
+    const docMedian = () => {
+      if (docMedianValue == null) {
+        const all = [];
+        for (const a of docAdvs) for (const v of a) all.push(v);
+        docMedianValue = median(all);
+      }
+      return docMedianValue;
+    };
+    let anyText = false;
 
     const by = Object.fromEntries(CHECKS.map(([id]) => [id, []]));
     let widthBoxes = 0;
@@ -4531,7 +4554,17 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       }
       return raw;
     };
-    for (const [k, p] of pages.entries()) {
+    // Pages are read and checked one after another, so only a few pages'
+    // glyphs are in memory at once: a page is checked once the page after
+    // it is read (Hidden text looks at both neighbours), and slimmed down to
+    // what the checks on the whole file need once the page after it is
+    // checked. A page that needs the median over the whole document for Box
+    // widths is kept whole and has that check run once every page is read.
+    const widthsOut = [];
+    const deferred = [];
+    const NEED_DOC = {};
+    const checkPage = async (k) => {
+      const p = pages[k];
       if (p.glyphs.some((g) => !g.space && g.box[0] >= p.view[2])) p.shownWhole = await shownWhole(await rawIndex(), p).catch(() => null);
       await annotOpacity(p, rawIndex).catch(() => null);
       const under = checkUnderBox(p, by['under-box']);
@@ -4539,13 +4572,50 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       checkAnnotText(p, by['under-box']);
       checkUnapplied(p, by.unapplied);
       checkHidden(p, by.hidden, under, [pages[k - 1], pages[k + 1]].filter(Boolean));
-      const pageMedian = () => {
-        const pageAdv = p.glyphs.filter((g) => !g.space && p.runs[g.run].size >= 2).map((g) => g.adv);
-        return pageAdv.length >= 3 ? median(pageAdv) : docMedian();
-      };
-      const w = checkWidths(p, by.widths, pageMedian);
-      widthBoxes += w.boxes;
+      widthsOut[k] = [];
+      try {
+        widthBoxes += checkWidths(p, widthsOut[k], pageMedianOf(p, false)).boxes;
+      } catch (err) {
+        if (err !== NEED_DOC) throw err;
+        widthsOut[k] = [];
+        deferred.push(k);
+      }
+    };
+    const pageMedianOf = (p, all) => () => {
+      const pageAdv = p.glyphs.filter((g) => !g.space && p.runs[g.run].size >= 2).map((g) => g.adv);
+      if (pageAdv.length >= 3) return median(pageAdv);
+      if (!all) throw NEED_DOC;
+      return docMedian();
+    };
+    const slim = (k) => {
+      if (k >= 0 && !deferred.includes(k)) slimPage(pages[k]);
+    };
+    for (let n = 1; n <= doc.numPages; n++) {
+      let p;
+      try {
+        p = await loadPage(pdfjs, doc, n, ocConfig, docBands);
+      } catch (err) {
+        throw new Error(`Page ${n} of this PDF could not be read${err?.message ? `: ${err.message}` : '.'}`);
+      }
+      pages.push(p);
+      docAdvs.push(Float64Array.from(p.glyphs.filter((g) => !g.space && !p.runs[g.run].ocHidden && p.runs[g.run].size >= 2), (g) => g.adv));
+      anyText ||= p.runs.some((r) => clean(r.str));
+      tick();
+      if (n >= 2) {
+        await checkPage(n - 2);
+        slim(n - 3);
+      }
     }
+    if (pages.length) {
+      await checkPage(pages.length - 1);
+      slim(pages.length - 2);
+      slim(pages.length - 1);
+    }
+    for (const k of deferred) {
+      widthBoxes += checkWidths(pages[k], widthsOut[k], pageMedianOf(pages[k], true)).boxes;
+      slimPage(pages[k]);
+    }
+    for (const list of widthsOut) by.widths.push(...list);
     const info = await checkMetadata(doc, by.metadata);
     await checkAttachments(doc, pages, by.attachments);
     // The file's text and its objects read straight from the bytes, shared
@@ -4558,7 +4628,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     };
     await checkOutside(doc, pages, input, by, by.outside, rawFile);
     const imageCtx = { doc, pages, raw: rawFile, ocConfig, current: new Map(), skipped: new Set(), pairs: 0, pixels: 0, t0: Date.now() };
-    const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalWords, imageCtx);
+    const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalText, imageCtx);
     await checkThumbnails(pdfjs, pages, rawFile, by.revisions).catch(() => null);
     tick();
 
