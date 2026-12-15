@@ -1,0 +1,304 @@
+// Text outside the page: bookmarks, comments, form fields, tag text, link
+// addresses, page labels and named destinations that still carry words.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
+import { audit, decodeTextString, readPdfString } from '../src/audit.js';
+import { Pdf, text, box, stream, textWidth } from '../scripts/make-samples.mjs';
+
+const run = (bytes) => audit(bytes, { pdfjs });
+const statuses = (r) => Object.fromEntries(r.checks.map((c) => [c.id, c.status]));
+const of = (r) => r.findings.filter((f) => f.check === 'outside');
+
+const BODY = text(72, 700, 12, 'Witness statement') + text(72, 680, 12, 'The witness arrived at noon.');
+
+// A document whose parts can refer to its pages: each option may be a
+// function of { pdf, pages } (the page object numbers).
+function build({ content = BODY, annots = [], catalog = '', fields = null, pageCount = 1, contents = null, fonts = '' } = {}) {
+  const pdf = new Pdf();
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const pagesN = pdf.reserve();
+  const pages = Array.from({ length: pageCount }, () => pdf.reserve());
+  const ctx = { pdf, pages };
+  const val = (x) => (typeof x === 'function' ? x(ctx) : x);
+  const ids = annots.map((a) => pdf.add(val(a)));
+  pages.forEach((pn, i) => {
+    const data = i === 0 ? content : text(72, 700, 12, `Page ${i + 1} body.`);
+    const c = contents && i === 0 ? val(contents) : `${pdf.add(stream('', data))} 0 R`;
+    const annotsKey = i === 0 && ids.length ? ` /Annots [${ids.map((n) => `${n} 0 R`).join(' ')}]` : '';
+    pdf.set(pn, `<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R ${val(fonts)} >> >> /Contents ${c}${annotsKey} >>`);
+  });
+  pdf.set(pagesN, `<< /Type /Pages /Kids [${pages.map((n) => `${n} 0 R`).join(' ')}] /Count ${pageCount} >>`);
+  const form = fields ? ` /AcroForm << /Fields [${val(fields)(ids)}] >>` : '';
+  const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesN} 0 R${form} ${val(catalog)} >>`);
+  return pdf.bytes(`/Root ${cat} 0 R`);
+}
+
+// An outline with one item per title, all pointing at the first page.
+const outline = (titles) => ({ pdf, pages }) => {
+  const root = pdf.reserve();
+  const items = titles.map(() => pdf.reserve());
+  items.forEach((n, i) => {
+    const prev = i ? ` /Prev ${items[i - 1]} 0 R` : '';
+    const next = i < items.length - 1 ? ` /Next ${items[i + 1]} 0 R` : '';
+    pdf.set(n, `<< /Title ${titles[i]} /Parent ${root} 0 R /Dest [${pages[0]} 0 R /XYZ 0 792 0]${prev}${next} >>`);
+  });
+  pdf.set(root, `<< /Type /Outlines /First ${items[0]} 0 R /Last ${items[items.length - 1]} 0 R /Count ${items.length} >>`);
+  return `/Outlines ${root} 0 R`;
+};
+
+const utf16 = (s) => '<FEFF' + [...s].map((c) => c.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '>';
+
+test('PDF text strings decode as UTF-16BE, PDFDocEncoding and with escapes', () => {
+  assert.equal(decodeTextString('\xfe\xff\x00D\x00a\x00n\x00a'), 'Dana');
+  assert.equal(decodeTextString('\x93le \x84 \xa0'), 'ﬁle — €');
+  assert.equal(decodeTextString('\xef\xbb\xbfJos\xc3\xa9'), 'José');
+  assert.equal(readPdfString('(a\\(b\\) \\101\\nc (d))', 0).raw, 'a(b) A\nc (d)');
+  assert.equal(readPdfString('<48 69 7>', 0).raw, 'Hip');
+  assert.equal(readPdfString('<< /A 1 >>', 0), null);
+});
+
+test('a clean document has no text outside the page', async () => {
+  const r = await run(build());
+  assert.equal(of(r).length, 0);
+  assert.equal(statuses(r).outside, 'pass');
+  assert.equal(r.checks.find((c) => c.id === 'outside').name, 'Text outside the page');
+});
+
+test('a bookmark that repeats a page heading is skipped', async () => {
+  const r = await run(build({ catalog: outline(['(Witness statement)']) }));
+  assert.equal(of(r).length, 0);
+});
+
+test('a bookmark title with words not on the page is a warning', async () => {
+  const r = await run(build({ catalog: outline(['(Statement of Dana Whitlock)', utf16('Ørsted interview')]) }));
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'warn');
+  assert.equal(f[0].page, 1);
+  assert.equal(f[0].title, '2 bookmark titles on page 1 with words not printed on any page');
+  assert.equal(f[0].recovered, 'Statement of Dana Whitlock\nØrsted interview');
+  assert.match(f[0].fix, /Bookmarks panel/);
+  assert.equal(statuses(r).outside, 'warn');
+});
+
+test('comments and rich-text comments are read; popups are not counted twice', async () => {
+  const r = await run(
+    build({
+      annots: [
+        '<< /Type /Annot /Subtype /Text /Contents (Call Dana Whitlock first) /Rect [300 300 320 320] /Popup 5 0 R >>',
+        '<< /Type /Annot /Subtype /Popup /Contents (Call Dana Whitlock first) /Rect [320 300 420 360] >>',
+        '<< /Type /Annot /Subtype /Square /Rect [300 100 400 150] /C [1 0 0] /RC (<body><p>Ask Brandt</p></body>) >>',
+        '<< /Type /Annot /Subtype /Redact /Rect [300 500 400 520] /Contents (Redaction reason Kestrel) >>',
+      ],
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, '2 comments on page 1 with words not printed on any page');
+  assert.deepEqual(f[0].recovered.split('\n'), ['Call Dana Whitlock first', 'Ask Brandt']);
+});
+
+test('form field values, default values and stale appearances are read', async () => {
+  const r = await run(
+    build({
+      annots: [
+        ({ pdf }) => {
+          const ap = pdf.add(stream('/Type /XObject /Subtype /Form /BBox [0 0 150 20] /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>', 'BT /Helv 10 Tf 2 5 Td (Ola Brandt) Tj ET'));
+          return `<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Dana Whitlock) /DV (Kestrel Holdings) /Rect [72 400 222 420] /F 2 /AP << /N ${ap} 0 R >> >>`;
+        },
+      ],
+      fields: () => (ids) => ids.map((n) => `${n} 0 R`).join(' '),
+    }),
+  );
+  const f = of(r);
+  const field = f.find((x) => /form field value/i.test(x.title));
+  assert.ok(field, 'field value finding');
+  assert.equal(field.recovered, 'Dana Whitlock\nKestrel Holdings');
+  assert.deepEqual(field.rect, [72, 400, 222, 420]);
+  const look = f.find((x) => /form field appearance/i.test(x.title));
+  assert.ok(look, 'appearance finding');
+  assert.equal(look.recovered, 'Ola Brandt');
+});
+
+test('a visible field whose value is drawn on the page is skipped', async () => {
+  const r = await run(
+    build({
+      annots: [
+        ({ pdf }) => {
+          const ap = pdf.add(stream('/Type /XObject /Subtype /Form /BBox [0 0 150 20] /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>', 'BT /Helv 10 Tf 2 5 Td (Dana Whitlock) Tj ET'));
+          return `<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Dana Whitlock) /Rect [72 400 222 420] /F 4 /AP << /N ${ap} 0 R >> >>`;
+        },
+      ],
+      fields: () => (ids) => ids.map((n) => `${n} 0 R`).join(' '),
+    }),
+  );
+  assert.equal(of(r).length, 0);
+});
+
+test('tag text is read from structure elements and inline marked content', async () => {
+  const r = await run(
+    build({
+      content: '/Span << /ActualText (\\223le Kestrel) >> BDC\n' + BODY + 'EMC\n',
+      catalog: ({ pdf, pages }) => {
+        const root = pdf.reserve();
+        const fig = pdf.add(`<< /Type /StructElem /S /Figure /P ${root} 0 R /Pg ${pages[0]} 0 R /Alt ${utf16('Photo of Dana Whitlock')} /E (Brandt Ola) >>`);
+        pdf.set(root, `<< /Type /StructTreeRoot /K [${fig} 0 R] >>`);
+        return `/StructTreeRoot ${root} 0 R /MarkInfo << /Marked true >>`;
+      },
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, '3 tag text entries on page 1 with words not printed on any page');
+  assert.deepEqual(f[0].recovered.split('\n').sort(), ['Brandt Ola', 'Photo of Dana Whitlock', 'ﬁle Kestrel']);
+});
+
+test('link addresses are read from links and bookmarks', async () => {
+  const r = await run(
+    build({
+      annots: ['<< /Type /Annot /Subtype /Link /Rect [72 676 200 692] /A << /S /URI /URI (mailto:dana.whitlock@example.org) >> >>'],
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, 'Link address on page 1 with words not printed on any page');
+  assert.equal(f[0].recovered, 'mailto:dana.whitlock@example.org');
+  assert.deepEqual(f[0].rect, [72, 676, 200, 692]);
+});
+
+test('page labels with words are read; plain numbers are not', async () => {
+  const r = await run(build({ pageCount: 3, catalog: '/PageLabels << /Nums [0 << /S /r >> 1 << /S /D /P (Whitlock exhibit ) >>] >>' }));
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, '2 page labels with words not printed on any page');
+  assert.equal(f[0].page, null);
+  assert.equal(f[0].recovered, 'p. 2: Whitlock exhibit 1\np. 3: Whitlock exhibit 2');
+});
+
+test('named destinations are reported only when they repeat a hidden word', async () => {
+  const name = 'Dana Whitlock';
+  const x = 72 + textWidth('Witness: ', 12);
+  const content = text(72, 700, 12, `Witness: ${name}`) + box(x - 1, 696, textWidth(name, 12) + 2, 16);
+  const r = await run(
+    build({
+      content,
+      catalog: ({ pages }) => {
+        const d = `[${pages[0]} 0 R /Fit]`;
+        return `/Names << /Dests << /Names [(Whitlock_testimony) ${d} (a00171_ga8f4dfb8eef138af55dd1a0fa802e5476) ${d} (index_upgrade) ${d} (_Toc123456) ${d}] >> >>`;
+      },
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Named destination repeats hidden text on page 1');
+  assert.equal(f[0].recovered, 'Whitlock testimony');
+});
+
+test('a bookmark that repeats a word hidden under a box is a leak', async () => {
+  const name = 'Dana Whitlock';
+  const x = 72 + textWidth('Witness: ', 12);
+  const content = text(72, 700, 12, `Witness: ${name}`) + box(x - 1, 696, textWidth(name, 12) + 2, 16) + text(72, 600, 12, 'The witness arrived at noon.');
+  const r = await run(build({ content, catalog: outline(['(Interview with Whitlock)', '(Arrival at noon)']) }));
+  assert.equal(statuses(r)['under-box'], 'leak');
+  const f = of(r);
+  assert.equal(f.length, 2);
+  const leak = f.find((x) => x.severity === 'leak');
+  assert.equal(leak.title, 'Bookmark title repeats hidden text on page 1');
+  assert.equal(leak.recovered, 'Interview with Whitlock');
+  assert.match(leak.detail, /"whitlock"/);
+  const warn = f.find((x) => x.severity === 'warn');
+  assert.equal(warn.recovered, 'Arrival at noon');
+  assert.equal(statuses(r).outside, 'leak');
+});
+
+test('a hidden word that is also printed in the open does not make a leak', async () => {
+  const name = 'Whitlock';
+  const content = text(72, 700, 12, name) + box(71, 696, textWidth(name, 12) + 2, 16) + text(72, 600, 12, 'Whitlock signed below.');
+  const r = await run(build({ content, catalog: outline(['(Interview with Whitlock)']) }));
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'warn');
+});
+
+test('the list is capped and long strings are cut', async () => {
+  const titles = Array.from({ length: 260 }, (_, i) => `(Witness ${1000 + i})`);
+  titles[0] = `(${'Kestrel '.repeat(60)})`;
+  const r = await run(build({ catalog: outline(titles) }));
+  const f = of(r);
+  assert.equal(f.length, 2);
+  assert.equal(f[0].title, '200 bookmark titles on page 1 with words not printed on any page');
+  const lines = f[0].recovered.split('\n');
+  assert.equal(lines.length, 200);
+  assert.equal(lines[0].length, 300);
+  assert.ok(lines[0].endsWith('…'));
+  assert.equal(f[1].title, '60 more texts outside the page not listed');
+  assert.equal(f[1].severity, 'warn');
+});
+
+// ---- regressions from a sweep over macOS and app PDFs
+
+// A Type0 font with no glyphs but a ToUnicode map, so any Unicode text can
+// be put on a page: chars[i] is CID i + 1.
+function unicodeFont(chars) {
+  return ({ pdf }) => {
+    const hex = (n) => n.toString(16).padStart(4, '0');
+    const map = chars.map((c, i) => `<${hex(i + 1)}> <${[...c].map((u) => hex(u.charCodeAt(0))).join('')}>`).join('\n');
+    const cmap = `/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /U def 1 begincodespacerange <0000> <FFFF> endcodespacerange ${chars.length} beginbfchar\n${map}\nendbfchar endcmap CMapName currentdict /CMap defineresource pop end end`;
+    const tu = pdf.add(stream('', cmap));
+    const desc = pdf.add('<< /Type /FontDescriptor /FontName /Uni /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>');
+    const cid = pdf.add(`<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Uni /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${desc} 0 R /DW 1000 >>`);
+    const f = pdf.add(`<< /Type /Font /Subtype /Type0 /BaseFont /Uni /Encoding /Identity-H /DescendantFonts [${cid} 0 R] /ToUnicode ${tu} 0 R >>`);
+    return `/U1 ${f} 0 R`;
+  };
+}
+const uniText = (chars, x, y, s) => `BT /U1 12 Tf ${x} ${y} Td <${[...s].map((c) => (chars.indexOf(c) + 1).toString(16).padStart(4, '0')).join('')}> Tj ET\n`;
+
+test('ActualText that only spells out a ligature or a conjunct is skipped', async () => {
+  const lig = '/Span << /ActualText (ffi) >> BDC ' + text(72, 640, 12, 'o') + 'EMC\n';
+  // A Devanagari conjunct, drawn in visual order, with its letters as ActualText.
+  const conjunct = `/Span << /ActualText ${utf16('\u0930\u094d\u0924\u094b\u0902')} >> BDC ` + text(72, 620, 12, 'x') + 'EMC\n';
+  const r = await run(build({ content: BODY + lig + conjunct, catalog: '/MarkInfo << /Marked true >>' }));
+  assert.equal(of(r).length, 0);
+});
+
+test('bookmarks are compared after NFKC and case folding, across split text runs', async () => {
+  const chars = [...new Set('文件ČESKY')];
+  const content = BODY + uniText(chars, 72, 600, '文件') + uniText(chars, 72, 580, 'Č') + uniText(chars, 80, 580, 'ESKY');
+  // U+2F42 is the Kangxi radical that NFKC folds to 文; the title is in a
+  // different case from the heading.
+  const r = await run(build({ content, fonts: unicodeFont(chars), catalog: outline([utf16('\u2F42件'), utf16('Česky'), '(WITNESS STATEMENT)']) }));
+  assert.deepEqual(of(r), []);
+});
+
+test('text in scripts without spaces is found inside the printed line', async () => {
+  const line = '本协议由阁下与苹果公司签订สัญญาอนุญาตให้ใช้สิทธิ';
+  const chars = [...new Set(line)];
+  const content = BODY + uniText(chars, 72, 600, line);
+  const r = await run(build({ content, fonts: unicodeFont(chars), catalog: outline([utf16('苹果公司'), utf16('อนุญาต'), utf16('王小明')]) }));
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].recovered, '王小明');
+});
+
+test('a heading drawn as a picture, with matching bookmark and alternate text, is skipped', async () => {
+  const r = await run(
+    build({
+      catalog: (ctx) => {
+        const { pdf, pages } = ctx;
+        const root = pdf.reserve();
+        const fig = pdf.add(`<< /Type /StructElem /S /Figure /P ${root} 0 R /Pg ${pages[0]} 0 R /Alt (Release history) >>`);
+        pdf.set(root, `<< /Type /StructTreeRoot /K [${fig} 0 R] >>`);
+        return `/StructTreeRoot ${root} 0 R ${outline(['(Release history)'])(ctx)}`;
+      },
+    }),
+  );
+  assert.deepEqual(of(r), []);
+});
+
+test('two link addresses are counted in plain English', async () => {
+  const link = (u, y) => `<< /Type /Annot /Subtype /Link /Rect [72 ${y} 200 ${y + 16}] /A << /S /URI /URI (${u}) >> >>`;
+  const r = await run(build({ annots: [link('mailto:dana.whitlock@example.org', 500), link('https://example.org/people/brandt', 450)] }));
+  assert.equal(of(r)[0].title, '2 link addresses on page 1 with words not printed on any page');
+});

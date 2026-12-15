@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<meta name="description" content="How redactions in PDFs leak, what each of blackbar's seven checks looks for, and how to fix each leak properly.">
+<meta name="description" content="How redactions in PDFs leak, what each of blackbar's eight checks looks for, and how to fix each leak properly.">
 <meta name="theme-color" content="#fbfaf7">
 <meta property="og:type" content="website">
 <meta property="og:title" content="How redactions leak">
@@ -37,7 +37,7 @@
 <header class="article-head">
   <p class="label">Explainer</p>
   <h1>How redactions leak</h1>
-  <p class="lede">A black box on a PDF page hides words from the eye, not from the file. This page explains why, walks through the seven ways blackbar checks for leftover text, and says how to fix each one properly. It is written for the person who has to publish the document, not for PDF engineers.</p>
+  <p class="lede">A black box on a PDF page hides words from the eye, not from the file. This page explains why, walks through the eight ways blackbar checks for leftover text, and says how to fix each one properly. It is written for the person who has to publish the document, not for PDF engineers.</p>
 </header>
 
 <nav class="toc" aria-labelledby="toc-title">
@@ -49,6 +49,7 @@
     <li><a href="#unapplied">Unapplied redactions</a></li>
     <li><a href="#revisions">Earlier versions</a></li>
     <li><a href="#hidden">Hidden text</a></li>
+    <li><a href="#outside">Text outside the page</a></li>
     <li><a href="#metadata">Metadata</a></li>
     <li><a href="#attachments">Attachments</a></li>
     <li><a href="#widths">Box widths</a></li>
@@ -255,8 +256,39 @@
   <p>Delete the hidden text, delete the hidden layer, or use a "remove hidden information" command, then save as a new file. For cropped pages, remove the cropped-away content rather than just the crop. For scans whose text layer still holds redacted words, redact with a tool that also removes the text layer, or redact the paper and scan it again.</p>
 </section>
 
+<section id="outside" class="check-section" aria-labelledby="outside-title">
+  <p class="label">Check 5 · Warning or leak</p>
+  <h2 id="outside-title">Text outside the page</h2>
+  <h3>The leak</h3>
+  <p>A PDF keeps a lot of text that is not drawn on any page. Bookmarks have titles, comments have their own text, and form fields keep their values even when the field is hidden. Tagged PDFs carry alternate text, actual text and expansion text for screen readers. Links carry their web or e-mail address, pages can have labels such as "Exhibit B", and named destinations have names chosen by the author. A box drawn on the page hides none of these. A bookmark called "Interview with Dana Whitlock" still says the name after the name is blacked out on page 3.</p>
+  <figure class="diagram">
+    <svg viewBox="0 0 320 120" role="img" aria-labelledby="fig-outside">
+      <title id="fig-outside">A bookmarks panel beside a redacted page. One bookmark title repeats the blacked-out word.</title>
+      <rect class="d-card" x="20" y="20" width="110" height="80"/>
+      <text class="d-label" x="30" y="38">Bookmarks</text>
+      <rect class="d-text-off" x="30" y="50" width="70" height="5"/>
+      <rect class="d-leaktext" x="30" y="64" width="84" height="5"/>
+      <rect class="d-text-off" x="30" y="78" width="60" height="5"/>
+      <rect class="d-page" x="170" y="10" width="110" height="96"/>
+      <g class="d-text">
+        <rect x="182" y="26" width="84" height="5"/>
+        <rect x="182" y="54" width="76" height="5"/>
+        <rect x="182" y="68" width="80" height="5"/>
+      </g>
+      <rect class="d-box" x="210" y="37" width="56" height="11"/>
+      <line class="d-guide" x1="130" y1="66" x2="210" y2="42"/>
+    </svg>
+    <figcaption>The name is blacked out on the page, but the bookmark that points there still spells it out.</figcaption>
+  </figure>
+  <h3>How blackbar finds it</h3>
+  <p>It reads bookmark titles and their web addresses, the text of comments (plain and rich text, but not redaction marks, which have their own check), form field values and default values, the stored appearance of hidden form fields, alternate, actual and expansion text in the tags, link addresses, page labels and named destinations. Named destinations are anchors that tools mostly name on their own, such as Word's "_Toc" bookmarks, LaTeX's "section.2" or Doxygen's long hashes, so they are reported only when they repeat a hidden word. For a web link only the part after the site name is read, since the site itself is usually public; an e-mail address is read whole.</p>
+  <p>Each text is then compared with the words the pages show, after both are normalised (NFKC, so a ligature or a full-width letter counts as its plain letters) and case folded, so a bookmark in small letters matches a heading in capitals. Words are also looked for inside the page text with spaces removed, which finds words split across lines and words in Chinese, Japanese or Thai, which are written without spaces. A text whose words all appear on the pages adds nothing new, so it is skipped. Tag text that only spells out one glyph, such as "ffi", is skipped too, and so is a bookmark whose missing words match the alternate text on its page, since that is how a heading drawn as a picture is tagged. If a text shares a word with text that blackbar found hidden under a box or a redaction mark, and that word shows nowhere else in the open, it is a leak. Any other text with words no page shows is a warning, listed together with the others of its kind, because only you can tell whether it names what you redacted. At most 200 texts are listed, each cut to 300 characters, so a huge form or bookmark tree does not flood the report.</p>
+  <h3>How to fix it</h3>
+  <p>Edit or delete the bookmark, comment, link or field, or change the page labels back to plain numbers. In tagged PDFs, edit the alternate text in the tags. A "remove hidden information" or "sanitize" command removes comments, form data and bookmarks in one go. Then save as a new file and check it again.</p>
+</section>
+
 <section id="metadata" class="check-section" aria-labelledby="metadata-title">
-  <p class="label">Check 5 · Warning</p>
+  <p class="label">Check 6 · Warning</p>
   <h2 id="metadata-title">Metadata</h2>
   <h3>The leak</h3>
   <p>Every PDF can carry document properties: author, title, subject, keywords, and the program that made it. They travel with the file and show in any reader under File, Properties. They often name the person or office that wrote the original, or carry the original working title. Many files also hold a second copy of the same fields in a block called XMP, which some tools forget to clear.</p>
@@ -287,7 +319,7 @@
 </section>
 
 <section id="attachments" class="check-section" aria-labelledby="attachments-title">
-  <p class="label">Check 6 · Warning</p>
+  <p class="label">Check 7 · Warning</p>
   <h2 id="attachments-title">Attachments</h2>
   <h3>The leak</h3>
   <p>A PDF can carry other files inside it: a spreadsheet, an email, the original word-processor document. They can be attached to the whole document or pinned to a page as a small icon. Whatever is inside them is published with the PDF, and none of it was redacted.</p>
@@ -320,7 +352,7 @@
 </section>
 
 <section id="widths" class="check-section" aria-labelledby="widths-title">
-  <p class="label">Check 7 · Warning</p>
+  <p class="label">Check 8 · Warning</p>
   <h2 id="widths-title">Box widths</h2>
   <h3>The leak</h3>
   <p>Even a perfect redaction, with the text truly removed, leaves a box of a certain width. In most fonts, letters have different widths: an "i" is narrow, an "M" is wide. So a box that fits a short surname is narrower than one that fits a long one. If a reader already has a short list of likely names, the width alone can rule some of them out.</p>
@@ -363,7 +395,7 @@
   <p><strong>Pictures and drawings under a box.</strong> The checks look for text. If the text was turned into vector outlines or into an image before the box went on, it is no longer text: copy, search and screen readers cannot get it, and blackbar does not report it. The shapes or pixels may still be in the file under the box, though, and anyone who deletes the box in an editor will see them. The same goes for a photo, a signature or a chart under a box.</p>
   <p><strong>Boxes made of annotations.</strong> A box that is an annotation, rather than part of the page, is only judged by the Unapplied redactions check, from its colour or its stored appearance. Viewers draw, print and flatten annotations differently, and blackbar does not try to predict what a given viewer will show. Lines, links and form fields are not treated as covers.</p>
   <p><strong>Unusual boxes.</strong> Rectangles and other filled shapes (rounded boxes, ellipses, polygons) count. Boxes filled with a pattern or a gradient, text inside a box drawn only as an outline (only text under the outline's own thick band counts), shapes filled through a curved or slanted clipping path, and repeated or stencil images are not treated as covers. A shape that sits on text with a mark in another colour drawn on top of it is taken for a badge or logo and skipped, even if it hides something.</p>
-  <p><strong>Other places text can hide.</strong> Form field values and the text of sticky notes and text-box comments are read only where they sit under a black box or a redaction mark. Other kinds of comment, and comments elsewhere that repeat covered words, are not read. blackbar does not read bookmarks, alternative text in tagged PDFs, page thumbnails or scripts. It does not report light grey text on white, or text printed in the same colour as an image under it. Text hidden by a clipping path is reported only when it lies fully outside the clip's bounding box, so text cut away by a curved or slanted clip that still falls inside that box is missed.</p>
+  <p><strong>Other places text can hide.</strong> Bookmarks, comments, form fields, tags, links, page labels and named destinations are read under Text outside the page, but only their words are compared, so a text that gives a name away in other words (initials, a nickname, a case number written differently) is a warning at most. Tag text written inside a form XObject rather than in the page's own content is not read. In an encrypted file (one that opens without a password but has owner restrictions), tag text and the appearance of hidden fields are not read either. blackbar does not read page thumbnails or scripts. It does not report light grey text on white, or text printed in the same colour as an image under it. Text hidden by a clipping path is reported only when it lies fully outside the clip's bounding box, so text cut away by a curved or slanted clip that still falls inside that box is missed.</p>
   <p><strong>Earlier versions, beyond their words.</strong> Only the words of the twelve most recent earlier versions are compared. Images, metadata and attachments that changed between versions are not, and an earlier version that is too damaged to open is skipped.</p>
   <p><strong>Encrypted files.</strong> A file that needs a password to open is refused with a plain message. Remove the password, save, and check that copy.</p>
   <p><strong>Glyph positions.</strong> As the box-width section says, blackbar does not read the fine character spacing that can still give a removed name away.</p>

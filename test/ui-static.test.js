@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');
 
-const CONTRACT_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths'];
+const CONTRACT_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'outside', 'metadata', 'attachments', 'widths'];
 const UI_FILES = ['index.html', 'style.css', 'src/app.js', 'src/viewer.js', 'sw.js', 'favicon.svg', 'manifest.webmanifest'];
 
 test('UI files exist', () => {

@@ -13,6 +13,7 @@ export const CHECKS = [
   ['unapplied', 'Unapplied redactions'],
   ['revisions', 'Earlier versions'],
   ['hidden', 'Hidden text'],
+  ['outside', 'Text outside the page'],
   ['metadata', 'Metadata'],
   ['attachments', 'Attachments'],
   ['widths', 'Box widths'],
@@ -83,7 +84,9 @@ const median = (xs) => {
 };
 
 const clean = (s) => s.replace(/\s+/g, ' ').trim();
-const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
+// English plural of a noun or noun phrase: addresses, entries, words.
+const pluralOf = (w) => (/(?:s|x|z|ch|sh)$/i.test(w) ? `${w}es` : /[^aeiou]y$/i.test(w) ? `${w.slice(0, -1)}ies` : `${w}s`);
+const plural = (n, word, many = pluralOf(word)) => `${n} ${n === 1 ? word : many}`;
 const colourWord = (lum) => (lum < DARK ? 'black' : lum > 0.9 ? 'white' : 'filled');
 
 // Join glyphs in reading order into text.
@@ -2898,6 +2901,516 @@ async function checkAttachments(doc, pages, out) {
   }
 }
 
+// ---------------------------------------------------------------- check: text outside the page
+//
+// Strings a PDF keeps outside its page content: bookmark titles, comments,
+// form field values, tag text (/Alt, /ActualText, /E), link addresses, page
+// labels and named destinations. Each one is compared with the words the
+// pages show. A string whose words all appear on the pages adds nothing and
+// is skipped. One that shares a word with text found hidden under a box or
+// redaction mark (and shown nowhere else) is a leak; the rest are warnings,
+// grouped into one finding per kind of source.
+
+const OUTSIDE_MAX = 200; // strings reported per document
+const OUTSIDE_SCAN = 5000; // strings looked at per document
+const OUTSIDE_LEN = 300; // characters kept per string
+const OUTSIDE_SOURCES = {
+  outline: {
+    noun: 'bookmark title',
+    where: 'the bookmarks panel of any PDF reader',
+    fix: 'Edit or delete the bookmark (in Acrobat: the Bookmarks panel), then save as a new file.',
+  },
+  comment: {
+    noun: 'comment',
+    where: 'the comments list of any PDF reader',
+    fix: "Delete the comment, or use Acrobat's Remove hidden information to remove all comments, then save as a new file.",
+  },
+  field: {
+    noun: 'form field value',
+    where: "the form's data, which any PDF reader can show or export",
+    fix: 'Clear the form field, or flatten the form after checking what it shows, then save as a new file.',
+  },
+  appearance: {
+    noun: 'form field appearance',
+    where: "a form field's stored appearance, which a reader may show or print",
+    fix: 'Clear the form field and delete any hidden fields, or flatten the form after checking what it shows, then save as a new file.',
+  },
+  alt: {
+    noun: 'tag text entry',
+    many: 'tag text entries',
+    where: 'the tags (alternate text, actual text or expansion text) that screen readers read aloud and copying uses',
+    fix: 'Edit or remove the text in the tags (in Acrobat: the Tags panel, or Reading order), then save as a new file.',
+  },
+  uri: {
+    noun: 'link address',
+    where: 'a link or bookmark, which any PDF reader shows when you point at it',
+    fix: 'Edit or remove the link, then save as a new file.',
+  },
+  label: {
+    noun: 'page label',
+    where: 'the page number box of any PDF reader',
+    fix: 'Change the page labels back to plain numbers (in Acrobat: Page thumbnails > Page labels), then save as a new file.',
+  },
+  dest: {
+    noun: 'named destination',
+    where: 'the list of named destinations, which some readers show and any PDF tool can read',
+    fix: 'Rename or remove the named destination (in Acrobat: the Destinations panel), then save as a new file.',
+  },
+};
+
+// PDFDocEncoding where it differs from Latin-1: 0x18..0x1f and 0x80..0xa0.
+const PDFDOC = {
+  0x18: 0x2d8, 0x19: 0x2c7, 0x1a: 0x2c6, 0x1b: 0x2d9, 0x1c: 0x2dd, 0x1d: 0x2db, 0x1e: 0x2da, 0x1f: 0x2dc,
+  0x80: 0x2022, 0x81: 0x2020, 0x82: 0x2021, 0x83: 0x2026, 0x84: 0x2014, 0x85: 0x2013, 0x86: 0x192, 0x87: 0x2044,
+  0x88: 0x2039, 0x89: 0x203a, 0x8a: 0x2212, 0x8b: 0x2030, 0x8c: 0x201e, 0x8d: 0x201c, 0x8e: 0x201d, 0x8f: 0x2018,
+  0x90: 0x2019, 0x91: 0x201a, 0x92: 0x2122, 0x93: 0xfb01, 0x94: 0xfb02, 0x95: 0x141, 0x96: 0x152, 0x97: 0x160,
+  0x98: 0x178, 0x99: 0x17d, 0x9a: 0x131, 0x9b: 0x142, 0x9c: 0x153, 0x9d: 0x161, 0x9e: 0x17e, 0x9f: 0xfffd, 0xa0: 0x20ac,
+};
+
+// A PDF text string (its raw bytes as a Latin-1 string) as Unicode: UTF-16BE
+// after a FE FF mark (language escapes dropped), UTF-8 after EF BB BF, and
+// PDFDocEncoding otherwise.
+export function decodeTextString(raw) {
+  if (raw.startsWith('\xfe\xff')) {
+    let s = '';
+    for (let i = 2; i + 1 < raw.length; i += 2) s += String.fromCharCode((raw.charCodeAt(i) << 8) | raw.charCodeAt(i + 1));
+    return s.replace(/\x1b[^\x1b]*\x1b/g, '');
+  }
+  if (raw.startsWith('\xef\xbb\xbf')) {
+    return new TextDecoder('utf-8').decode(Uint8Array.from(raw.slice(3), (c) => c.charCodeAt(0) & 0xff));
+  }
+  let s = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i) & 0xff;
+    s += String.fromCharCode(PDFDOC[c] ?? c);
+  }
+  return s;
+}
+
+const ESC = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' };
+// The string object starting at src[at], '(' or '<': its raw bytes as a
+// Latin-1 string and the offset just past it. null when there is no string
+// there or it never closes.
+export function readPdfString(src, at) {
+  if (src[at] === '<') {
+    if (src[at + 1] === '<') return null;
+    const end = src.indexOf('>', at);
+    if (end < 0) return null;
+    let hex = src.slice(at + 1, end).replace(/\s+/g, '');
+    if (/[^0-9a-f]/i.test(hex)) return null;
+    if (hex.length % 2) hex += '0';
+    let s = '';
+    for (let i = 0; i < hex.length; i += 2) s += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+    return { raw: s, end: end + 1 };
+  }
+  if (src[at] !== '(') return null;
+  let s = '';
+  for (let i = at + 1, depth = 1; i < src.length; i++) {
+    const c = src[i];
+    if (c === '\\') {
+      const d = src[++i];
+      if (d in ESC) s += ESC[d];
+      else if (d >= '0' && d <= '7') {
+        let oct = d;
+        while (oct.length < 3 && src[i + 1] >= '0' && src[i + 1] <= '7') oct += src[++i];
+        s += String.fromCharCode(parseInt(oct, 8) & 0xff);
+      } else if (d === '\r') {
+        if (src[i + 1] === '\n') i++;
+      } else if (d !== '\n' && d !== undefined) s += d;
+    } else if (c === '(') {
+      depth++;
+      s += c;
+    } else if (c === ')') {
+      if (--depth === 0) return { raw: s, end: i + 1 };
+      s += c;
+    } else s += c;
+  }
+  return null;
+}
+
+// Tag text in a stretch of PDF syntax: every /Alt, /ActualText or /E whose
+// value is a string.
+const TAG_KEY = /\/(?:Alt|ActualText|E)(?![\w#.+-])\s*(?=[(<])/g;
+function tagStrings(text) {
+  const out = [];
+  if (!/\/(?:Alt|ActualText|E)\b/.test(text)) return out;
+  for (const m of text.matchAll(TAG_KEY)) {
+    const s = readPdfString(text, m.index + m[0].length);
+    if (s) out.push(decodeTextString(s.raw));
+  }
+  return out;
+}
+
+// Every object in the file, read straight from the bytes: number -> its
+// dict text (stream data left out) and, for a stream, its offset. The last
+// copy of a number wins, as in the newest revision. Objects inside object
+// streams are read too. This needs no cross-reference data, so a damaged
+// file is read as far as it goes.
+async function rawObjects(src, bytes) {
+  const objs = new Map();
+  const heads = /(?<![\d.])(\d+)\s+(\d+)\s+obj\b/g;
+  const stms = [];
+  for (let m; (m = heads.exec(src)); ) {
+    const start = m.index + m[0].length;
+    const end = src.indexOf('endobj', start);
+    if (end < 0) break;
+    let body = src.slice(start, end);
+    const kw = /\bstream\r?\n/.exec(body);
+    if (kw) body = body.slice(0, kw.index);
+    objs.set(+m[1], { body, stream: kw ? m.index : null, at: m.index });
+    if (kw && /\/Type\s*\/ObjStm\b/.test(body)) stms.push({ num: +m[1], at: m.index });
+    heads.lastIndex = end + 6;
+  }
+  const ctx = { src, bytes, stms: new Map() };
+  for (const { num, at } of stms) {
+    const list = await objectStream(ctx, num, { offset: at }).catch(() => null);
+    for (const o of list || []) {
+      const had = objs.get(o.num);
+      if (!had || had.at < at) objs.set(o.num, { body: o.body, stream: null, at });
+    }
+  }
+  return objs;
+}
+
+// Text a content stream shows (Tj, TJ, ' and "), with its bytes read as
+// single-byte text. The pieces of one TJ array are joined without a space.
+function shownStrings(data) {
+  const out = [];
+  let arr = null;
+  for (let i = 0; i < data.length; i++) {
+    const c = data[i];
+    if (c === '%') {
+      while (i < data.length && data[i] !== '\n' && data[i] !== '\r') i++;
+    } else if (c === '(' || (c === '<' && data[i + 1] !== '<')) {
+      const s = readPdfString(data, i);
+      if (!s) break;
+      const t = decodeTextString(s.raw);
+      if (arr) arr.push(t);
+      else out.push(t);
+      i = s.end - 1;
+    } else if (c === '<') i++;
+    else if (c === '[') arr = [];
+    else if (c === ']' && arr) {
+      out.push(arr.join(''));
+      arr = null;
+    }
+  }
+  return out;
+}
+
+// Tag text from the raw objects (structure elements, marked-content
+// property lists) and from the marked-content dicts written inline in each
+// page's content streams, plus the stored appearance text of hidden form
+// fields (pdf.js does not draw those). The page is known from a structure
+// element's /Pg, from the content stream the dict sits in, or from the
+// field's page.
+async function rawText(src, bytes, pages, widgets, add) {
+  const objs = await rawObjects(src, bytes);
+  const stream = async (num) => {
+    const o = objs.get(num);
+    if (o?.stream == null) return null;
+    const s = await readStream(src, bytes, o.stream, num).catch(() => null);
+    return s ? latin1(s.data) : null;
+  };
+  for (const w of widgets) {
+    const body = objs.get(w.num)?.body;
+    const ap = body && /\/AP\s*<<[^>]*?\/N\s+(\d+)\s+\d+\s+R/.exec(body);
+    const data = ap && (await stream(+ap[1]));
+    if (!data) continue;
+    const drawn = clean(shownStrings(data).join(' '));
+    if (drawn && !w.vals.includes(drawn)) add('appearance', w.page, drawn, w.rect);
+  }
+  const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
+  for (const { body } of objs.values()) {
+    const found = tagStrings(body);
+    if (!found.length) continue;
+    const pg = /\/Pg\s+(\d+)\s+\d+\s+R/.exec(body);
+    for (const t of found) if (!add('alt', pg ? pageOf.get(+pg[1]) ?? null : null, t)) return;
+  }
+  for (const p of pages) {
+    const body = p.ref && objs.get(p.ref.num)?.body;
+    const c = body && /\/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(body);
+    if (!c) continue;
+    for (const r of c[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
+      const data = await stream(+r[1]);
+      if (data) for (const t of tagStrings(data)) if (!add('alt', p.n, t)) return;
+    }
+  }
+}
+
+// Named destinations made up by the writing tool (Word's _Toc and _Ref
+// bookmarks, LaTeX's page.3 and section.2.1) say nothing.
+const MADE_NAME = /^(?:_(?:Toc|Ref|Hlk|GoBack|bookmark)\w*|(?:page|section|subsection|subsubsection|chapter|part|paragraph|subparagraph|table|figure|equation|item|lstlisting|lstnumber|hfootnote|footnote|appendix|theorem|lemma|definition|ams|enumi+|doc-start|g|m|p|r|link|dest|toc|anchor|bm)?[.\d_-]*)$/i;
+
+// The part of a link address that can name someone: all of a mailto
+// address, and the path, query and fragment of a web address. Scheme and
+// host name ("https://example.com") are left out, since most links point at
+// a public site.
+const linkWords = (u) => {
+  const m = /^[a-z][\w+.-]*:\/\/[^/?#]*(.*)$/i.exec(u);
+  return m ? m[1] : u.replace(/^mailto:/i, '');
+};
+// Text folded for comparing: NFKC (ligatures, Kangxi radicals, Arabic
+// presentation forms and full-width letters become their plain letters),
+// Persian letter forms folded to the Arabic ones, and case folded.
+const PERSIAN = { '\u06cc': '\u064a', '\u06a9': '\u0643', '\u06be': '\u0647', '\u0649': '\u064a' };
+const fold = (s) => s.normalize('NFKC').replace(/[\u06cc\u06a9\u06be\u0649]/g, (c) => PERSIAN[c]).toLowerCase().normalize('NFKC');
+// The same with everything but letters, marks and digits removed, so words
+// split across text runs, hyphenated across lines or written without
+// spaces (Chinese, Japanese, Thai) can be found inside it.
+const squash = (s) => fold(s).replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+// Words of a text that can say something, folded. Latin words follow
+// wordsIn (three letters with a vowel, or four digits). A word in another
+// script counts from two letters on, since a name in Chinese is often two.
+const LATIN_ONLY = /^[\p{Script=Latin}\p{M}\p{N}'’-]+$/u;
+const keysOf = (s) => {
+  const out = [];
+  for (const w of fold(s).split(/[^\p{L}\p{M}\p{N}'’-]+/u)) {
+    const t = w.replace(/^['’-]+|['’-]+$/g, '');
+    if (!t) continue;
+    if (LATIN_ONLY.test(t) ? wordsIn(t).length : [...t.replace(/[\p{N}\p{M}'’-]/gu, '')].length >= 2) out.push(t);
+  }
+  return out;
+};
+const countInto = (map, s) => {
+  for (const k of keysOf(s)) map.set(k, (map.get(k) || 0) + 1);
+};
+// Tag text that only spells out one glyph: a Latin ligature ("ffi", "st"),
+// a single character, or a cluster of at most three letters joined by marks,
+// such as a Devanagari conjunct ("र्तों") whose letters the page draws in
+// visual order.
+const GLYPH_TEXT = /^(?:ff|fi|fl|ffi|ffl|ft|st|ct|ij|ae|oe|.)$/iu;
+const glyphText = (t) => GLYPH_TEXT.test(t) || (/\p{M}/u.test(t) && t.replace(/[^\p{L}]/gu, '').length <= 3 && !/\s/.test(t));
+const HIDDEN_ANNOT = 0x2 | 0x20; // Hidden, NoView
+
+async function checkOutside(doc, pages, input, byChecks, out) {
+  // Words a reader sees: the page content and the appearances of
+  // annotations that are not hidden. Text under boxes is in here too; it is
+  // told apart below by how often it occurs.
+  const visible = new Map();
+  const shownParts = [];
+  for (const p of pages) {
+    const shown = new Set(p.annotations.filter((a) => !((a.annotationFlags || 0) & HIDDEN_ANNOT)).map((a) => a.id));
+    const parts = [];
+    for (const r of p.runs) {
+      if (r.ocHidden || r.mode % 4 === 3) continue;
+      if (r.annot != null && !shown.has(r.annot)) continue;
+      parts.push(r.str);
+    }
+    countInto(visible, parts.join(' '));
+    shownParts.push(squash(parts.join('')));
+  }
+  const shownText = shownParts.join('\n');
+  const isShown = (k) => visible.has(k) || shownText.includes(squash(k));
+  // Words found hidden under a box or redaction mark (leaks only), counted
+  // as often as they were recovered. A word shown more often than it was
+  // recovered also appears in the open, so it gives nothing away.
+  const hidden = new Map();
+  for (const f of [...byChecks['under-box'], ...byChecks.unapplied]) {
+    if (f.severity === 'leak' && typeof f.recovered === 'string') countInto(hidden, f.recovered);
+  }
+  const secret = new Set([...hidden].filter(([k, n]) => (visible.get(k) || 0) <= n).map(([k]) => k));
+  // Comment and field text already reported as under a box.
+  const reported = new Set(
+    byChecks['under-box'].filter((f) => /^(?:Form field|Comment) text under/.test(f.title)).map((f) => `${f.page}\0${f.recovered}`),
+  );
+
+  let items = [];
+  const seen = new Set();
+  let looked = 0;
+  // page is a number, null, or a function that finds it (only called for
+  // the strings that are reported). Returns false once enough strings have
+  // been looked at.
+  const add = (source, page, value, rect = null) => {
+    if (looked >= OUTSIDE_SCAN) return false;
+    const text = typeof value === 'string' ? clean(value) : '';
+    if (!text) return true;
+    looked++;
+    const lazy = typeof page === 'function';
+    const key = `${source}\0${lazy ? '' : page}\0${text}`;
+    if (seen.has(key) || (!lazy && reported.has(`${page}\0${text}`))) return true;
+    seen.add(key);
+    if (source === 'alt' && glyphText(fold(text))) return true;
+    const keys = keysOf(source === 'uri' ? linkWords(text) : text);
+    if (!keys.length) return true;
+    const leak = [...new Set(keys.filter((k) => secret.has(k)))];
+    // Named destinations are anchors, mostly named by the tool after a
+    // heading or a hash (Doxygen's a00171_ga8f4d...), and no reader shows
+    // them as text: only a name that repeats a hidden word is reported.
+    if (!leak.length && source === 'dest') return true;
+    if (!leak.length && (keys.every(isShown) || shownText.includes(squash(text)))) return true;
+    items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, rect, leak, miss: keys.filter((k) => !isShown(k)) });
+    return true;
+  };
+  const pageIndex = async (dest) => {
+    try {
+      const d = typeof dest === 'string' ? await doc.getDestination(dest) : dest;
+      const ref = Array.isArray(d) ? d[0] : null;
+      if (Number.isInteger(ref)) return ref + 1;
+      if (ref && typeof ref === 'object') return (await doc.getPageIndex(ref)) + 1;
+    } catch {
+      // page unknown
+    }
+    return null;
+  };
+
+  // Annotations: comments, form fields (value, default value, appearance
+  // text) and link addresses. Redaction marks are left to Unapplied
+  // redactions, and a popup only repeats its parent's text.
+  const widgetIds = new Set();
+  const widgets = []; // hidden fields, whose appearance is read from the raw file
+  for (const p of pages) {
+    for (const a of p.annotations) {
+      const rect = a.rect ? round2(normRect(a.rect)) : null;
+      if (a.subtype === 'Widget') {
+        widgetIds.add(a.id);
+        if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') continue;
+        const vals = [a.fieldValue, a.defaultFieldValue].map((v) => (Array.isArray(v) ? v.join(' ') : v));
+        for (const v of vals) add('field', p.n, v, rect);
+        const drawn = clean(p.runs.filter((r) => r.annot === a.id).map((r) => r.str).join(' '));
+        const said = vals.filter((v) => typeof v === 'string').map(clean);
+        if (drawn && !said.includes(drawn)) add('appearance', p.n, drawn, rect);
+        const num = /^(\d+)R/.exec(a.id || '');
+        if (!drawn && num && (a.annotationFlags || 0) & HIDDEN_ANNOT) widgets.push({ num: +num[1], page: p.n, vals: said, rect });
+      } else if (a.subtype === 'Link') {
+        add('uri', p.n, a.unsafeUrl || a.url, rect);
+      } else if (a.subtype !== 'Redact' && a.subtype !== 'Popup') {
+        add('comment', p.n, a.contentsObj?.str, rect);
+        add('comment', p.n, a.richText?.str, rect);
+      }
+    }
+  }
+  // Form fields with no widget on any page.
+  try {
+    const fields = (await doc.getFieldObjects()) || {};
+    for (const list of Object.values(fields)) {
+      for (const f of list || []) {
+        if (widgetIds.has(f.id) || !['text', 'combobox', 'listbox'].includes(f.type)) continue;
+        const page = Number.isInteger(f.page) && f.page >= 0 ? f.page + 1 : null;
+        for (const v of [f.value, f.defaultValue]) add('field', page, Array.isArray(v) ? v.join(' ') : v);
+      }
+    }
+  } catch {
+    // no form
+  }
+  // Bookmarks: titles and web addresses.
+  try {
+    const stack = [...((await doc.getOutline()) || [])];
+    while (stack.length && looked < OUTSIDE_SCAN) {
+      const o = stack.shift();
+      const at = o.dest ? () => pageIndex(o.dest) : null;
+      add('outline', at, o.title);
+      add('uri', at, o.unsafeUrl || o.url);
+      if (Array.isArray(o.items)) stack.unshift(...o.items);
+    }
+  } catch {
+    // no outline
+  }
+  // Page labels. Plain numbers and roman numerals hold no words and are
+  // skipped by add().
+  try {
+    const labels = (await doc.getPageLabels()) || [];
+    labels.forEach((l, i) => add('label', i + 1, l));
+  } catch {
+    // no labels
+  }
+  // Named destinations, apart from names the writing tool made up.
+  try {
+    const dests = (await doc.getDestinations()) || {};
+    for (const [name, d] of dests instanceof Map ? dests : Object.entries(dests)) {
+      if (MADE_NAME.test(name)) continue;
+      if (!add('dest', () => pageIndex(d), name.replace(/[_.]+/g, ' '))) break;
+    }
+  } catch {
+    // no destinations
+  }
+  // Hidden fields' appearances and tag text, read from the raw file. Not
+  // in an encrypted file, whose strings are stored encrypted.
+  const src = latin1(input);
+  if (!/\/Encrypt\s*(?:\d+\s+\d+\s+R|<<)/.test(src)) await rawText(src, input, pages, widgets, add).catch(() => null);
+
+  // A heading drawn as a picture or as outlines has no text on the page,
+  // but a tagged file gives it alternate text, and the bookmark to it has
+  // the same words. A bookmark title and tag text on the same page that
+  // agree on every word the pages miss are taken for such a heading.
+  if (items.some((x) => x.source === 'alt' && !x.leak.length)) {
+    for (const it of items) {
+      if (it.source === 'outline' && it.find) {
+        it.page = await it.find();
+        it.find = null;
+      }
+    }
+    const wordsBy = (source) => {
+      const m = new Map();
+      for (const it of items) {
+        if (it.source !== source || it.page == null) continue;
+        if (!m.has(it.page)) m.set(it.page, new Set());
+        for (const k of it.miss) m.get(it.page).add(k);
+      }
+      return m;
+    };
+    const marks = wordsBy('outline'), tags = wordsBy('alt');
+    const heading = (it) => it.miss.every((k) => marks.get(it.page)?.has(k) && tags.get(it.page)?.has(k));
+    items = items.filter((it) => it.leak.length || (it.source !== 'outline' && it.source !== 'alt') || it.page == null || !heading(it));
+  }
+  if (!items.length) return;
+  // Leaks first, then in the order found; at most OUTSIDE_MAX.
+  items.sort((a, b) => (b.leak.length > 0) - (a.leak.length > 0));
+  const kept = items.slice(0, OUTSIDE_MAX);
+  const left = items.length - kept.length;
+  for (const it of kept) if (it.find) it.page = await it.find();
+  const cut = (s) => (s.length > OUTSIDE_LEN ? `${s.slice(0, OUTSIDE_LEN - 1)}…` : s);
+  const cap = (s) => s[0].toUpperCase() + s.slice(1);
+  const onPage = (n) => (n != null ? ` on page ${n}` : '');
+
+  for (const it of kept.filter((x) => x.leak.length)) {
+    const src = OUTSIDE_SOURCES[it.source];
+    const words = it.leak.slice(0, 3).map((w) => `"${w}"`).join(', ');
+    out.push({
+      check: 'outside',
+      severity: 'leak',
+      page: it.page ?? null,
+      rect: it.rect,
+      title: `${cap(src.noun)} repeats hidden text${onPage(it.page)}`,
+      detail: `This ${src.noun} holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that blackbar found hidden under a box or redaction mark. It is kept outside the page content, in ${src.where}, so the box does not hide it.`,
+      fix: src.fix,
+      recovered: cut(it.text),
+    });
+  }
+  const warns = kept.filter((x) => !x.leak.length);
+  for (const source of Object.keys(OUTSIDE_SOURCES)) {
+    const list = warns.filter((x) => x.source === source);
+    if (!list.length) continue;
+    const src = OUTSIDE_SOURCES[source];
+    const pageSet = new Set(list.map((x) => x.page));
+    const one = pageSet.size === 1 ? list[0].page : null;
+    const single = list.length === 1;
+    const rect = list[0].rect && list.every((x) => String(x.rect) === String(list[0].rect)) ? list[0].rect : null;
+    out.push({
+      check: 'outside',
+      severity: 'warn',
+      page: one,
+      rect: one != null ? rect : null,
+      title: `${cap(single ? src.noun : plural(list.length, src.noun, src.many))}${onPage(one)} with words not printed on any page`,
+      detail: `The file keeps ${single ? 'this text' : 'these texts'} outside the page content, in ${src.where}. ${single ? 'It holds' : 'They hold'} words that no page shows, so read ${single ? 'it' : 'them'} and make sure nothing names what you redacted.`,
+      fix: src.fix,
+      recovered: list.map((x) => (x.page != null && one == null ? `p. ${x.page}: ${cut(x.text)}` : cut(x.text))).join('\n'),
+    });
+  }
+  if (left > 0) {
+    out.push({
+      check: 'outside',
+      severity: 'warn',
+      page: null,
+      rect: null,
+      title: `${plural(left, 'more text')} outside the page not listed`,
+      detail: `Only the first ${OUTSIDE_MAX} texts kept outside the page content are listed, so a huge form or bookmark tree does not flood the report. The rest hold words no page shows too.`,
+      fix: "Use Acrobat's Remove hidden information, or remove the bookmarks, comments and form data, then save as a new file and check it again.",
+      recovered: '',
+    });
+  }
+}
+
 // ---------------------------------------------------------------- main
 
 export async function audit(bytes, { pdfjs, onProgress } = {}) {
@@ -2988,6 +3501,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     }
     const info = await checkMetadata(doc, by.metadata);
     await checkAttachments(doc, pages, by.attachments);
+    await checkOutside(doc, pages, input, by, by.outside);
     const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalWords);
     tick();
 

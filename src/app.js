@@ -13,13 +13,14 @@ if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
 }
 
 /** Fixed check order (matches the engine contract). */
-export const CHECK_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths'];
+export const CHECK_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'outside', 'metadata', 'attachments', 'widths'];
 
 const CHECK_INFO = {
   'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box.' },
   unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied.' },
   revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction.' },
   hidden: { name: 'Hidden text', about: 'White, tiny, clipped, off-page or hidden-layer text.' },
+  outside: { name: 'Text outside the page', about: 'Bookmarks, comments, form fields, tags, links, page labels and named destinations that hold words no page shows.' },
   metadata: { name: 'Metadata', about: 'Author, title, comments and other document properties.' },
   attachments: { name: 'Attachments', about: 'Files embedded inside the PDF.' },
   widths: { name: 'Box widths', about: 'How many characters each box could hide. It never guesses words.' },
@@ -55,7 +56,7 @@ export const VERDICT_TEXT = {
   leakScan: "The scan's text layer (the searchable text a scanner adds) still holds words under a black bar, so anyone can copy them out; click the finding below to see where and what, then fix the source file and check again.",
   warn: 'No leak was found, but blackbar can\'t judge some spots on its own; open each warning below to see what it found and why, and decide for yourself before you publish.',
   warnScan: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the black bars, but it is still in the file, so read the warning below before you publish.",
-  pass: "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
+  pass: "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, text outside the page, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
 };
 
 const isScanLeak = (f) => /black bar in a scanned page/i.test(f.title || '');

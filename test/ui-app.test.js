@@ -35,14 +35,14 @@ test('warnings only and clean verdicts never say safe', opts, () => {
   for (const v of [w, c]) assert.ok(!/\bsafe\b/i.test(v.line + v.sub));
 });
 
-test('checks always come out as all seven, in contract order', opts, () => {
+test('checks always come out as all eight, in contract order', opts, () => {
   const out = app.orderedChecks({ checks: [
     { id: 'widths', name: 'Box widths', status: 'warn', count: 2 },
     { id: 'under-box', name: 'Text under boxes', status: 'leak', count: 1 },
   ] });
   assert.deepEqual(out.map((c) => c.id), app.CHECK_ORDER);
   assert.equal(out[0].status, 'leak');
-  assert.equal(out[6].count, 2);
+  assert.equal(out[7].count, 2);
   assert.equal(out[3].status, 'na');
 });
 

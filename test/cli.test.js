@@ -59,8 +59,8 @@ test('--json prints one report per file with file name and sha256', async () => 
   assert.equal(cf.file, 'examples/case-file.pdf');
   assert.equal(cf.sha256, createHash('sha256').update(readFileSync(ex('case-file.pdf'))).digest('hex'));
   assert.equal(cf.pageCount, 3);
-  assert.equal(cf.checks.length, 7);
-  assert.deepEqual(cf.checks.map((c) => c.id), ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths']);
+  assert.equal(cf.checks.length, 8);
+  assert.deepEqual(cf.checks.map((c) => c.id), ['under-box', 'unapplied', 'revisions', 'hidden', 'outside', 'metadata', 'attachments', 'widths']);
   assert.ok(cf.findings.length > 0);
   for (const f of cf.findings) {
     assert.ok(['leak', 'warn'].includes(f.severity));

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
 const cli = join(root, 'bin', 'blackbar.mjs');
 const ex = (name) => join(root, 'examples', name);
-const IDS = ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths'];
+const IDS = ['under-box', 'unapplied', 'revisions', 'hidden', 'outside', 'metadata', 'attachments', 'widths'];
 
 function run(args, env = {}) {
   return new Promise((resolve, reject) => {

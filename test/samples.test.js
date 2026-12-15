@@ -12,18 +12,18 @@ const of = (r, id) => r.findings.filter((f) => f.check === id);
 import * as S from '../scripts/make-samples.mjs';
 
 const P = 'pass', L = 'leak', W = 'warn', N = 'na';
-const ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'metadata', 'attachments', 'widths'];
+const ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'outside', 'metadata', 'attachments', 'widths'];
 const EXPECTED = {
-  'good.pdf':          [P, P, P, P, P, P, W],
-  'box-over-text.pdf': [L, P, P, P, P, P, N],
-  'unapplied.pdf':     [P, L, P, P, P, P, N],
-  'old-revision.pdf':  [P, P, L, P, P, P, W],
-  'hidden.pdf':        [P, P, P, L, P, P, N],
-  'metadata.pdf':      [P, P, P, P, W, P, W],
-  'attachment.pdf':    [P, P, P, P, P, W, W],
-  'case-file.pdf':     [L, L, L, L, W, W, W],
-  'image-over-text.pdf': [L, P, P, P, P, P, N],
-  'scanned.pdf':       [L, P, P, P, P, P, N],
+  'good.pdf':          [P, P, P, P, P, P, P, W],
+  'box-over-text.pdf': [L, P, P, P, P, P, P, N],
+  'unapplied.pdf':     [P, L, P, P, P, P, P, N],
+  'old-revision.pdf':  [P, P, L, P, P, P, P, W],
+  'hidden.pdf':        [P, P, P, L, P, P, P, N],
+  'metadata.pdf':      [P, P, P, P, P, W, P, W],
+  'attachment.pdf':    [P, P, P, P, P, P, W, W],
+  'case-file.pdf':     [L, L, L, L, P, W, W, W],
+  'image-over-text.pdf': [L, P, P, P, P, P, P, N],
+  'scanned.pdf':       [L, P, P, P, P, P, P, N],
 };
 
 for (const [name, want] of Object.entries(EXPECTED)) {

@@ -70,6 +70,7 @@ const RULES = [
   ['unapplied', 'Unapplied redactions', 'A redaction mark or a covering annotation was placed over text but never applied.', 'error'],
   ['revisions', 'Earlier versions', 'An earlier saved version inside the file still has text the final version removed.', 'error'],
   ['hidden', 'Hidden text', 'White, invisible, tiny, off-page, clipped-out or switched-off text is still in the file.', 'error'],
+  ['outside', 'Text outside the page', 'A bookmark, comment, form field, tag, link, page label or named destination holds words no page shows, or words hidden under a box.', 'warning'],
   ['metadata', 'Metadata', 'Document properties or XMP metadata name a person or describe the document.', 'warning'],
   ['attachments', 'Attachments', 'Files are embedded in the PDF or pinned to a page.', 'warning'],
   ['widths', 'Box widths', 'A redaction box is sized to its hidden word, so its width tells how many characters it hides.', 'warning'],
