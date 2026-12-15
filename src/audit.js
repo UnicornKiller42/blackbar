@@ -2686,7 +2686,7 @@ async function onlyAddsAnnotations(ctx, sections, cut) {
   return true;
 }
 
-async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords) {
+async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords, images = null) {
   let eofs = findEOFs(bytes);
   // Text after the last marker is ignored; the last marker is the current file.
   const last = eofs.length ? eofs[eofs.length - 1] : bytes.length;
@@ -2733,6 +2733,7 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords) {
     // inside an object, a page tree pointing at objects written later).
     // Collect its findings first and drop them all if any page fails.
     const found = [];
+    let imageFound = [];
     try {
       for (let n = 1; n <= old.numPages; n++) {
         const oldWords = await pageWords(old, n);
@@ -2749,12 +2750,19 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords) {
         if (!removed.length) continue;
         found.push({ n, removed });
       }
+      if (images) imageFound = await compareVersionImages(pdfjs, images, old, earlier[r]).catch(() => []);
     } catch {
       continue;
     } finally {
       await closeDocument(old);
     }
     loaded++;
+    for (const f of imageFound) {
+      const key = `img|${f.severity}|${f.page}|${JSON.stringify(f.rects || null)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(f);
+    }
     for (const { n, removed } of found) {
       const recovered = removed.map((x) => x.w).join(' ');
       const key = `${n}|${recovered}`;
@@ -2772,12 +2780,291 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalWords) {
           ? `Earlier version of page ${n} still has removed text`
           : `Page ${n} was deleted but is still in an earlier version`,
         detail: `The file still contains an earlier saved version, and ${plural(removed.length, 'word')} on ${exists ? 'this page' : 'that page'} are not in the current version. PDF editors often add changes to the end of the file instead of rewriting it, so anyone can cut the file back to the earlier version and read them.`,
-        fix: "Save a clean copy: use Save As to a new file (not Save), or Acrobat's Remove hidden information, then check the new file.",
+        fix: REVISION_FIX,
         recovered,
       });
     }
   }
+  if (images?.skipped.size) {
+    out.push({
+      check: 'revisions',
+      severity: 'warn',
+      page: null,
+      rect: null,
+      title: `Changed images on ${plural(images.skipped.size, 'more page')} not compared with earlier versions`,
+      detail: `Only the first ${REVIMG_PAIRS} images that changed between saved versions are compared, within a fixed amount of decoding work and time, so a long file stays quick to check. On the rest, an earlier version of an image may still show what black bars in the current version cover.`,
+      fix: REVISION_FIX,
+    });
+  }
   return 1 + loaded;
+}
+
+// ---- images changed between versions
+//
+// A scan redacted by painting black bars into its image and saved
+// incrementally keeps the unredacted image in the earlier version, and with
+// no text layer the word comparison above sees nothing. For each earlier
+// version, image streams written after its end are hashed and looked up
+// among the images it already had: a save that rewrote an image with the
+// same bytes (or wrote nothing new) costs no decoding. Pages of the current
+// version that draw a changed image are then compared with the same page of
+// the earlier version: images are paired by placement (same page, boxes in
+// common over REVIMG_OVERLAP of the larger), black and grey bars are found
+// in the current image with the scan bar detector, and a bar where the
+// earlier image is clearly lighter and holds marks is a leak. A changed
+// image with no such bar raises nothing, since images are recompressed or
+// edited for many other reasons.
+
+const REVIMG_PAIRS = 40; // image pairs decoded and compared per file
+const REVIMG_PIXELS = 250e6; // pixels decoded per file for this comparison
+const REVIMG_MS = 20000; // time spent on it per file
+const REVIMG_OVERLAP = 0.8; // least share of the larger box two paired images share
+const REVIMG_SIDE = 512; // longest side both images are compared at
+const REVIMG_INSET = 0.15; // share of a bar left out on each side (edges blur)
+const REVIMG_FORMS = 4; // form XObjects followed inside each other
+const REVISION_FIX = "Save a clean copy: use Save As to a new file (not Save), or Acrobat's Remove hidden information, then check the new file.";
+
+// FNV-1a of some bytes, with their length.
+function hashBytes(u8) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < u8.length; i++) h = Math.imul(h ^ u8[i], 0x01000193);
+  return `${u8.length}:${h >>> 0}`;
+}
+
+// Every image stream in the file, all copies: { num, at, data } (data still
+// encoded). Images cannot sit in object streams, so the bytes are enough.
+function imageStreams(src, bytes) {
+  const list = [];
+  const heads = /(?<![\d.])(\d+)\s+(\d+)\s+obj\b/g;
+  for (let m; (m = heads.exec(src)); ) {
+    const start = m.index + m[0].length;
+    const kw = /\bstream\r?\n|endobj/.exec(src.slice(start, start + 4096));
+    if (!kw || kw[0] === 'endobj' || !/\/Subtype\s*\/Image\b/.test(src.slice(start, start + kw.index))) continue;
+    const s = streamBytes(src, bytes, m.index, +m[1]);
+    if (!s) continue;
+    list.push({ num: +m[1], at: m.index, data: s.data });
+    heads.lastIndex = s.data.byteOffset - bytes.byteOffset + s.data.length;
+  }
+  return list;
+}
+
+// Whether a page of the current version draws one of the image objects in
+// `changed`, through its resources (inherited from the page tree) and the
+// form XObjects they hold. null when its resources can't be read.
+function drawsChanged(objs, ref, changed) {
+  let node = objDict(objs, ref.num);
+  let res;
+  for (let depth = 0; node instanceof Map && depth < 32; depth++) {
+    res = entry(objs, node, 'Resources');
+    if (res !== undefined) break;
+    node = entry(objs, node, 'Parent');
+  }
+  if (!(res instanceof Map)) return null;
+  const seenForms = new Set();
+  const walk = (r, depth) => {
+    const xo = entry(objs, r, 'XObject');
+    if (!(xo instanceof Map)) return false;
+    for (const v of xo.values()) {
+      if (v?.ref != null && changed.has(v.ref)) return true;
+      if (depth >= REVIMG_FORMS || v?.ref == null || seenForms.has(v.ref)) continue;
+      seenForms.add(v.ref);
+      const d = deref(objs, v);
+      if (d instanceof Map && nameOf(entry(objs, d, 'Subtype')) === 'Form') {
+        const fr = entry(objs, d, 'Resources');
+        if (fr instanceof Map && walk(fr, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(res, 0);
+}
+
+// Luminance of an image at most `side` cells on its longest side, each the
+// mean of the pixels sampled in it: { w, h, lum }. null if unreadable.
+function shrinkImage(img, side) {
+  const lum = lumReader(img);
+  if (!lum) return null;
+  const { width: w, height: h } = img;
+  const s = Math.max(1, Math.ceil(Math.max(w, h) / side));
+  const gw = Math.ceil(w / s), gh = Math.ceil(h / s);
+  const step = Math.max(1, Math.floor(s / 3));
+  const out = new Float32Array(gw * gh);
+  for (let cy = 0; cy < gh; cy++) {
+    for (let cx = 0; cx < gw; cx++) {
+      let sum = 0, cnt = 0;
+      for (let y = cy * s; y < Math.min(h, (cy + 1) * s); y += step) {
+        for (let x = cx * s; x < Math.min(w, (cx + 1) * s); x += step) sum += lum(x, y), cnt++;
+      }
+      out[cy * gw + cx] = cnt ? sum / cnt : 1;
+    }
+  }
+  return { w: gw, h: gh, lum: out };
+}
+
+// Cells of a shrunk image g (placed by m, its unit square on the page) that
+// lie inside page box b, less REVIMG_INSET on each side.
+function cellsIn(g, m, b) {
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (!det) return [];
+  const us = [], vs = [];
+  for (const [x, y] of [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]]) {
+    const dx = x - m[4], dy = y - m[5];
+    us.push((m[3] * dx - m[2] * dy) / det);
+    vs.push((m[0] * dy - m[1] * dx) / det);
+  }
+  let i0 = Math.min(...us) * g.w, i1 = Math.max(...us) * g.w;
+  let j0 = (1 - Math.max(...vs)) * g.h, j1 = (1 - Math.min(...vs)) * g.h;
+  const ix = (i1 - i0) * REVIMG_INSET, iy = (j1 - j0) * REVIMG_INSET;
+  i0 = Math.max(0, Math.floor(i0 + ix)), i1 = Math.min(g.w, Math.ceil(i1 - ix));
+  j0 = Math.max(0, Math.floor(j0 + iy)), j1 = Math.min(g.h, Math.ceil(j1 - iy));
+  const out = [];
+  for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) out.push(g.lum[j * g.w + i]);
+  return out;
+}
+
+// Whether the earlier image shows something where the current one has a
+// bar: most of the area clearly lighter than the bar (THUMB_LIGHT,
+// THUMB_SHOWS), with a spread of tones that makes it marks, not paper
+// (THUMB_RANGE between the 5th and 95th percentile).
+function barShowsBefore(fi, oi, bar) {
+  const now = cellsIn(fi.grid, fi.ctm, bar);
+  const was = cellsIn(oi.grid, oi.ctm, bar);
+  if (now.length < THUMB_MIN_PX || was.length < THUMB_MIN_PX) return false;
+  const tone = now.reduce((a, b) => a + b, 0) / now.length;
+  const lighter = was.filter((v) => v > tone + THUMB_LIGHT).length;
+  if (lighter < THUMB_SHOWS * was.length) return false;
+  was.sort((a, b) => a - b);
+  return was[Math.floor(0.95 * (was.length - 1))] - was[Math.floor(0.05 * (was.length - 1))] >= THUMB_RANGE;
+}
+
+// The single image placements a page draws, outside annotations and hidden
+// layers.
+const placedImages = (model) => model.images.filter((im) => im.cover && !im.annot && !im.ocHidden && im.ctm);
+const placementShared = (a, b) => area(intersect(a, b)) / Math.max(area(a), area(b), 1e-9);
+
+// Read an image's pixels for the comparison, within the budget: its shrunk
+// luminance, or null if it can't be decoded.
+async function shrunkPixels(page, im, ctx) {
+  let img;
+  try {
+    img = await imagePixels(page, im);
+  } catch {
+    img = null;
+  }
+  if (!img?.width || !img?.height) return null;
+  ctx.pixels += img.width * img.height;
+  try {
+    return { grid: shrinkImage(img, REVIMG_SIDE), img };
+  } catch {
+    return null;
+  }
+}
+
+// The current version's images on page n, each with its shrunk pixels and
+// the bars found in it; read once and kept for all earlier versions.
+async function currentImages(pdfjs, ctx, n) {
+  if (ctx.current.has(n)) return ctx.current.get(n);
+  const list = [];
+  const page = await ctx.doc.getPage(n);
+  try {
+    const ops = await page.getOperatorList({ annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1 });
+    const model = walkOperatorList(ops, { OPS: pdfjs.OPS, page, ocConfig: ctx.ocConfig });
+    for (const im of placedImages(model)) {
+      const px = await shrunkPixels(page, im, ctx);
+      let bars = [];
+      if (px?.grid) {
+        try {
+          bars = scanOf(px.img, im, page.view, { runs: [], glyphs: [] }, true)?.bars || [];
+        } catch {
+          bars = [];
+        }
+      }
+      list.push({ box: im.box, ctm: im.ctm, grid: px?.grid || null, bars });
+    }
+  } finally {
+    try {
+      page.cleanup();
+    } catch {
+      // nothing to free
+    }
+  }
+  ctx.current.set(n, list);
+  return list;
+}
+
+// Compare the images of earlier version `old` (the file cut at `cut`) with
+// the current version. Returns findings for the revisions check.
+async function compareVersionImages(pdfjs, ctx, old, cut) {
+  ctx.streams ??= imageStreams(ctx.raw.src(), ctx.raw.bytes);
+  const after = ctx.streams.filter((x) => x.at >= cut);
+  if (!after.length) return [];
+  const lengths = new Set(after.map((x) => x.data.length));
+  const had = new Set();
+  for (const x of ctx.streams) if (x.at < cut && lengths.has(x.data.length)) had.add((x.hash ??= hashBytes(x.data)));
+  const changed = new Set(after.filter((x) => !had.has((x.hash ??= hashBytes(x.data)))).map((x) => x.num));
+  if (!changed.size) return [];
+  const objs = await ctx.raw.objs();
+  const out = [];
+  for (const p of ctx.pages) {
+    if (p.n > old.numPages || !p.images.some((im) => im.cover && !im.annot)) continue;
+    const draws = p.ref ? drawsChanged(objs, p.ref, changed) : null;
+    if (draws === false) continue;
+    if (ctx.pairs >= REVIMG_PAIRS || ctx.pixels >= REVIMG_PIXELS || Date.now() - ctx.t0 >= REVIMG_MS) {
+      ctx.skipped.add(p.n);
+      continue;
+    }
+    const now = await currentImages(pdfjs, ctx, p.n);
+    if (!now.length) continue;
+    const page = await old.getPage(p.n);
+    try {
+      const ops = await page.getOperatorList({ annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1 });
+      const was = placedImages(walkOperatorList(ops, { OPS: pdfjs.OPS, page, ocConfig: null }));
+      const leaks = [];
+      let unread = false;
+      for (const fi of now) {
+        const oi = was.find((im) => placementShared(im.box, fi.box) >= REVIMG_OVERLAP);
+        if (!oi) continue;
+        ctx.pairs++;
+        const px = await shrunkPixels(page, oi, ctx);
+        const hasBars = fi.bars.length || (!fi.grid && p.images.some((im) => im.scan?.bars?.length));
+        if (!px?.grid || !fi.grid) {
+          if (hasBars) unread = true;
+          continue;
+        }
+        const o = { grid: px.grid, ctm: oi.ctm };
+        for (const bar of fi.bars) if (barShowsBefore(fi, o, bar)) leaks.push(round2(bar));
+      }
+      if (leaks.length) {
+        out.push({
+          check: 'revisions',
+          severity: 'leak',
+          page: p.n,
+          rect: round2(leaks.reduce((b, x) => union(b, x), null)),
+          rects: leaks,
+          title: `Earlier version of page ${p.n} has the image before the black bars`,
+          detail: `The file still contains an earlier saved version of this page. In it, an image on the page has lighter pixels with marks in them where the current version shows ${leaks.length === 1 ? 'a bar' : `${leaks.length} bars`}, like the words that were there before the bars went on. PDF editors often add changes to the end of the file instead of rewriting it, so anyone can cut the file back to the earlier version and take the image out.`,
+          fix: REVISION_FIX,
+        });
+      } else if (unread) {
+        out.push({
+          check: 'revisions',
+          severity: 'warn',
+          page: p.n,
+          rect: null,
+          title: `Earlier version of page ${p.n} has an image blackbar could not compare`,
+          detail: 'An image on this page changed after an earlier save, and the current page has black bars in it. blackbar could not decode the image in one of the two versions, so it could not tell whether the earlier one still shows what the bars cover.',
+          fix: REVISION_FIX,
+        });
+      }
+    } finally {
+      try {
+        page.cleanup();
+      } catch {
+        // nothing to free
+      }
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- check: metadata
@@ -4208,7 +4495,8 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       bytes: input,
     };
     await checkOutside(doc, pages, input, by, by.outside, rawFile);
-    const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalWords);
+    const imageCtx = { doc, pages, raw: rawFile, ocConfig, current: new Map(), skipped: new Set(), pairs: 0, pixels: 0, t0: Date.now() };
+    const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalWords, imageCtx);
     await checkThumbnails(pdfjs, pages, rawFile, by.revisions).catch(() => null);
     tick();
 
@@ -4229,7 +4517,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       pages: pages.map((p) => ({ n: p.n, width: p.width, height: p.height })),
       checks,
       findings,
-      stats: { ms: Math.round(t1 - t0), revisions, bytes: input.length },
+      stats: { ms: Math.round(t1 - t0), revisions, bytes: input.length, revisionImages: imageCtx.pairs },
     };
   } finally {
     await closeDocument(doc);

@@ -18,7 +18,7 @@ export const CHECK_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'ou
 const CHECK_INFO = {
   'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box.' },
   unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied.' },
-  revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, and page thumbnails drawn before it.' },
+  revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, with their words and images, and page thumbnails drawn before it.' },
   hidden: { name: 'Hidden text', about: 'White, tiny, clipped, off-page or hidden-layer text.' },
   outside: { name: 'Text outside the page', about: 'Bookmarks, comments, form fields, tags, links, page labels and named destinations that hold words no page shows.' },
   metadata: { name: 'Metadata', about: 'Author, title, comments and other document properties.' },
