@@ -806,13 +806,33 @@ async function loadPage(pdfjs, doc, n, ocConfig, docBands) {
   }
 }
 
+const ANNOT_WIDGET = 20; // pdf.js AnnotationType.WIDGET
+
 async function readPage(pdfjs, page, n, ocConfig, docBands) {
   const [x0, y0, x1, y1] = page.view;
   const opList = await page.getOperatorList({
     annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1,
   });
   const model = walkOperatorList(opList, { OPS: pdfjs.OPS, page, ocConfig, ...(docBands && { docBands }) });
-  const annotations = await page.getAnnotations().catch(() => []);
+  // All annotations, hidden ones included (Text outside the page reads
+  // those too). pdf.js leaves out of its display list only those it does
+  // not view: no valid quad points, or flagged invisible or no-view (form
+  // fields excepted). When none of them may be such, the full list is the
+  // display list, and the page's text is not read a second time for the
+  // links on it.
+  const all = await page.getAnnotations({ intent: 'any' }).catch(() => null);
+  const mayHide = (a) => a.quadPoints === null || (a.annotationType !== ANNOT_WIDGET && (a.annotationFlags || 0) & (0x1 | 0x20));
+  let annotations, unseenAnnots = null;
+  if (all && !all.some(mayHide)) {
+    annotations = all;
+    unseenAnnots = [];
+  } else {
+    annotations = await page.getAnnotations().catch(() => []);
+    if (all) {
+      const ids = new Set(annotations.map((a) => a.id));
+      unseenAnnots = all.filter((a) => !ids.has(a.id));
+    }
+  }
   const textAnnots = annotations.filter((a) => a.rect && annotText(a)?.text).map((a) => normRect(a.rect));
   // Read pixels only for images drawn after some text they overlap, over a
   // form field or comment that holds text, or the size of a page with text
@@ -845,7 +865,7 @@ async function readPage(pdfjs, page, n, ocConfig, docBands) {
     }
     im.inline = null;
   }
-  return { n, ref: page.ref, rotate: (((page.rotate || 0) % 360) + 360) % 360, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
+  return { n, ref: page.ref, rotate: (((page.rotate || 0) % 360) + 360) % 360, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations, unseenAnnots };
 }
 
 // Images that make up a scan stored in pieces (two halves, or strips): two
@@ -1977,6 +1997,8 @@ const tinySize = (view) => 2 * Math.min(1, Math.min(view[2] - view[0], view[3] -
 // A trademark sign set in tiny type on a logo holds nothing to recover.
 const TRADEMARK = /^(?:TM|SM|MR|MD|MC|®|™|℠|©)$/;
 
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+
 function checkHidden(p, out, underGlyphs, neighbours = []) {
   // Paginating printers (AppKit's text system, for one) draw a whole block on
   // every page it touches and clip it to the page: the lines past the edge
@@ -2014,11 +2036,23 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     const ids = run.glyphs.filter((i) => !p.glyphs[i].space && !underGlyphs.has(i));
     const K = 4;
     let first = -1, last = -1;
+    const gs = ids.map((i) => p.glyphs[i]);
+    const letter = gs.map((g) => LETTER_OR_DIGIT.test(g.ch));
     for (let s = 0; s + K <= ids.length; s++) {
-      const w = ids.slice(s, s + K).map((i) => p.glyphs[i]);
-      if (w.some((g) => !(g.tw > 0)) || w.filter((g) => /[\p{L}\p{N}]/u.test(g.ch)).length < 3) continue;
-      const ink = w.reduce((t, g) => t + g.tw, 0);
-      const span = Math.max(...w.map((g) => g.tx + g.tw)) - Math.min(...w.map((g) => g.tx));
+      let ok = true, letters = 0, ink = 0, hi = -Infinity, lo = Infinity;
+      for (let k = s; k < s + K; k++) {
+        const g = gs[k];
+        if (!(g.tw > 0)) {
+          ok = false;
+          break;
+        }
+        if (letter[k]) letters++;
+        ink += g.tw;
+        hi = Math.max(hi, g.tx + g.tw);
+        lo = Math.min(lo, g.tx);
+      }
+      if (!ok || letters < 3) continue;
+      const span = hi - lo;
       if (span < 0.5 * ink || span * run.xs < 0.25 * run.size) {
         if (first < 0) first = ids[s];
         last = ids[s + K - 1];
@@ -3543,12 +3577,24 @@ const squash = (s) => fold(s).replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
 // wordsIn (three letters with a vowel, or four digits). A word in another
 // script counts from two letters on, since a name in Chinese is often two.
 const LATIN_ONLY = /^[\p{Script=Latin}\p{M}\p{N}'’-]+$/u;
+// What each token gives (its word, or null), kept across calls: page text
+// repeats most of its words.
+const tokenKeys = new Map();
+const tokenKey = (w) => {
+  let k = tokenKeys.get(w);
+  if (k === undefined) {
+    const t = w.replace(/^['’-]+|['’-]+$/g, '');
+    k = t && (LATIN_ONLY.test(t) ? wordsIn(t).length : [...t.replace(/[\p{N}\p{M}'’-]/gu, '')].length >= 2) ? t : null;
+    if (tokenKeys.size >= 100000) tokenKeys.clear();
+    tokenKeys.set(w, k);
+  }
+  return k;
+};
 const keysOf = (s) => {
   const out = [];
   for (const w of fold(s).split(/[^\p{L}\p{M}\p{N}'’-]+/u)) {
-    const t = w.replace(/^['’-]+|['’-]+$/g, '');
-    if (!t) continue;
-    if (LATIN_ONLY.test(t) ? wordsIn(t).length : [...t.replace(/[\p{N}\p{M}'’-]/gu, '')].length >= 2) out.push(t);
+    const t = tokenKey(w);
+    if (t) out.push(t);
   }
   return out;
 };
@@ -3643,12 +3689,15 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   for (const p of pages) {
     // pdf.js leaves out comments and links flagged hidden (other than form
     // fields), but their text is still in the file, so ask for those too.
-    let unseen = [];
-    try {
-      const ids = new Set(p.annotations.map((a) => a.id));
-      unseen = (await (await doc.getPage(p.n)).getAnnotations({ intent: 'any' })).filter((a) => !ids.has(a.id));
-    } catch {
-      // keep the annotations pdf.js gave
+    // readPage asked for them; ask again only if that failed.
+    let unseen = p.unseenAnnots || [];
+    if (!p.unseenAnnots) {
+      try {
+        const ids = new Set(p.annotations.map((a) => a.id));
+        unseen = (await (await doc.getPage(p.n)).getAnnotations({ intent: 'any' })).filter((a) => !ids.has(a.id));
+      } catch {
+        // keep the annotations pdf.js gave
+      }
     }
     for (const a of [...p.annotations, ...unseen]) {
       const rect = a.rect ? round2(normRect(a.rect)) : null;
@@ -4310,6 +4359,13 @@ const THUMB_FIX =
   'Save a copy without page thumbnails: in Acrobat, use File > Save as Other > Optimized PDF and discard embedded page thumbnails, or print to a new PDF. Then check the new file.';
 
 async function checkThumbnails(pdfjs, pages, raw, out) {
+  if (!pages.some((p) => p.ref && p.runs.some((r) => clean(r.str)))) return;
+  const src = raw.src();
+  // Strings and streams of an encrypted file are stored encrypted.
+  if (encrypted(src) || !/\/Thumb\b|\/ObjStm\b/.test(src)) return;
+  // No object names a thumbnail (object streams read too): nothing to compare.
+  const objs = await raw.objs();
+  if (!/\/Thumb\b/.test(src) && ![...objs.values()].some((o) => o.body.includes('/Thumb'))) return;
   const withCovers = [];
   for (const p of pages) {
     // Redaction boxes sit on pages with text (a scan's OCR layer counts);
@@ -4319,10 +4375,6 @@ async function checkThumbnails(pdfjs, pages, raw, out) {
     if (items.some((it) => it.cover)) withCovers.push({ p, items });
   }
   if (!withCovers.length) return;
-  const src = raw.src();
-  // Strings and streams of an encrypted file are stored encrypted.
-  if (encrypted(src) || !/\/Thumb\b|\/ObjStm\b/.test(src)) return;
-  const objs = await raw.objs();
   const found = [];
   let skipped = 0;
   for (const { p, items } of withCovers) {
