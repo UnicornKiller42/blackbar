@@ -3127,15 +3127,100 @@ async function rawText(src, bytes, pages, widgets, add) {
     const pg = /\/Pg\s+(\d+)\s+\d+\s+R/.exec(body);
     for (const t of found) if (!add('alt', pg ? pageOf.get(+pg[1]) ?? null : null, t)) return;
   }
+  // Each form XObject is read once, for the first page that draws it.
+  const formsSeen = new Set();
+  let formsLeft = FORM_MAX;
+  // Tag text in the form XObjects a content stream draws (Do), and in the
+  // forms those draw in turn, up to FORM_DEPTH deep. A form with no
+  // /Resources of its own uses the resources of whatever drew it.
+  const forms = async (data, resources, page, depth) => {
+    if (depth >= FORM_DEPTH || !/\bDo\b/.test(data)) return true;
+    const xobjs = dictEntry(objs, resources, 'XObject');
+    if (!xobjs) return true;
+    const refs = new Map();
+    for (const m of xobjs.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R\b/g)) refs.set(m[1], +m[2]);
+    for (const m of data.matchAll(/\/([^\s/<>[\]()]+)\s*Do\b/g)) {
+      const num = refs.get(m[1]);
+      if (num == null || formsSeen.has(num) || formsLeft <= 0) continue;
+      formsSeen.add(num);
+      const body = objs.get(num)?.body;
+      if (!body || !/\/Subtype\s*\/Form\b/.test(body)) continue;
+      formsLeft--;
+      const inner = await stream(num);
+      if (!inner) continue;
+      for (const t of tagStrings(inner)) if (!add('alt', page, t)) return false;
+      const own = dictEntry(objs, body, 'Resources');
+      if (!(await forms(inner, own ?? resources, page, depth + 1))) return false;
+    }
+    return true;
+  };
   for (const p of pages) {
     const body = p.ref && objs.get(p.ref.num)?.body;
     const c = body && /\/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(body);
     if (!c) continue;
+    let all = '';
     for (const r of c[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
       const data = await stream(+r[1]);
-      if (data) for (const t of tagStrings(data)) if (!add('alt', p.n, t)) return;
+      if (!data) continue;
+      for (const t of tagStrings(data)) if (!add('alt', p.n, t)) return;
+      all += data + '\n';
+    }
+    if (!(await forms(all, pageResources(objs, body), p.n, 0))) return;
+  }
+}
+
+const FORM_DEPTH = 12; // form XObjects nested inside each other
+const FORM_MAX = 5000; // form XObjects read per document
+
+// The dict text of /Key in a dict's text, written inline or as a reference
+// to another object. null when there is none.
+function dictEntry(objs, text, key) {
+  if (!text) return null;
+  const m = new RegExp(`/${key}(?![\\w#.+-])\\s*`).exec(text);
+  if (!m) return null;
+  const at = m.index + m[0].length;
+  const ref = /^(\d+)\s+\d+\s+R\b/.exec(text.slice(at, at + 24));
+  if (ref) {
+    const body = objs.get(+ref[1])?.body;
+    const open = body?.indexOf('<<') ?? -1;
+    return open >= 0 ? balancedDict(body, open) : null;
+  }
+  return text.startsWith('<<', at) ? balancedDict(text, at) : null;
+}
+
+// The << ... >> starting at text[at], nested dicts and strings included.
+function balancedDict(text, at) {
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(') {
+      const s = readPdfString(text, i);
+      if (!s) return null;
+      i = s.end - 1;
+    } else if (c === '<' && text[i + 1] === '<') {
+      depth++;
+      i++;
+    } else if (c === '<') {
+      const end = text.indexOf('>', i);
+      if (end < 0) return null;
+      i = end;
+    } else if (c === '>' && text[i + 1] === '>') {
+      i++;
+      if (--depth === 0) return text.slice(at, i + 1);
     }
   }
+  return null;
+}
+
+// A page's resources, inherited from the page tree when the page has none.
+function pageResources(objs, body) {
+  for (let i = 0; body && i < 32; i++) {
+    const own = dictEntry(objs, body, 'Resources');
+    if (own) return own;
+    const parent = /\/Parent\s+(\d+)\s+\d+\s+R\b/.exec(body);
+    body = parent && objs.get(+parent[1])?.body;
+  }
+  return null;
 }
 
 // Named destinations made up by the writing tool (Word's _Toc and _Ref

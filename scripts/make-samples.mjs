@@ -397,6 +397,30 @@ export function caseFile() {
   return pdf.bytes(trailerFor(b));
 }
 
+// A case memo where the name is redacted properly on the page (the text
+// is gone, only the box is left), but the name is still in a bookmark title
+// and in a sticky-note comment. Nothing on the page leaks, so the bookmark
+// and the comment are warnings under Text outside the page.
+export const OUTSIDE_NAME = 'Tamsin Hale';
+export function outsideText() {
+  const pdf = new Pdf();
+  const b = basics(pdf);
+  let c = text(72, 720, 16, 'Case memo 31-C');
+  const l1 = line(72, 680, 11, ['Statement taken from ', { secret: OUTSIDE_NAME }, ' on 9 April.'], 'remove');
+  c += l1.content;
+  c += text(72, 662, 11, 'The statement confirms the depot gate was open after 22:00.');
+  c += text(72, 644, 11, 'Interview notes are kept on the case file.');
+  const note = pdf.add(
+    `<< /Type /Annot /Subtype /Text /Rect [520 676 540 696] /Name /Comment /T (Reviewer) /Contents ${pdfString(`Check the dates with ${OUTSIDE_NAME} before release.`)} >>`,
+  );
+  const p = page(pdf, b, c, { annots: `/Annots [${note} 0 R] ` });
+  const outlines = pdf.reserve();
+  const item = pdf.add(`<< /Title ${pdfString(`Statement of ${OUTSIDE_NAME}`)} /Parent ${outlines} 0 R /Dest [${p.page} 0 R /XYZ 0 792 0] >>`);
+  pdf.set(outlines, `<< /Type /Outlines /First ${item} 0 R /Last ${item} 0 R /Count 1 >>`);
+  finish(pdf, b, [p.page], `/Outlines ${outlines} 0 R /PageMode /UseOutlines `);
+  return pdf.bytes(trailerFor(b));
+}
+
 // Encrypted with a password nobody knows (random /O and /U values): pdf.js
 // asks for a password. Used by tests only.
 export function encrypted() {
@@ -616,6 +640,7 @@ export const SAMPLES = {
   'case-file.pdf': caseFile,
   'image-over-text.pdf': imageOverText,
   'scanned.pdf': scanned,
+  'outside-text.pdf': outsideText,
 };
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

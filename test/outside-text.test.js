@@ -14,7 +14,7 @@ const BODY = text(72, 700, 12, 'Witness statement') + text(72, 680, 12, 'The wit
 
 // A document whose parts can refer to its pages: each option may be a
 // function of { pdf, pages } (the page object numbers).
-function build({ content = BODY, annots = [], catalog = '', fields = null, pageCount = 1, contents = null, fonts = '' } = {}) {
+function build({ content = BODY, annots = [], catalog = '', fields = null, pageCount = 1, contents = null, fonts = '', resources = '' } = {}) {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
   const pagesN = pdf.reserve();
@@ -22,11 +22,12 @@ function build({ content = BODY, annots = [], catalog = '', fields = null, pageC
   const ctx = { pdf, pages };
   const val = (x) => (typeof x === 'function' ? x(ctx) : x);
   const ids = annots.map((a) => pdf.add(val(a)));
+  const res = val(resources);
   pages.forEach((pn, i) => {
     const data = i === 0 ? content : text(72, 700, 12, `Page ${i + 1} body.`);
     const c = contents && i === 0 ? val(contents) : `${pdf.add(stream('', data))} 0 R`;
     const annotsKey = i === 0 && ids.length ? ` /Annots [${ids.map((n) => `${n} 0 R`).join(' ')}]` : '';
-    pdf.set(pn, `<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R ${val(fonts)} >> >> /Contents ${c}${annotsKey} >>`);
+    pdf.set(pn, `<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R ${val(fonts)} >> ${res} >> /Contents ${c}${annotsKey} >>`);
   });
   pdf.set(pagesN, `<< /Type /Pages /Kids [${pages.map((n) => `${n} 0 R`).join(' ')}] /Count ${pageCount} >>`);
   const form = fields ? ` /AcroForm << /Fields [${val(fields)(ids)}] >>` : '';
@@ -301,4 +302,108 @@ test('two link addresses are counted in plain English', async () => {
   const link = (u, y) => `<< /Type /Annot /Subtype /Link /Rect [72 ${y} 200 ${y + 16}] /A << /S /URI /URI (${u}) >> >>`;
   const r = await run(build({ annots: [link('mailto:dana.whitlock@example.org', 500), link('https://example.org/people/brandt', 450)] }));
   assert.equal(of(r)[0].title, '2 link addresses on page 1 with words not printed on any page');
+});
+
+// ---- tag text inside form XObjects
+
+// A form XObject whose content is data, with optional resources.
+const formX = (pdf, data, res = '') => pdf.add(stream(`/Type /XObject /Subtype /Form /BBox [0 0 612 792]${res ? ` /Resources ${res}` : ''}`, data));
+
+test('tag text inside a form XObject drawn by the page is read', async () => {
+  const r = await run(
+    build({
+      content: BODY + '/Fx1 Do\n',
+      resources: ({ pdf }) => `/XObject << /Fx1 ${formX(pdf, '/Figure << /Alt (Signature of Dana Whitlock) >> BDC EMC')} 0 R >>`,
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, 'Tag text entry on page 1 with words not printed on any page');
+  assert.equal(f[0].recovered, 'Signature of Dana Whitlock');
+});
+
+test('nested forms are followed, with resources by reference or inherited', async () => {
+  const r = await run(
+    build({
+      content: BODY + 'q /Outer Do Q\n',
+      resources: ({ pdf }) => {
+        const deep = formX(pdf, '/Span << /ActualText <FEFF004B00650073007400720065006C> >> BDC EMC');
+        // The middle form has no resources and draws Deep through the
+        // resources of the form that drew it, as pdf.js does.
+        const middle = formX(pdf, '/Deep Do /Span << /E (Ola Brandt) >> BDC EMC');
+        const res = pdf.add(`<< /XObject << /Mid ${middle} 0 R /Deep ${deep} 0 R >> >>`);
+        const outer = formX(pdf, '/Mid Do', `${res} 0 R`);
+        const xo = pdf.add(`<< /Outer ${outer} 0 R >>`);
+        return `/XObject ${xo} 0 R`;
+      },
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.deepEqual(f[0].recovered.split('\n').sort(), ['Kestrel', 'Ola Brandt']);
+});
+
+test('a form that draws itself, or one never drawn, does not hang or report', async () => {
+  const r = await run(
+    build({
+      content: BODY + '/Loop Do\n',
+      resources: ({ pdf }) => {
+        const loop = pdf.reserve();
+        pdf.set(loop, stream(`/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /Loop ${loop} 0 R >> >>`, '/Loop Do /Span << /Alt (Loop Whitlock) >> BDC EMC'));
+        const unused = formX(pdf, '/Span << /Alt (Unused Brandt) >> BDC EMC');
+        return `/XObject << /Loop ${loop} 0 R /Spare ${unused} 0 R >>`;
+      },
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].recovered, 'Loop Whitlock');
+});
+
+test('a form drawn on two pages is reported once, for the first page', async () => {
+  const r = await run(
+    build({
+      pageCount: 2,
+      contents: ({ pdf }) => `${pdf.add(stream('', BODY + '/Fx1 Do\n'))} 0 R`,
+      resources: ({ pdf }) => `/XObject << /Fx1 ${formX(pdf, '/Figure << /Alt (Logo of Kestrel Holdings) >> BDC EMC')} 0 R >>`,
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].page, 1);
+  assert.equal(f[0].recovered, 'Logo of Kestrel Holdings');
+});
+
+test('tag text in a form repeating a word hidden under a box is a leak', async () => {
+  const name = 'Dana Whitlock';
+  const x = 72 + textWidth('Witness: ', 12);
+  const content = text(72, 700, 12, `Witness: ${name}`) + box(x - 1, 696, textWidth(name, 12) + 2, 16) + '/Fx1 Do\n';
+  const r = await run(
+    build({
+      content,
+      resources: ({ pdf }) => `/XObject << /Fx1 ${formX(pdf, '/Figure << /Alt (Photo of Whitlock) >> BDC EMC')} 0 R >>`,
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Tag text entry repeats hidden text on page 1');
+});
+
+test('forms nested deeper than 12 levels are not read', async () => {
+  const r = await run(
+    build({
+      content: BODY + '/F1 Do\n',
+      resources: ({ pdf }) => {
+        let next = null;
+        for (let level = 14; level >= 1; level--) {
+          const alt = level === 3 || level === 14 ? `/Span << /Alt (Level ${level} Whitlock) >> BDC EMC ` : '';
+          const draw = next ? `/F${level + 1} Do` : '';
+          next = formX(pdf, alt + draw, next ? `<< /XObject << /F${level + 1} ${next} 0 R >> >>` : '');
+        }
+        return `/XObject << /F1 ${next} 0 R >>`;
+      },
+    }),
+  );
+  assert.equal(of(r)[0].recovered, 'Level 3 Whitlock');
 });

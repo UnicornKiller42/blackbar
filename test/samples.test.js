@@ -24,6 +24,7 @@ const EXPECTED = {
   'case-file.pdf':     [L, L, L, L, P, W, W, W],
   'image-over-text.pdf': [L, P, P, P, P, P, P, N],
   'scanned.pdf':       [L, P, P, P, P, P, P, N],
+  'outside-text.pdf':  [P, P, P, P, W, P, P, W],
 };
 
 for (const [name, want] of Object.entries(EXPECTED)) {
@@ -88,6 +89,20 @@ test('scanned.pdf: one bar hides a name the text layer still holds, the other on
   for (const x of f) assert.ok((x.rect[2] - x.rect[0]) * (x.rect[3] - x.rect[1]) < 0.05 * 612 * 792, x.title);
   // The page's other OCR text is not reported.
   assert.doesNotMatch(r.findings.map((x) => x.recovered || '').join('\n'), /hearing|court/);
+});
+
+test('outside-text.pdf: the page redaction holds, but the name is still in a bookmark and a comment', async () => {
+  const r = await run(sample('outside-text.pdf'));
+  assert.equal(S.OUTSIDE_NAME, 'Tamsin Hale');
+  // Nothing of the name is left on the page.
+  assert.equal(of(r, 'under-box').length, 0);
+  assert.equal(r.findings.filter((f) => f.severity === 'leak').length, 0);
+  const f = of(r, 'outside');
+  assert.deepEqual(f.map((x) => [x.severity, x.page, x.title]), [
+    ['warn', 1, 'Bookmark title on page 1 with words not printed on any page'],
+    ['warn', 1, 'Comment on page 1 with words not printed on any page'],
+  ]);
+  assert.deepEqual(f.map((x) => x.recovered), ['Statement of Tamsin Hale', 'Check the dates with Tamsin Hale before release.']);
 });
 
 test('the input bytes are not detached or changed', async () => {

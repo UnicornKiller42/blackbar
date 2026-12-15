@@ -106,7 +106,7 @@ test('copy follows the brief', () => {
   assert.ok(html.includes("It's checked on this device. Nothing is uploaded."));
   assert.ok(html.includes('Processed on this device'));
   assert.ok(html.includes('Show recovered text'));
-  for (const s of ['examples/good.pdf', 'examples/box-over-text.pdf', 'examples/old-revision.pdf', 'examples/scanned.pdf']) {
+  for (const s of ['examples/good.pdf', 'examples/box-over-text.pdf', 'examples/old-revision.pdf', 'examples/scanned.pdf', 'examples/outside-text.pdf']) {
     assert.ok(html.includes(`data-sample="${s}"`), `sample chip ${s} missing`);
   }
   assert.ok(read('src/app.js').includes("'examples/case-file.pdf'"));
