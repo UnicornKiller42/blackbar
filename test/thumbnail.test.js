@@ -123,7 +123,7 @@ function paletteObj() {
 
 // One page with the heading and `content`, and a thumbnail when `under` is
 // given. opts: format, rotate, thumb size.
-function onePage(content, under, { format = 'gray', rotate = 0, w, h } = {}) {
+function onePage(content, under, { format = 'gray', rotate = 0, w, h, after = null } = {}) {
   const pdf = new Pdf();
   const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
   const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
@@ -134,8 +134,16 @@ function onePage(content, under, { format = 'gray', rotate = 0, w, h } = {}) {
   const pg = pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [0 0 ${W} ${H}]${rotate ? ` /Rotate ${rotate}` : ''} /Resources << /Font << /F1 ${font} 0 R >> >> /Contents ${c} 0 R${thumb ? ` /Thumb ${thumb} 0 R` : ''} >>`);
   pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
   const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesNum} 0 R >>`);
+  if (after) after(pdf, pg);
   return pdf.bytes(`/Root ${cat} 0 R`);
 }
+
+// An uncompressed embedded file holding a small PDF whose page has the
+// same object number as the real page, and no thumbnail.
+const embedFakePage = (pdf, pg) => {
+  const inner = `%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n${pg} 0 obj\n<< /Type /Page /MediaBox [0 0 612 792] >>\nendobj\n`;
+  pdf.add(`<< /Type /EmbeddedFile /Subtype /application#2Fpdf /Length ${inner.length} >>\nstream\n${inner}\nendstream`);
+};
 
 // The name removed and a box in its place: a proper redaction on the page.
 const redacted = HEADING + coverOp;
@@ -152,6 +160,13 @@ test('a thumbnail showing text under a box is a leak', async () => {
   assert.deepEqual(f[0].rect.map(Math.round), COVER.map(Math.round));
   // Nothing on the page itself leaks.
   assert.equal(r.checks.find((c) => c.id === 'under-box').status, 'pass');
+});
+
+test('objects inside an embedded file do not replace the page and hide its thumbnail', async () => {
+  const r = await run(onePage(redacted, 'text', { after: embedFakePage }));
+  const f = thumbs(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
 });
 
 test('a thumbnail that is black under the box is clean', async () => {

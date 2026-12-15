@@ -472,7 +472,7 @@ function fontInfo(page, id, cache) {
  *   strokesCut / annotsCut: the page's own strokes / its annotation
  *   appearances had more bands than their budget (or the file's), so the rest
  *   were not banded.
- *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv }
+ *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv, gap? }
  *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, blend, size, ocHidden, annot, clip, glyphs:[i...] }
  *          (clip: bounding box of the active clipping path, or null)
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path, clip }
@@ -504,6 +504,10 @@ function fontInfo(page, id, cache) {
  *           their union. opaque: stroke opacity 1, no soft mask, no shaped
  *           clip. See strokeBands.)
  */
+// Scripts whose glyphs a TJ shift only moves apart between words. Indic,
+// Arabic and other shaped scripts are positioned with shifts inside words.
+const GAP_SCRIPT = /^[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{N}\p{P}]+$/u;
+
 export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { left: MAX_DOC_BANDS } }) {
   const name = Object.fromEntries(Object.entries(OPS).map(([k, v]) => [v, k]));
   const fonts = new Map();
@@ -609,9 +613,20 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     // Characters joined once at the end: a string grown one character at a
     // time is kept as a chain of pieces, several times its size.
     const chars = [];
+    // The same with a space where a TJ shift opens a gap between two
+    // glyphs (more than 0.15 em, as pdf.js getTextContent does): pdfTeX and
+    // other typesetters space words that way, without space glyphs.
+    const words = [];
+    // kern: the TJ shift since the last glyph, in em, less any negative
+    // character spacing after it (AppKit squeezes letters with negative Tc
+    // and adds the room back as TJ shifts).
+    let kern = 0;
+    let lastSpace = true;
+    let lastCh = '';
     for (const gl of arr) {
       if (typeof gl === 'number') {
         M -= (gl * size) / 1000;
+        kern -= gl / 1000;
         continue;
       }
       if (!gl) continue;
@@ -621,15 +636,28 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       const x1 = x0 + ((gl.width || 0) * size * fi.fm) * g.hs;
       const box = bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
       const ch = gl.unicode ?? '';
-      glyphs.push({ ch, box, idx, run: runIndex, space: !!gl.isSpace || /^\s*$/.test(ch), adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) });
+      const space = !!gl.isSpace || /^\s*$/.test(ch);
+      const glyph = { ch, box, idx, run: runIndex, space, adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) };
+      // gap: a word break before this glyph that no space glyph shows.
+      if (!fi.vertical && kern > 0.15 && !space && !lastSpace && GAP_SCRIPT.test(lastCh) && GAP_SCRIPT.test(ch)) {
+        glyph.gap = true;
+        (run.gapAt ||= []).push(words.length);
+        words.push(' ');
+      }
+      kern = Math.min(0, spacing) / (Math.abs(size) || 1);
+      lastSpace = space;
+      lastCh = ch;
+      glyphs.push(glyph);
       run.glyphs.push(glyphs.length - 1);
       chars.push(ch);
+      words.push(ch);
       run.box = run.box
         ? [Math.min(run.box[0], box[0]), Math.min(run.box[1], box[1]), Math.max(run.box[2], box[2]), Math.max(run.box[3], box[3])]
         : box;
       M += adv;
     }
     run.str = chars.join('');
+    run.words = words.length > chars.length ? words.join('') : run.str;
     if (fi.vertical) ty -= M;
     else tx += M * g.hs;
     if (run.glyphs.length) runs.push(run);

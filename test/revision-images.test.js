@@ -150,3 +150,43 @@ test('past the cap the rest are one warning', async () => {
   assert.equal(cap[0].title, 'Changed images on 2 more pages not compared with earlier versions');
   assert.equal(r.stats.revisionImages, 40);
 });
+
+// One page with n small images, all rewritten in an incremental update;
+// with bars painted in when `bars` is true.
+function manyImages(n, bars) {
+  const pdf = new Pdf();
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  const pagesN = pdf.reserve();
+  const pg = pdf.reserve();
+  const side = 16;
+  const pix = (bar) => {
+    let s = '';
+    for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) s += String.fromCharCode(bar && y >= 6 && y < 10 && x >= 2 && x < 14 ? 0 : (x + y) % 3 ? 240 : 60);
+    return s;
+  };
+  const dict = `/Type /XObject /Subtype /Image /Width ${side} /Height ${side} /ColorSpace /DeviceGray /BitsPerComponent 8`;
+  const ims = Array.from({ length: n }, () => pdf.add(stream(dict, pix(false))));
+  let c = 'BT /F1 10 Tf 72 760 Td (Gallery page) Tj ET\n';
+  ims.forEach((_, k) => (c += `q 50 0 0 50 ${20 + (k % 10) * 58} ${40 + Math.floor(k / 10) * 110} cm /I${k} Do Q\n`));
+  const cN = pdf.add(stream('', c));
+  pdf.set(pg, `<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /XObject << ${ims.map((x, k) => `/I${k} ${x} 0 R`).join(' ')} >> >> /Contents ${cN} 0 R >>`);
+  pdf.set(pagesN, `<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
+  const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesN} 0 R >>`);
+  pdf.newRevision();
+  ims.forEach((x, k) => pdf.set(x, stream(dict, pix(bars || k === 0))));
+  return pdf.bytes(`/Root ${cat} 0 R`);
+}
+
+test('the cap holds inside one page with many changed images', async () => {
+  const r = await run(manyImages(60, true));
+  assert.equal(r.stats.revisionImages, 40);
+  const cap = imageFindings(r).filter((x) => x.title.startsWith('Changed images'));
+  assert.equal(cap.length, 1);
+});
+
+test('an earlier image is not decoded when the current one has no bars', async () => {
+  // Only the first image gets a bar; the others change without one.
+  const r = await run(manyImages(60, false));
+  assert.equal(r.stats.revisionImages, 1);
+  assert.equal(imageFindings(r).filter((x) => x.title.startsWith('Changed images')).length, 0);
+});

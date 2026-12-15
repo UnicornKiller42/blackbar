@@ -431,3 +431,123 @@ test('forms nested deeper than 12 levels are not read', async () => {
   );
   assert.equal(of(r)[0].recovered, 'Level 3 Whitlock');
 });
+
+// ---- review fixes: word breaks, substrings, OCR, possessives, embedded files
+
+// A TJ line whose words are spaced by kerning, with no space glyphs
+// (pdfTeX does this).
+const tj = (x, y, words) => `BT /F1 12 Tf ${x} ${y} Td [${words.map((w) => `(${w})`).join(' -333 ')}] TJ ET\n`;
+
+test('words spaced by TJ kerning are split: a bookmark repeating them is a leak', async () => {
+  const content = tj(72, 700, ['The', 'statement', 'was', 'given', 'by']) + tj(300, 700, ['Dorian', 'Vexley']) + box(299, 697, textWidth('DorianVexley', 12) + 8, 14);
+  const r = await run(build({ content, catalog: outline(['(Dorian Vexley)']) }));
+  const under = r.findings.find((f) => f.check === 'under-box');
+  assert.equal(under.recovered, 'Dorian Vexley');
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Bookmark title repeats hidden text on page 1');
+});
+
+test('a word printed in the open inside a kerned line is not a leak', async () => {
+  const content = tj(72, 700, ['Report', 'by', 'Vexley', 'follows']) + text(300, 650, 12, 'Vexley') + box(299, 647, textWidth('Vexley', 12) + 2, 14);
+  const r = await run(build({ content, catalog: outline(['(Vexley)']) }));
+  assert.equal(r.checks.find((c) => c.id === 'under-box').status, 'leak');
+  assert.deepEqual(of(r), []);
+});
+
+test('short words are not found inside other words on the page', async () => {
+  const r = await run(build({ content: text(72, 700, 12, 'Planning and sleep schedules for the depot.'), catalog: outline(['(Ann Lee)']) }));
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'warn');
+  assert.equal(f[0].recovered, 'Ann Lee');
+});
+
+test('OCR text over a scanned page counts as printed', async () => {
+  const content = 'q 612 0 0 792 0 0 cm /Im1 Do Q\n' + text(72, 700, 12, 'Exhibit seventeen: planning office letter', '3 Tr ');
+  const r = await run(
+    build({
+      content,
+      resources: ({ pdf }) => `/XObject << /Im1 ${pdf.add(stream('/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8', '\xf0\xe8\xe8\xf0'))} 0 R >>`,
+      catalog: outline(['(Exhibit seventeen)', '(Kestrel memo)']),
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].recovered, 'Kestrel memo');
+  // Invisible text with no image under it still does not count.
+  const bare = await run(build({ content: BODY + text(72, 500, 12, 'Kestrel memo', '3 Tr '), catalog: outline(['(Kestrel memo)']) }));
+  assert.equal(of(bare).length, 1);
+});
+
+test('possessive and hyphenated forms of a hidden word are a leak', async () => {
+  const x = 72 + textWidth('The statement was given by ', 12);
+  const content = text(72, 700, 12, 'The statement was given by Vexley') + box(x - 1, 697, textWidth('Vexley', 12) + 2, 14);
+  const r = await run(
+    build({
+      content,
+      annots: ['<< /Type /Annot /Subtype /Text /Rect [520 676 540 696] /Contents (Check Vexley\'s dates) >>', `<< /Type /Annot /Subtype /Text /Rect [520 646 540 666] /Contents ${utf16('Call Vexley\u2019s office')} >>`],
+      catalog: outline(['(Vexley-Smith file)']),
+    }),
+  );
+  const f = of(r);
+  assert.ok(f.length >= 2);
+  assert.ok(f.every((x) => x.severity === 'leak'), JSON.stringify(f.map((x) => [x.severity, x.title])));
+  assert.ok(f.some((x) => x.title === 'Bookmark title repeats hidden text on page 1'));
+  // A possessive of a word printed in the open is not missing from the page.
+  const open = await run(build({ content: BODY, annots: ['<< /Type /Annot /Subtype /Text /Rect [520 676 540 696] /Contents (The witness\'s statement) >>'] }));
+  assert.deepEqual(of(open), []);
+});
+
+test('objects inside an embedded file do not replace the page that holds tag text', async () => {
+  const name = 'Dana Whitlock';
+  const x = 72 + textWidth('Witness: ', 12);
+  const content = text(72, 700, 12, `Witness: ${name}`) + box(x - 1, 696, textWidth(name, 12) + 2, 16) + '/Fx1 Do\n';
+  const r = await run(
+    build({
+      content,
+      resources: ({ pdf }) => `/XObject << /Fx1 ${formX(pdf, '/Figure << /Alt (Photo of Whitlock) >> BDC EMC')} 0 R >>`,
+      catalog: ({ pdf, pages }) => {
+        pdf.add(stream('/Type /EmbeddedFile', `%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n${pages[0]} 0 obj\n<< /Type /Page /MediaBox [0 0 612 792] >>\nendobj\n`));
+        return '';
+      },
+    }),
+  );
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, 'Tag text entry repeats hidden text on page 1');
+});
+
+test('a hidden field appearance is read with /AP by reference or /D before /N', async () => {
+  const look = (apOf) =>
+    run(
+      build({
+        annots: [
+          ({ pdf }) => {
+            const ap = pdf.add(stream('/Type /XObject /Subtype /Form /BBox [0 0 150 20] /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>', 'BT /Helv 10 Tf 2 5 Td (Ola Brandt) Tj ET'));
+            return `<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Witness) /Rect [72 400 222 420] /F 2 /AP ${apOf(pdf, ap)} >>`;
+          },
+        ],
+        fields: () => (ids) => ids.map((n) => `${n} 0 R`).join(' '),
+      }),
+    ).then((r) => of(r).find((x) => /form field appearance/i.test(x.title))?.recovered);
+  assert.equal(await look((pdf, ap) => `${pdf.add(`<< /N ${ap} 0 R >>`)} 0 R`), 'Ola Brandt');
+  assert.equal(await look((pdf, ap) => `<< /D << /Off ${ap} 0 R >> /N ${ap} 0 R >>`), 'Ola Brandt');
+});
+
+test('a word kerned apart inside, or continued by the next run, still counts as printed', async () => {
+  // "Fil" + a wide TJ shift + "es": read as "files" and as "fil es".
+  const kerned = BODY + 'BT /F1 12 Tf 72 600 Td [(Program) -333 (Fil) -400 (es)] TJ ET\n';
+  const a = await run(build({ content: kerned, catalog: outline(['(Program Files)', '(Program Fil)']) }));
+  assert.deepEqual(of(a), []);
+  // A run that ends "Fil" and one flush after it with "es": both readings.
+  const split = BODY + text(72, 600, 12, 'Programs Fil') + text(72 + textWidth('Programs Fil', 12), 600, 12, 'es');
+  const b = await run(build({ content: split, catalog: outline(['(Programs Fil)', '(Programs Files)']) }));
+  assert.deepEqual(of(b), []);
+  // Devanagari positioned with TJ shifts inside a word is not split.
+  const chars = [...new Set('यदि')];
+  const deva = BODY + `BT /U1 12 Tf 72 560 Td [<0001> -300 <0002> <0003>] TJ ET\n` + box(70, 555, 50, 16);
+  const c = await run(build({ content: deva, fonts: unicodeFont(chars) }));
+  assert.equal(c.findings.find((f) => f.check === 'under-box')?.recovered, 'यदि');
+});

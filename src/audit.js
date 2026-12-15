@@ -91,7 +91,7 @@ const colourWord = (lum) => (lum < DARK ? 'black' : lum > 0.9 ? 'white' : 'fille
 
 // Join glyphs in reading order into text.
 function textOf(glyphList) {
-  return clean(glyphList.map((g) => g.ch).join(''));
+  return clean(glyphList.map((g, i) => (g.gap && i ? ` ${g.ch}` : g.ch)).join(''));
 }
 
 // ---------------------------------------------------------------- pdf.js setup
@@ -2080,7 +2080,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
     const gr = groups.get(cat);
-    const text = glyphList ? textOf(glyphList) : clean(run.str);
+    const text = glyphList ? textOf(glyphList) : clean(run.words ?? run.str);
     if (!text) return;
     gr.lines.push(text);
     const box = glyphList ? glyphList.reduce((b, g) => union(b, g.box), null) : run.box;
@@ -3018,6 +3018,10 @@ async function shrunkPixels(page, im, ctx) {
   }
 }
 
+// Whether the decoding budget for images changed between versions is spent
+// (pairs compared, pixels decoded, time).
+const revImgSpent = (ctx, pairs = true) => (pairs && ctx.pairs >= REVIMG_PAIRS) || ctx.pixels >= REVIMG_PIXELS || Date.now() - ctx.t0 >= REVIMG_MS;
+
 // The current version's images on page n, each with its shrunk pixels and
 // the bars found in it; read once and kept for all earlier versions.
 async function currentImages(pdfjs, ctx, n) {
@@ -3028,6 +3032,12 @@ async function currentImages(pdfjs, ctx, n) {
     const ops = await page.getOperatorList({ annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1 });
     const model = walkOperatorList(ops, { OPS: pdfjs.OPS, page, ocConfig: ctx.ocConfig });
     for (const im of placedImages(model)) {
+      // Checked before each image: a page may hold many large ones. The
+      // list is then partial, and the page counts as not compared.
+      if (revImgSpent(ctx, false)) {
+        list.partial = true;
+        break;
+      }
       const px = await shrunkPixels(page, im, ctx);
       let bars = [];
       if (px?.grid) {
@@ -3067,11 +3077,12 @@ async function compareVersionImages(pdfjs, ctx, old, cut) {
     if (p.n > old.numPages || !p.images.some((im) => im.cover && !im.annot)) continue;
     const draws = p.ref ? drawsChanged(objs, p.ref, changed) : null;
     if (draws === false) continue;
-    if (ctx.pairs >= REVIMG_PAIRS || ctx.pixels >= REVIMG_PIXELS || Date.now() - ctx.t0 >= REVIMG_MS) {
+    if (revImgSpent(ctx)) {
       ctx.skipped.add(p.n);
       continue;
     }
     const now = await currentImages(pdfjs, ctx, p.n);
+    if (now.partial) ctx.skipped.add(p.n);
     if (!now.length) continue;
     const page = await old.getPage(p.n);
     try {
@@ -3082,11 +3093,24 @@ async function compareVersionImages(pdfjs, ctx, old, cut) {
       for (const fi of now) {
         const oi = was.find((im) => placementShared(im.box, fi.box) >= REVIMG_OVERLAP);
         if (!oi) continue;
+        // Nothing to compare when the current image has no bars: the
+        // earlier one is not decoded.
+        const hasBars = fi.bars.length || (!fi.grid && p.images.some((im) => im.scan?.bars?.length));
+        if (!hasBars) continue;
+        if (!fi.grid) {
+          unread = true;
+          continue;
+        }
+        // The budget is checked before each pair, so one page with many
+        // changed images stops part-way, and counts as not compared.
+        if (revImgSpent(ctx)) {
+          ctx.skipped.add(p.n);
+          break;
+        }
         ctx.pairs++;
         const px = await shrunkPixels(page, oi, ctx);
-        const hasBars = fi.bars.length || (!fi.grid && p.images.some((im) => im.scan?.bars?.length));
-        if (!px?.grid || !fi.grid) {
-          if (hasBars) unread = true;
+        if (!px?.grid) {
+          unread = true;
           continue;
         }
         const o = { grid: px.grid, ctm: oi.ctm };
@@ -3406,11 +3430,21 @@ async function rawObjects(src, bytes) {
   const stms = [];
   for (let m; (m = heads.exec(src)); ) {
     const start = m.index + m[0].length;
-    const end = src.indexOf('endobj', start);
+    let end = src.indexOf('endobj', start);
     if (end < 0) break;
     let body = src.slice(start, end);
     const kw = /\bstream\r?\n/.exec(body);
-    if (kw) body = body.slice(0, kw.index);
+    if (kw) {
+      body = body.slice(0, kw.index);
+      // Skip the stream's data by its length, as imageStreams does: an
+      // embedded file or any other stream may hold "endobj" and whole
+      // objects, which must not replace the file's own.
+      const s = streamBytes(src, bytes, m.index, +m[1]);
+      if (s) {
+        const e = src.indexOf('endobj', s.data.byteOffset - bytes.byteOffset + s.data.length);
+        if (e >= 0) end = e;
+      }
+    }
     objs.set(+m[1], { body, stream: kw ? m.index : null, at: m.index });
     if (kw && /\/Type\s*\/ObjStm\b/.test(body)) stms.push({ num: +m[1], at: m.index });
     heads.lastIndex = end + 6;
@@ -3466,9 +3500,23 @@ async function rawText(src, bytes, pages, widgets, add, objs) {
     return s ? latin1(s.data) : null;
   };
   for (const w of widgets) {
-    const body = objs.get(w.num)?.body;
-    const ap = body && /\/AP\s*<<[^>]*?\/N\s+(\d+)\s+\d+\s+R/.exec(body);
-    const data = ap && (await stream(+ap[1]));
+    // /AP direct or by reference, with /D or /R before /N, and /N a stream
+    // or a dict of states (the one /AS names, else the first).
+    let num = null;
+    try {
+      const wd = objDict(objs, w.num);
+      const ap = entry(objs, wd, 'AP');
+      const n = ap instanceof Map ? ap.get('N') : null;
+      const v = n?.ref != null ? deref(objs, n) : n;
+      if (v?.num != null) num = v.num;
+      else if (v instanceof Map) {
+        const st = v.get(nameOf(wd.get('AS')) ?? '') ?? [...v.values()][0];
+        if (st?.ref != null) num = st.ref;
+      }
+    } catch {
+      num = null;
+    }
+    const data = num != null && (await stream(num));
     if (!data) continue;
     const drawn = clean(shownStrings(data).join(' '));
     if (drawn && !w.vals.includes(drawn)) add('appearance', w.page, drawn, w.rect);
@@ -3622,9 +3670,36 @@ const keysOf = (s) => {
   }
   return out;
 };
-const countInto = (map, s) => {
-  for (const k of keysOf(s)) map.set(k, (map.get(k) || 0) + 1);
+// The parts of a word joined by apostrophes or hyphens ("vexley's" gives
+// "vexley", "vexley-smith" gives "vexley" and "smith"), as words of their
+// own, with a possessive 's dropped.
+const partsOf = (k) => {
+  if (!/['’-]/.test(k)) return [];
+  const out = [];
+  for (const w of k.replace(/['’]s$/u, '').split(/['’-]+/u)) {
+    const t = w && w !== k ? tokenKey(w) : null;
+    if (t) out.push(t);
+  }
+  return out;
 };
+// Words with their parts.
+const keysWithParts = (s) => {
+  const out = [];
+  for (const k of keysOf(s)) out.push(k, ...partsOf(k));
+  return out;
+};
+const countInto = (map, s) => {
+  for (const k of keysWithParts(s)) map.set(k, (map.get(k) || 0) + 1);
+};
+// A word may be looked up inside page text with its spaces removed only in
+// scripts written without spaces (Chinese, Japanese, Thai), or when it is
+// long enough not to turn up inside other words: "ann" is in "planning".
+const LONG_KEY = 6;
+const squashMatch = (k) => !LATIN_ONLY.test(k) || [...squash(k)].length >= LONG_KEY;
+// A text found inside the squashed page text: each of its words must be
+// one that may be looked up that way, so "Ann Lee" is not found in
+// "planning and sleep".
+const squashText = (keys) => keys.length > 0 && keys.every(squashMatch);
 // Tag text that only spells out one glyph: a Latin ligature ("ffi", "st"),
 // a single character, or a cluster of at most three letters joined by marks,
 // such as a Devanagari conjunct ("र्तों") whose letters the page draws in
@@ -3637,21 +3712,62 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   // Words a reader sees: the page content and the appearances of
   // annotations that are not hidden. Text under boxes is in here too; it is
   // told apart below by how often it occurs.
+  // Invisible text (mode 3) is left out, except OCR text over a scanned
+  // image: it stands for the words the scan shows. Runs are read with the
+  // word breaks their glyph spacing gives, and a run that starts flush
+  // against the end of the one before it on the same line continues its
+  // last word.
+  // A word break read from spacing can be wrong (a wide kern inside a
+  // word, a run that only looks continued), so the page is read twice:
+  // with those breaks, and as the runs' plain text, each run apart. A word
+  // counts as often as the reading that shows it most.
   const visible = new Map();
   const shownParts = [];
   for (const p of pages) {
     const shown = new Set(p.annotations.filter((a) => !((a.annotationFlags || 0) & HIDDEN_ANNOT)).map((a) => a.id));
     const parts = [];
+    const plain = [];
+    const joins = []; // the two pieces on either side of each spacing break, joined
+    let prev = null;
     for (const r of p.runs) {
-      if (r.ocHidden || r.mode % 4 === 3) continue;
+      if (r.ocHidden) continue;
+      if (r.mode % 4 === 3) {
+        if (r.annot != null || !r.box) continue;
+        const [cx, cy] = center(r.box);
+        if (!p.images.some((im) => contains(im.box, cx, cy))) continue;
+      }
       if (r.annot != null && !shown.has(r.annot)) continue;
-      parts.push(r.str);
+      const str = r.words ?? r.str;
+      const h = r.size || 0;
+      const flush =
+        prev && r.box && prev.box && !/\s$/.test(prev.str) && !/^\s/.test(str) && Math.abs(r.box[1] - prev.box[1]) < 0.2 * h && r.box[0] - prev.box[2] < 0.15 * h && r.box[0] - prev.box[2] > -h;
+      if (flush && parts.length) {
+        const last = /\S*$/.exec(parts[parts.length - 1])[0];
+        joins.push(last + /^\S*/.exec(str)[0]);
+      }
+      for (const i of r.gapAt || []) joins.push(/\S*$/.exec(str.slice(0, i))[0] + /^\S*/.exec(str.slice(i + 1))[0]);
+      parts.push(flush ? str : ` ${str}`);
+      plain.push(r.str);
+      prev = r;
     }
-    countInto(visible, parts.join(' '));
-    shownParts.push(squash(parts.join('')));
+    const all = parts.join('');
+    const page = new Map();
+    for (const text of [all, plain.join(' '), joins.join(' ')]) {
+      const m = new Map();
+      countInto(m, text);
+      for (const [k, n] of m) if (n > (page.get(k) || 0)) page.set(k, n);
+    }
+    for (const [k, n] of page) visible.set(k, (visible.get(k) || 0) + n);
+    shownParts.push(squash(all));
   }
   const shownText = shownParts.join('\n');
-  const isShown = (k) => visible.has(k) || shownText.includes(squash(k));
+  // loose: any word may be found inside the squashed page text. Used for
+  // link addresses, whose paths abbreviate words ("tut", "eng").
+  const isShown = (k, loose = false) => {
+    if (visible.has(k) || ((loose || squashMatch(k)) && shownText.includes(squash(k)))) return true;
+    const parts = partsOf(k);
+    return parts.length > 0 && parts.every((x) => visible.has(x));
+  };
   // Words found hidden under a box or redaction mark, or drawn so they do
   // not show (white, tiny, clipped or cropped text; leaks only), counted as
   // often as they were recovered. A word shown more often than it was
@@ -3684,13 +3800,15 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
     if (source === 'alt' && glyphText(fold(text))) return true;
     const keys = keysOf(source === 'uri' ? linkWords(text) : text);
     if (!keys.length) return true;
-    const leak = [...new Set(keys.filter((k) => secret.has(k)))];
+    const leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
     // Named destinations are anchors, mostly named by the tool after a
     // heading or a hash (Doxygen's a00171_ga8f4d...), and no reader shows
     // them as text: only a name that repeats a hidden word is reported.
     if (!leak.length && source === 'dest') return true;
-    if (!leak.length && (keys.every(isShown) || shownText.includes(squash(text)))) return true;
-    items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, rect, leak, miss: keys.filter((k) => !isShown(k)) });
+    const loose = source === 'uri';
+    const shownKey = (k) => isShown(k, loose);
+    if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
+    items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, rect, leak, miss: keys.filter((k) => !shownKey(k)) });
     return true;
   };
   const pageIndex = async (dest) => {
@@ -3758,13 +3876,16 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   }
   // Bookmarks: titles and web addresses.
   try {
-    const stack = [...((await doc.getOutline()) || [])];
+    // Depth first, in reading order: the stack holds items reversed, so
+    // a parent with very many children neither overflows a spread nor
+    // makes the walk quadratic.
+    const stack = [...((await doc.getOutline()) || [])].reverse();
     while (stack.length && looked < OUTSIDE_SCAN) {
-      const o = stack.shift();
+      const o = stack.pop();
       const at = o.dest ? () => pageIndex(o.dest) : null;
       add('outline', at, o.title);
       add('uri', at, o.unsafeUrl || o.url);
-      if (Array.isArray(o.items)) stack.unshift(...o.items);
+      if (Array.isArray(o.items)) for (let i = o.items.length - 1; i >= 0; i--) stack.push(o.items[i]);
     }
   } catch {
     // no outline
