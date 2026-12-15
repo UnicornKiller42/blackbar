@@ -100,6 +100,20 @@ test('comments and rich-text comments are read; popups are not counted twice', a
   assert.deepEqual(f[0].recovered.split('\n'), ['Call Dana Whitlock first', 'Ask Brandt']);
 });
 
+test('comments and links flagged hidden are read too', async () => {
+  const r = await run(
+    build({
+      annots: [
+        '<< /Type /Annot /Subtype /FreeText /F 32 /Contents (Call Dana Whitlock first) /DA (/Helv 10 Tf 0 g) /Rect [300 300 500 320] >>',
+        '<< /Type /Annot /Subtype /Link /F 2 /Rect [72 650 200 664] /A << /S /URI /URI (https://example.org/people/kestrel-brandt) >> >>',
+      ],
+    }),
+  );
+  const f = of(r);
+  assert.deepEqual(f.map((x) => x.title).sort(), ['Comment on page 1 with words not printed on any page', 'Link address on page 1 with words not printed on any page']);
+  assert.deepEqual(f.map((x) => x.recovered).sort(), ['Call Dana Whitlock first', 'https://example.org/people/kestrel-brandt']);
+});
+
 test('form field values, default values and stale appearances are read', async () => {
   const r = await run(
     build({
@@ -212,6 +226,16 @@ test('a bookmark that repeats a word hidden under a box is a leak', async () => 
   const warn = f.find((x) => x.severity === 'warn');
   assert.equal(warn.recovered, 'Arrival at noon');
   assert.equal(statuses(r).outside, 'leak');
+});
+
+test('a bookmark that repeats a word printed in white is a leak', async () => {
+  const content = text(72, 700, 12, 'Witness: ') + text(72 + textWidth('Witness: ', 12), 700, 12, 'Dana Whitlock', '1 g ') + text(72, 600, 12, 'The witness arrived at noon.');
+  const r = await run(build({ content, catalog: outline(['(Interview with Whitlock)']) }));
+  assert.equal(statuses(r).hidden, 'leak');
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Bookmark title repeats hidden text on page 1');
 });
 
 test('a hidden word that is also printed in the open does not make a leak', async () => {

@@ -3582,11 +3582,12 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   }
   const shownText = shownParts.join('\n');
   const isShown = (k) => visible.has(k) || shownText.includes(squash(k));
-  // Words found hidden under a box or redaction mark (leaks only), counted
-  // as often as they were recovered. A word shown more often than it was
+  // Words found hidden under a box or redaction mark, or drawn so they do
+  // not show (white, tiny, clipped or cropped text; leaks only), counted as
+  // often as they were recovered. A word shown more often than it was
   // recovered also appears in the open, so it gives nothing away.
   const hidden = new Map();
-  for (const f of [...byChecks['under-box'], ...byChecks.unapplied]) {
+  for (const f of [...byChecks['under-box'], ...byChecks.unapplied, ...byChecks.hidden]) {
     if (f.severity === 'leak' && typeof f.recovered === 'string') countInto(hidden, f.recovered);
   }
   const secret = new Set([...hidden].filter(([k, n]) => (visible.get(k) || 0) <= n).map(([k]) => k));
@@ -3640,7 +3641,16 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   const widgetIds = new Set();
   const widgets = []; // hidden fields, whose appearance is read from the raw file
   for (const p of pages) {
-    for (const a of p.annotations) {
+    // pdf.js leaves out comments and links flagged hidden (other than form
+    // fields), but their text is still in the file, so ask for those too.
+    let unseen = [];
+    try {
+      const ids = new Set(p.annotations.map((a) => a.id));
+      unseen = (await (await doc.getPage(p.n)).getAnnotations({ intent: 'any' })).filter((a) => !ids.has(a.id));
+    } catch {
+      // keep the annotations pdf.js gave
+    }
+    for (const a of [...p.annotations, ...unseen]) {
       const rect = a.rect ? round2(normRect(a.rect)) : null;
       if (a.subtype === 'Widget') {
         widgetIds.add(a.id);
