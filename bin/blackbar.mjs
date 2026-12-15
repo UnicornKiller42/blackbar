@@ -68,7 +68,7 @@ const DOCS = 'https://unicornkiller42.github.io/blackbar/how-it-works.html';
 const RULES = [
   ['under-box', 'Text under boxes', 'Text is still in the page under a box, a filled shape, a thick line or a pasted image.', 'error'],
   ['unapplied', 'Unapplied redactions', 'A redaction mark or a covering annotation was placed over text but never applied.', 'error'],
-  ['revisions', 'Earlier versions', 'An earlier saved version inside the file still has text the final version removed.', 'error'],
+  ['revisions', 'Earlier versions', 'An earlier saved version inside the file still has text the final version removed, or a page thumbnail shows the page before its boxes went on.', 'error'],
   ['hidden', 'Hidden text', 'White, invisible, tiny, off-page, clipped-out or switched-off text is still in the file.', 'error'],
   ['outside', 'Text outside the page', 'A bookmark, comment, form field, tag, link, page label or named destination holds words no page shows, or words hidden under a box.', 'warning'],
   ['metadata', 'Metadata', 'Document properties or XMP metadata name a person or describe the document.', 'warning'],

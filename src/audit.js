@@ -845,7 +845,7 @@ async function readPage(pdfjs, page, n, ocConfig, docBands) {
     }
     im.inline = null;
   }
-  return { n, ref: page.ref, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
+  return { n, ref: page.ref, rotate: (((page.rotate || 0) % 360) + 360) % 360, view: [x0, y0, x1, y1], width: x1 - x0, height: y1 - y0, ...model, annotations };
 }
 
 // Images that make up a scan stored in pieces (two halves, or strips): two
@@ -2333,18 +2333,19 @@ async function inflate(data) {
   }
 }
 
-// Undo a PNG predictor (10..15), one byte per pixel. null if malformed.
-function unpredict(data, columns) {
-  const row = columns + 1;
-  if (!(columns > 0) || data.length % row) return null;
-  const out = new Uint8Array((data.length / row) * columns);
-  for (let r = 0, o = 0; r < data.length; r += row, o += columns) {
+// Undo a PNG predictor (10..15). row is the bytes in one row of pixels,
+// bpp the bytes per pixel (at least 1). null if malformed.
+function unpredict(data, row, bpp = 1) {
+  const line = row + 1;
+  if (!(row > 0) || data.length % line) return null;
+  const out = new Uint8Array((data.length / line) * row);
+  for (let r = 0, o = 0; r < data.length; r += line, o += row) {
     const type = data[r];
-    for (let i = 0; i < columns; i++) {
+    for (let i = 0; i < row; i++) {
       const x = data[r + 1 + i];
-      const a = i ? out[o + i - 1] : 0;
-      const b = o ? out[o - columns + i] : 0;
-      const c = i && o ? out[o - columns + i - 1] : 0;
+      const a = i >= bpp ? out[o + i - bpp] : 0;
+      const b = o ? out[o - row + i] : 0;
+      const c = i >= bpp && o ? out[o - row + i - bpp] : 0;
       let v;
       if (type === 0) v = x;
       else if (type === 1) v = x + a;
@@ -2361,9 +2362,8 @@ function unpredict(data, columns) {
   return out;
 }
 
-// Dictionary and decoded data of the stream object at `at`. Only
-// FlateDecode (or no filter) with an optional PNG predictor.
-async function readStream(src, bytes, at, num) {
+// Dictionary text and raw (still encoded) data of the stream object at `at`.
+function streamBytes(src, bytes, at, num) {
   const head = /^(\d+)\s+(\d+)\s+obj\b/.exec(src.slice(at, at + 32));
   if (!head || (num != null && +head[1] !== num)) return null;
   const kw = src.indexOf('stream', at + head[0].length);
@@ -2384,7 +2384,16 @@ async function readStream(src, bytes, at, num) {
     if (src[end - 1] === '\n') end--;
     if (src[end - 1] === '\r') end--;
   }
-  let data = bytes.subarray(start, end);
+  return { dict, data: bytes.subarray(start, end) };
+}
+
+// Dictionary and decoded data of the stream object at `at`. Only
+// FlateDecode (or no filter) with an optional PNG predictor.
+async function readStream(src, bytes, at, num) {
+  const s = streamBytes(src, bytes, at, num);
+  if (!s) return null;
+  const { dict } = s;
+  let { data } = s;
   const filter = /\/Filter\s*(\/\w+|\[[^\]]*\])/.exec(dict);
   if (filter) {
     if (!/^(\/FlateDecode|\[\s*\/FlateDecode\s*\])$/.test(filter[1])) return null;
@@ -3104,8 +3113,7 @@ function shownStrings(data) {
 // fields (pdf.js does not draw those). The page is known from a structure
 // element's /Pg, from the content stream the dict sits in, or from the
 // field's page.
-async function rawText(src, bytes, pages, widgets, add) {
-  const objs = await rawObjects(src, bytes);
+async function rawText(src, bytes, pages, widgets, add, objs) {
   const stream = async (num) => {
     const o = objs.get(num);
     if (o?.stream == null) return null;
@@ -3268,7 +3276,7 @@ const GLYPH_TEXT = /^(?:ff|fi|fl|ffi|ffl|ft|st|ct|ij|ae|oe|.)$/iu;
 const glyphText = (t) => GLYPH_TEXT.test(t) || (/\p{M}/u.test(t) && t.replace(/[^\p{L}]/gu, '').length <= 3 && !/\s/.test(t));
 const HIDDEN_ANNOT = 0x2 | 0x20; // Hidden, NoView
 
-async function checkOutside(doc, pages, input, byChecks, out) {
+async function checkOutside(doc, pages, input, byChecks, out, raw) {
   // Words a reader sees: the page content and the appearances of
   // annotations that are not hidden. Text under boxes is in here too; it is
   // told apart below by how often it occurs.
@@ -3411,8 +3419,10 @@ async function checkOutside(doc, pages, input, byChecks, out) {
   }
   // Hidden fields' appearances and tag text, read from the raw file. Not
   // in an encrypted file, whose strings are stored encrypted.
-  const src = latin1(input);
-  if (!/\/Encrypt\s*(?:\d+\s+\d+\s+R|<<)/.test(src)) await rawText(src, input, pages, widgets, add).catch(() => null);
+  const src = raw.src();
+  if (!encrypted(src)) {
+    await (async () => rawText(src, input, pages, widgets, add, await raw.objs()))().catch(() => null);
+  }
 
   // A heading drawn as a picture or as outlines has no text on the page,
   // but a tagged file gives it alternate text, and the bookmark to it has
@@ -3492,6 +3502,609 @@ async function checkOutside(doc, pages, input, byChecks, out) {
       detail: `Only the first ${OUTSIDE_MAX} texts kept outside the page content are listed, so a huge form or bookmark tree does not flood the report. The rest hold words no page shows too.`,
       fix: "Use Acrobat's Remove hidden information, or remove the bookmarks, comments and form data, then save as a new file and check it again.",
       recovered: '',
+    });
+  }
+}
+
+// ---------------------------------------------------------------- check: page thumbnails
+//
+// A page dictionary can carry /Thumb: a small picture of the page that the
+// tool that saved the file drew at the time. Drawn before the boxes went on,
+// it still shows what they cover. pdf.js does not read it, so it is found in
+// the raw bytes and compared with what blackbar knows of the final page:
+// where the page now shows a solid dark box, a thumbnail drawn afterwards is
+// dark too. Reported under Earlier versions, since a thumbnail like that is
+// an earlier copy of the page kept inside the file.
+
+const THUMB_MAX = 40; // thumbnails decoded per file
+const THUMB_SIDE = 1200; // px: longest side of a thumbnail that is read
+const THUMB_BYTES = 8 << 20; // stored size of one thumbnail
+const THUMB_MIN_PX = 4; // fewest thumbnail pixels inside a box to judge it
+const THUMB_ASPECT = 0.12; // most a thumbnail's shape may differ from the page's
+const THUMB_LIGHT = 0.3; // a pixel this much lighter than the box is not the box
+const THUMB_SHOWS = 0.3; // share of a box's pixels that must be lighter than it
+const THUMB_RANGE = 0.2; // spread of tones in the area that makes it marks, not paper
+const THUMB_INK = 0.15; // an area this much darker than the paper on average holds marks
+const THUMB_ERASE = 0.15; // something drawn on a box in a tone this far off breaks it up
+
+const encrypted = (src) => /\/Encrypt\s*(?:\d+\s+\d+\s+R|<<)/.test(src);
+
+// One PDF object written at text[at]: a name ('/Name'), number, string
+// ({ str }), array, dict (a Map), reference ({ ref }) or keyword. Returns
+// { v, end }, or null where the syntax is not understood.
+function parseValue(t, i, depth = 0) {
+  if (depth > 16) return null;
+  for (;;) {
+    while (i < t.length && /\s/.test(t[i])) i++;
+    if (t[i] !== '%') break;
+    while (i < t.length && t[i] !== '\n' && t[i] !== '\r') i++;
+  }
+  const c = t[i];
+  if (c === '/') {
+    const m = /^\/[^\s/<>[\]()%{}]*/.exec(t.slice(i, i + 128));
+    return { v: m[0], end: i + m[0].length };
+  }
+  if (c === '[') {
+    const arr = [];
+    for (i++; ; ) {
+      while (i < t.length && /\s/.test(t[i])) i++;
+      if (i >= t.length || arr.length > 256) return null;
+      if (t[i] === ']') return { v: arr, end: i + 1 };
+      const x = parseValue(t, i, depth + 1);
+      if (!x) return null;
+      arr.push(x.v);
+      i = x.end;
+    }
+  }
+  if (c === '<' && t[i + 1] === '<') {
+    const map = new Map();
+    for (i += 2; ; ) {
+      while (i < t.length && /\s/.test(t[i])) i++;
+      if (i >= t.length || map.size > 256) return null;
+      if (t[i] === '>' && t[i + 1] === '>') return { v: map, end: i + 2 };
+      const k = parseValue(t, i, depth + 1);
+      if (!k || typeof k.v !== 'string' || k.v[0] !== '/') return null;
+      const x = parseValue(t, k.end, depth + 1);
+      if (!x) return null;
+      map.set(k.v.slice(1), x.v);
+      i = x.end;
+    }
+  }
+  if (c === '(' || c === '<') {
+    const s = readPdfString(t, i);
+    return s ? { v: { str: s.raw }, end: s.end } : null;
+  }
+  const head = t.slice(i, i + 40);
+  const ref = /^(\d+)\s+(\d+)\s+R(?![\w#])/.exec(head);
+  if (ref) return { v: { ref: +ref[1] }, end: i + ref[0].length };
+  const num = /^[-+]?(?:\d+\.?\d*|\.\d+)/.exec(head);
+  if (num) return { v: +num[0], end: i + num[0].length };
+  const kw = /^[a-z]+/.exec(head);
+  return kw ? { v: kw[0], end: i + kw[0].length } : null;
+}
+
+// A value with references followed. A stream object comes back as its dict
+// with { stream: offset, num } added.
+function deref(objs, v, depth = 0) {
+  if (!v || v.ref == null) return v;
+  const o = depth < 8 ? objs.get(v.ref) : null;
+  if (!o) return null;
+  const x = parseValue(o.body, 0);
+  if (!x) return null;
+  if (o.stream != null && x.v instanceof Map) return Object.assign(x.v, { stream: o.stream, num: v.ref });
+  return deref(objs, x.v, depth + 1);
+}
+
+const objDict = (objs, num) => deref(objs, { ref: num });
+const entry = (objs, dict, key) => (dict instanceof Map ? deref(objs, dict.get(key)) : undefined);
+const nameOf = (v) => (typeof v === 'string' && v[0] === '/' ? v.slice(1) : null);
+
+const CS_NAMES = { DeviceGray: 1, G: 1, CalGray: 1, DeviceRGB: 3, RGB: 3, CalRGB: 3, Lab: null, DeviceCMYK: 4, CMYK: 4 };
+
+// Luminance of one colour, its components between 0 and 1.
+const lumOfComps = (c, n) =>
+  n === 1 ? c[0] : n === 3 ? luminance(c) : luminance([(1 - c[0]) * (1 - c[3]), (1 - c[1]) * (1 - c[3]), (1 - c[2]) * (1 - c[3])]);
+
+// { n, lut } for a thumbnail's colour space: n components per pixel, and
+// for an indexed space the luminance of each index. null if not supported.
+async function thumbColours(objs, src, bytes, cs, depth = 0) {
+  const name = nameOf(cs);
+  if (name) return CS_NAMES[name] ? { n: CS_NAMES[name] } : null;
+  if (!Array.isArray(cs) || !cs.length || depth > 2) return null;
+  const kind = nameOf(cs[0]);
+  if (kind === 'CalGray' || kind === 'CalRGB') return { n: CS_NAMES[kind] };
+  if (kind === 'ICCBased') {
+    const n = entry(objs, deref(objs, cs[1]), 'N');
+    return [1, 3, 4].includes(n) ? { n } : null;
+  }
+  if ((kind === 'Indexed' || kind === 'I') && cs.length >= 4) {
+    const base = await thumbColours(objs, src, bytes, deref(objs, cs[1]), depth + 1);
+    const hival = deref(objs, cs[2]);
+    if (!base || base.lut || !Number.isInteger(hival) || hival < 0 || hival > 255) return null;
+    let table = deref(objs, cs[3]);
+    if (table?.str != null) table = Uint8Array.from(table.str, (ch) => ch.charCodeAt(0) & 0xff);
+    else if (table?.stream != null) {
+      const raw = streamBytes(src, bytes, table.stream, table.num);
+      const d = raw && (await streamDecoded(objs, table, raw.data));
+      table = d && !d.why && !d.dct ? d.data : null;
+    }
+    else table = null;
+    if (!table || table.length < (hival + 1) * base.n) return null;
+    const lut = new Float32Array(hival + 1);
+    for (let i = 0; i <= hival; i++) {
+      const c = [];
+      for (let k = 0; k < base.n; k++) c.push(table[i * base.n + k] / 255);
+      lut[i] = lumOfComps(c, base.n);
+    }
+    return { n: 1, lut };
+  }
+  return null;
+}
+
+// Luminance (0 to 1) of each pixel of raw image samples, top row first.
+function samplesToLum(data, w, h, bpc, { n, lut }) {
+  if (![1, 2, 4, 8, 16].includes(bpc)) return null;
+  const row = Math.ceil((w * n * bpc) / 8);
+  if (data.length < row * h) return null;
+  const max = (1 << Math.min(bpc, 8)) - 1;
+  const at = (r, k) => {
+    if (bpc === 8) return data[r + k];
+    if (bpc === 16) return data[r + 2 * k];
+    const bit = k * bpc;
+    return (data[r + (bit >> 3)] >> (8 - bpc - (bit & 7))) & max;
+  };
+  const out = new Float32Array(w * h);
+  const c = new Array(n);
+  for (let y = 0; y < h; y++) {
+    const r = y * row;
+    for (let x = 0; x < w; x++) {
+      if (lut) {
+        out[y * w + x] = lut[Math.min(at(r, x), lut.length - 1)];
+        continue;
+      }
+      for (let k = 0; k < n; k++) c[k] = at(r, x * n + k) / max;
+      out[y * w + x] = lumOfComps(c, n);
+    }
+  }
+  return out;
+}
+
+// Width, height and components of a baseline or progressive JPEG, from its
+// frame header. null if there is none.
+function jpegFrame(d) {
+  if (d[0] !== 0xff || d[1] !== 0xd8) return null;
+  for (let i = 2; i + 9 < d.length; ) {
+    if (d[i] !== 0xff) return null;
+    const m = d[i + 1];
+    if (m === 0xff) {
+      i++;
+      continue;
+    }
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      return { h: (d[i + 5] << 8) | d[i + 6], w: (d[i + 7] << 8) | d[i + 8], n: d[i + 9] };
+    }
+    if (m === 0xd9 || m === 0xda) return null;
+    i += 2 + ((d[i + 2] << 8) | d[i + 3]);
+  }
+  return null;
+}
+
+// JPEG thumbnails decoded by pdf.js, the same way the page images are: each
+// is placed on a page of a small PDF made for the purpose. Returns
+// { w, h, lum } or null for each, in order.
+async function decodeJpegs(pdfjs, list) {
+  if (!list.length) return [];
+  const parts = [];
+  const offsets = [];
+  let size = 0;
+  const put = (x) => {
+    const b = typeof x === 'string' ? Uint8Array.from(x, (ch) => ch.charCodeAt(0) & 0xff) : x;
+    parts.push(b);
+    size += b.length;
+  };
+  const obj = (num, body, data) => {
+    offsets[num] = size;
+    put(`${num} 0 obj\n${body}\n`);
+    if (data) {
+      put('stream\n');
+      put(data);
+      put('\nendstream\n');
+    }
+    put('endobj\n');
+  };
+  put('%PDF-1.7\n');
+  const kids = list.map((_, k) => `${3 + 3 * k} 0 R`).join(' ');
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2, `<< /Type /Pages /Kids [${kids}] /Count ${list.length} >>`);
+  list.forEach((j, k) => {
+    const pg = 3 + 3 * k;
+    const cs = j.n === 1 ? '/DeviceGray' : j.n === 4 ? '/DeviceCMYK' : '/DeviceRGB';
+    const content = `q ${j.w} 0 0 ${j.h} 0 0 cm /Im0 Do Q`;
+    obj(pg, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${j.w} ${j.h}] /Resources << /XObject << /Im0 ${pg + 2} 0 R >> >> /Contents ${pg + 1} 0 R >>`);
+    obj(pg + 1, `<< /Length ${content.length} >>`, content);
+    obj(pg + 2, `<< /Type /XObject /Subtype /Image /Width ${j.w} /Height ${j.h} /BitsPerComponent 8 /ColorSpace ${cs} /Filter /DCTDecode /Length ${j.data.length} >>`, j.data);
+  });
+  const xref = size;
+  const count = 3 + 3 * list.length;
+  let table = `xref\n0 ${count}\n0000000000 65535 f \n`;
+  for (let num = 1; num < count; num++) table += `${String(offsets[num]).padStart(10, '0')} 00000 n \n`;
+  put(`${table}trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  const bytes = new Uint8Array(size);
+  for (let i = 0, o = 0; i < parts.length; o += parts[i].length, i++) bytes.set(parts[i], o);
+
+  const out = list.map(() => null);
+  let doc;
+  try {
+    doc = await openDocument(pdfjs, bytes);
+    for (let k = 0; k < list.length; k++) {
+      let page;
+      try {
+        page = await doc.getPage(k + 1);
+        const ops = await page.getOperatorList();
+        const at = ops.fnArray.indexOf(pdfjs.OPS.paintImageXObject);
+        const img = at < 0 ? null : await imagePixels(page, { objId: ops.argsArray[at]?.[0] ?? null });
+        out[k] = img && pixelsToLum(img);
+      } catch {
+        out[k] = null;
+      } finally {
+        try {
+          page?.cleanup();
+        } catch {
+          // nothing to free
+        }
+      }
+    }
+  } catch {
+    // not decoded
+  } finally {
+    if (doc) await closeDocument(doc);
+  }
+  return out;
+}
+
+// { w, h, lum } from pdf.js image data (kind 1: 1-bit grey, 2: RGB, 3: RGBA).
+function pixelsToLum(img) {
+  const { width: w, height: h, kind, data } = img || {};
+  if (!data || !(w > 0) || !(h > 0)) return null;
+  const n = w * h;
+  const row = Math.ceil(w / 8);
+  if (data.length < (kind === 1 ? row * h : kind === 2 ? n * 3 : kind === 3 ? n * 4 : Infinity)) return null;
+  const lum = new Float32Array(n);
+  for (let k = 0; k < n; k++) {
+    if (kind === 1) {
+      const x = k % w, y = (k / w) | 0;
+      lum[k] = (data[y * row + (x >> 3)] >> (7 - (x & 7))) & 1;
+    } else {
+      const o = k * (kind === 2 ? 3 : 4);
+      lum[k] = luminance([data[o] / 255, data[o + 1] / 255, data[o + 2] / 255]);
+    }
+  }
+  return { w, h, lum };
+}
+
+// ASCII85 and ASCIIHex data decoded; null if malformed.
+function ascii85(d) {
+  const out = [];
+  let group = 0, n = 0;
+  for (let i = 0; i < d.length; i++) {
+    const c = d[i];
+    if (c === 0x7e) break; // ~> ends it
+    if (c <= 0x20) continue;
+    if (c === 0x7a && n === 0) {
+      out.push(0, 0, 0, 0);
+      continue;
+    }
+    if (c < 0x21 || c > 0x75) return null;
+    group = group * 85 + (c - 0x21);
+    if (++n === 5) {
+      out.push((group >>> 24) & 255, (group >>> 16) & 255, (group >>> 8) & 255, group & 255);
+      group = 0;
+      n = 0;
+    }
+  }
+  if (n === 1) return null;
+  if (n) {
+    for (let k = n; k < 5; k++) group = group * 85 + 84;
+    const tail = [(group >>> 24) & 255, (group >>> 16) & 255, (group >>> 8) & 255, group & 255];
+    out.push(...tail.slice(0, n - 1));
+  }
+  return Uint8Array.from(out);
+}
+
+function asciiHex(d) {
+  const hex = latin1(d).split('>')[0].replace(/\s+/g, '');
+  if (/[^0-9a-f]/i.test(hex)) return null;
+  const out = new Uint8Array(Math.ceil(hex.length / 2));
+  for (let i = 0; i < out.length; i++) out[i] = parseInt((hex.slice(2 * i, 2 * i + 2) + '0').slice(0, 2), 16);
+  return out;
+}
+
+// Read one thumbnail: { w, h, lum } for raw and Flate pixels, { jpeg } for
+// DCT data that pdf.js decodes later, or { why } saying why it can't be read.
+// A stream's data with its filters undone: ASCII85 and ASCIIHex, then
+// Flate with an optional PNG predictor. A DCT stream comes back still
+// encoded, with { dct: true }. { why, filter } for anything else.
+async function streamDecoded(objs, dict, data) {
+  let filters = entry(objs, dict, 'Filter') ?? [];
+  let parms = entry(objs, dict, 'DecodeParms') ?? entry(objs, dict, 'DP') ?? null;
+  if (!Array.isArray(filters)) filters = [filters];
+  if (Array.isArray(parms)) parms = deref(objs, parms[filters.length - 1]);
+  const ABBR = { Fl: 'FlateDecode', DCT: 'DCTDecode', A85: 'ASCII85Decode', AHx: 'ASCIIHexDecode' };
+  filters = filters.map((f) => nameOf(deref(objs, f))).map((f) => ABBR[f] || f);
+  // Text encodings in front of the real one (Illustrator writes ASCII85).
+  while (filters[0] === 'ASCII85Decode' || filters[0] === 'ASCIIHexDecode') {
+    data = (filters.shift() === 'ASCII85Decode' ? ascii85 : asciiHex)(data);
+    if (!data) return { why: 'unreadable' };
+  }
+  if (filters.length > 1 || (filters[0] && filters[0] !== 'FlateDecode' && filters[0] !== 'DCTDecode')) {
+    return { why: 'filter', filter: filters.filter(Boolean).join(', ') || 'an unknown filter' };
+  }
+  if (filters[0] === 'DCTDecode') return { data, dct: true };
+  if (filters[0] === 'FlateDecode') {
+    data = await inflate(data);
+    if (!data) return { why: 'unreadable' };
+    const pred = entry(objs, parms, 'Predictor') ?? 1;
+    if (pred >= 10) {
+      const colors = entry(objs, parms, 'Colors') ?? 1;
+      const pbpc = entry(objs, parms, 'BitsPerComponent') ?? 8;
+      const cols = entry(objs, parms, 'Columns') ?? 1;
+      data = unpredict(data, Math.ceil((colors * pbpc * cols) / 8), Math.max(1, Math.ceil((colors * pbpc) / 8)));
+      if (!data) return { why: 'unreadable' };
+    } else if (pred !== 1) return { why: 'filter', filter: `FlateDecode with predictor ${pred}` };
+  }
+  return { data };
+}
+
+async function readThumb(objs, src, bytes, num) {
+  const dict = objDict(objs, num);
+  if (!(dict instanceof Map) || dict.stream == null) return { why: 'unreadable' };
+  const s = streamBytes(src, bytes, dict.stream, num);
+  if (!s) return { why: 'unreadable' };
+  if (s.data.length > THUMB_BYTES) return { why: 'big' };
+  const w = entry(objs, dict, 'Width');
+  const h = entry(objs, dict, 'Height');
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1) return { why: 'unreadable' };
+  if (Math.max(w, h) > THUMB_SIDE) return { why: 'big', w, h };
+  const d = await streamDecoded(objs, dict, s.data);
+  if (d.why) return d;
+  if (d.dct) {
+    const f = jpegFrame(d.data);
+    if (!f || f.w !== w || f.h !== h || ![1, 3, 4].includes(f.n)) return { why: 'unreadable' };
+    return { jpeg: { data: d.data, w, h, n: f.n } };
+  }
+  const cs = await thumbColours(objs, src, bytes, entry(objs, dict, 'ColorSpace') ?? entry(objs, dict, 'CS'));
+  const bpc = entry(objs, dict, 'BitsPerComponent') ?? entry(objs, dict, 'BPC');
+  if (!cs || !Number.isInteger(bpc)) return { why: 'colours' };
+  const lum = samplesToLum(d.data, w, h, bpc, cs);
+  return lum ? { w, h, lum } : { why: 'unreadable' };
+}
+
+// What page p draws, in drawing order, as far as a thumbnail can tell:
+// covers (solid dark boxes in the page content: filled rectangles, dark
+// pasted images and black bars in a scan) and everything else that paints,
+// which breaks up a cover where it is drawn on top of it in another tone.
+function thumbItems(p) {
+  const items = [];
+  const clipped = (x) => (x.clip ? intersect(x.box, x.clip) : x.box);
+  for (const r of p.rects) {
+    if (r.ocHidden || !(r.alpha > 0)) continue;
+    const box = clipped(r);
+    if (!(area(box) > 0)) continue;
+    const solid = r.opaque && !r.pattern;
+    const cover = solid && !r.annot && !r.shaped && r.lum < DARK && coverage(p.view, box) < 0.9;
+    items.push({ idx: r.idx, box, lum: solid ? r.lum : NaN, cover });
+  }
+  for (const s of p.shapes) {
+    if (!s.ocHidden && s.alpha > 0) items.push({ idx: s.idx, box: clipped(s), lum: s.pattern || !s.opaque ? NaN : s.lum });
+  }
+  for (const s of p.strokes) {
+    if (s.ocHidden || !(s.alpha > 0)) continue;
+    for (const b of s.bands.length ? s.bands : [s]) items.push({ idx: s.idx, box: b.box, lum: s.opaque ? s.lum : NaN });
+  }
+  for (const im of p.images) {
+    if (im.ocHidden) continue;
+    const ib = im.cover && !im.annot ? imageBox(im, p.view) : null;
+    items.push({ idx: im.idx, box: im.box, lum: ib?.dark ? 0 : NaN, cover: !!ib?.dark && !ib.page && coverage(p.view, im.box) < 0.9 });
+    if (!im.annot) for (const box of im.scan?.bars || []) items.push({ idx: im.idx + 0.5, box, lum: 0.1, cover: true });
+  }
+  for (const r of p.runs) {
+    if (r.ocHidden || r.mode % 4 === 3 || !(r.alpha > 0) || !r.box) continue;
+    items.push({ idx: r.idx, box: r.box, lum: r.lum });
+  }
+  return items.sort((a, b) => a.idx - b.idx);
+}
+
+// Compare a decoded thumbnail with page p. Each cover is judged on the
+// thumbnail pixels that lie fully inside it and that nothing drawn later
+// breaks up: 'shown' (the thumbnail has the box, also allowing it to sit a
+// pixel off), 'before' (the area is lighter than the box and holds marks,
+// like the words it now hides), 'blank' (lighter, but plain paper) or
+// 'small' (too few pixels to judge). A cover broken up by what is drawn on
+// it (white letters on a black banner) is not judged.
+function judgeThumb(p, t, items) {
+  const { w, h, lum } = t;
+  const [x0, y0, x1, y1] = p.view;
+  const rot = p.rotate || 0;
+  const [pw, ph] = rot % 180 ? [y1 - y0, x1 - x0] : [x1 - x0, y1 - y0];
+  if (!(pw > 0 && ph > 0) || Math.abs(Math.log((w / h) / (pw / ph))) > Math.log(1 + THUMB_ASPECT)) return { why: 'shape' };
+  const sx = w / pw, sy = h / ph;
+  const at = (x, y) =>
+    rot === 90 ? [y - y0, x - x0] : rot === 180 ? [x1 - x, y - y0] : rot === 270 ? [y1 - y, x1 - x] : [x - x0, y1 - y];
+  const toThumb = (b) => {
+    const [ax, ay] = at(b[0], b[1]);
+    const [bx, by] = at(b[2], b[3]);
+    return [Math.min(ax, bx) * sx, Math.min(ay, by) * sy, Math.max(ax, bx) * sx, Math.max(ay, by) * sy];
+  };
+  const owner = new Int32Array(w * h).fill(-1);
+  const tone = new Float32Array(w * h);
+  const covers = [];
+  const eps = 1e-6;
+  for (const it of items) {
+    const [u0, v0, u1, v1] = toThumb(it.box);
+    if (it.cover) {
+      // Pixels fully inside.
+      const i0 = Math.max(0, Math.ceil(u0 - eps)), i1 = Math.min(w, Math.floor(u1 + eps));
+      const j0 = Math.max(0, Math.ceil(v0 - eps)), j1 = Math.min(h, Math.floor(v1 + eps));
+      const id = covers.length;
+      covers.push({ box: it.box, lum: it.lum, inside: Math.max(0, i1 - i0) * Math.max(0, j1 - j0) });
+      for (let j = j0; j < j1; j++) {
+        for (let i = i0; i < i1; i++) {
+          owner[j * w + i] = id;
+          tone[j * w + i] = it.lum;
+        }
+      }
+    } else {
+      // Pixels it touches.
+      const i0 = Math.max(0, Math.floor(u0)), i1 = Math.min(w, Math.ceil(u1));
+      const j0 = Math.max(0, Math.floor(v0)), j1 = Math.min(h, Math.ceil(v1));
+      for (let j = j0; j < j1; j++) {
+        for (let i = i0; i < i1; i++) {
+          const k = j * w + i;
+          if (owner[k] >= 0 && !(Math.abs(it.lum - tone[k]) <= THUMB_ERASE)) owner[k] = -1;
+        }
+      }
+    }
+  }
+  if (!covers.length) return { none: true };
+  const kept = covers.map(() => []);
+  for (let k = 0; k < owner.length; k++) if (owner[k] >= 0) kept[owner[k]].push(k);
+  // The paper: a light percentile of the whole thumbnail.
+  const sample = [];
+  const step = Math.max(1, Math.floor(lum.length / 4096));
+  for (let k = 0; k < lum.length; k += step) sample.push(lum[k]);
+  sample.sort((a, b) => a - b);
+  const paper = sample[Math.floor(0.9 * (sample.length - 1))];
+  for (const [id, c] of covers.entries()) {
+    const px = kept[id];
+    if (px.length < THUMB_MIN_PX) {
+      c.state = c.inside < THUMB_MIN_PX ? 'small' : 'broken';
+      continue;
+    }
+    // Shown if, at some shift of up to one pixel, most of the area is as
+    // dark as the box.
+    let shown = false;
+    for (let dy = -1; dy <= 1 && !shown; dy++) {
+      for (let dx = -1; dx <= 1 && !shown; dx++) {
+        let lighter = 0;
+        for (const k of px) {
+          const x = Math.min(w - 1, Math.max(0, (k % w) + dx));
+          const y = Math.min(h - 1, Math.max(0, ((k / w) | 0) + dy));
+          if (lum[y * w + x] > c.lum + THUMB_LIGHT) lighter++;
+        }
+        shown = lighter < THUMB_SHOWS * px.length;
+      }
+    }
+    if (shown) {
+      c.state = 'shown';
+      continue;
+    }
+    let lo = 1, hi = 0, sum = 0;
+    for (const k of px) {
+      lo = Math.min(lo, lum[k]);
+      hi = Math.max(hi, lum[k]);
+      sum += lum[k];
+    }
+    c.state = hi - lo >= THUMB_RANGE || sum / px.length < paper - THUMB_INK ? 'before' : 'blank';
+  }
+  return { covers: covers.filter((c) => c.state !== 'broken') };
+}
+
+const THUMB_FIX =
+  'Save a copy without page thumbnails: in Acrobat, use File > Save as Other > Optimized PDF and discard embedded page thumbnails, or print to a new PDF. Then check the new file.';
+
+async function checkThumbnails(pdfjs, pages, raw, out) {
+  const withCovers = [];
+  for (const p of pages) {
+    // Redaction boxes sit on pages with text (a scan's OCR layer counts);
+    // dark shapes in artwork or an icon with no text are not covers.
+    if (!p.ref || !p.runs.some((r) => clean(r.str))) continue;
+    const items = thumbItems(p);
+    if (items.some((it) => it.cover)) withCovers.push({ p, items });
+  }
+  if (!withCovers.length) return;
+  const src = raw.src();
+  // Strings and streams of an encrypted file are stored encrypted.
+  if (encrypted(src) || !/\/Thumb\b|\/ObjStm\b/.test(src)) return;
+  const objs = await raw.objs();
+  const found = [];
+  let skipped = 0;
+  for (const { p, items } of withCovers) {
+    const page = objDict(objs, p.ref.num);
+    const ref = page instanceof Map ? page.get('Thumb') : null;
+    if (ref?.ref == null) continue;
+    if (found.length >= THUMB_MAX) {
+      skipped++;
+      continue;
+    }
+    found.push({ p, items, t: await readThumb(objs, src, raw.bytes, ref.ref).catch(() => ({ why: 'unreadable' })) });
+  }
+  const jpegs = found.filter((x) => x.t.jpeg);
+  const decoded = await decodeJpegs(pdfjs, jpegs.map((x) => x.t.jpeg)).catch(() => []);
+  jpegs.forEach((x, k) => {
+    x.t = decoded[k] || { why: 'unreadable' };
+  });
+
+  for (const { p, items, t } of found) {
+    const r = t.why ? t : judgeThumb(p, t, items);
+    if (r.none) continue;
+    const size = t.w ? `${t.w} x ${t.h} pixels` : null;
+    const has = `Page ${p.n} keeps a small picture of itself (a page thumbnail${size ? `, ${size}` : ''}), drawn by the tool that saved the file.`;
+    const before = (r.covers || []).filter((c) => c.state === 'before');
+    const blank = (r.covers || []).filter((c) => c.state === 'blank');
+    const shown = (r.covers || []).filter((c) => c.state === 'shown');
+    const small = (r.covers || []).filter((c) => c.state === 'small');
+    const marks = (list) => ({ rect: round2(list.reduce((b, c) => union(b, c.box), null)), rects: list.map((c) => round2(c.box)) });
+    const boxes = (list) => (list.length === 1 ? 'a solid box' : `${list.length} solid boxes`);
+    if (before.length) {
+      out.push({
+        check: 'revisions',
+        severity: 'leak',
+        page: p.n,
+        ...marks(before),
+        title: `Page thumbnail on page ${p.n} shows the page before redaction`,
+        detail: `${has} Where the page now shows ${boxes(before)}, the thumbnail shows lighter pixels with marks in them, like the words that were there before the ${before.length === 1 ? 'box went' : 'boxes went'} on. Viewers show thumbnails in their side panel, and anyone can take the picture out of the file and enlarge it.`,
+        fix: THUMB_FIX,
+      });
+      continue;
+    }
+    let why = null;
+    let rects = {};
+    if (blank.length) {
+      why = `Where the page now shows ${boxes(blank)}, the thumbnail shows plain paper, so it was drawn before the ${blank.length === 1 ? 'box went' : 'boxes went'} on. At its size no marks show there, but a larger view of it may still give something away.`;
+      rects = marks(blank);
+    } else if (small.length && !shown.length) {
+      why = `The boxes on the page are too small at the thumbnail's size to compare it with the page, so blackbar can't tell whether it was drawn before they went on.`;
+      rects = marks(small);
+    } else if (t.why || r.why) {
+      const reason = {
+        filter: `It is stored with ${t.filter}, which blackbar does not decode`,
+        big: `It is larger than blackbar reads (${THUMB_SIDE} pixels on its longest side)`,
+        colours: 'Its colours are stored in a way blackbar does not read',
+        unreadable: 'It could not be decoded',
+        shape: 'Its shape does not match the page',
+      }[t.why || r.why];
+      why = `${reason}, so blackbar could not compare it with the boxes on the page. If it was drawn before they went on, it still shows what they cover.`;
+    }
+    if (!why) continue;
+    out.push({
+      check: 'revisions',
+      severity: 'warn',
+      page: p.n,
+      ...rects,
+      title: `Page thumbnail on page ${p.n} stored in the file`,
+      detail: `${has} ${why}`,
+      fix: THUMB_FIX,
+    });
+  }
+  if (skipped) {
+    out.push({
+      check: 'revisions',
+      severity: 'warn',
+      page: null,
+      rect: null,
+      title: `${plural(skipped, 'more page thumbnail')} not compared`,
+      detail: `Only the first ${THUMB_MAX} page thumbnails on pages with boxes are compared, so a long file stays quick to check. The rest are still stored in the file, and any of them drawn before the boxes went on shows what they cover.`,
+      fix: THUMB_FIX,
     });
   }
 }
@@ -3586,8 +4199,17 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     }
     const info = await checkMetadata(doc, by.metadata);
     await checkAttachments(doc, pages, by.attachments);
-    await checkOutside(doc, pages, input, by, by.outside);
+    // The file's text and its objects read straight from the bytes, shared
+    // by the checks that need them and read at most once.
+    let srcText, objsRead;
+    const rawFile = {
+      src: () => (srcText ??= latin1(input)),
+      objs: () => (objsRead ??= rawObjects(rawFile.src(), input)),
+      bytes: input,
+    };
+    await checkOutside(doc, pages, input, by, by.outside, rawFile);
     const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalWords);
+    await checkThumbnails(pdfjs, pages, rawFile, by.revisions).catch(() => null);
     tick();
 
     const status = (id) => {
