@@ -4,6 +4,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
 ### Added
 
 - Text outside the page now also treats words hidden by the Hidden text check (white, tiny, clipped or cropped) as hidden, so a bookmark that repeats white text is a leak. Comments and links flagged hidden, which pdf.js leaves out of a page's annotations, are read too. Checked against bookmarks, comments, form fields and links written by Apple's PDFKit.
