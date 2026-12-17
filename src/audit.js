@@ -2528,6 +2528,33 @@ async function pageWords(doc, n) {
   return words;
 }
 
+// Words in page n's comments and form field values (any annotation's
+// /Contents, hidden ones included): text extraction leaves them out.
+async function annotWords(doc, n) {
+  const page = await doc.getPage(n);
+  const all = await page.getAnnotations({ intent: 'any' }).catch(() => []);
+  const words = [];
+  for (const a of all) {
+    if (a.subtype === 'Popup') continue; // shows its parent's text, counted there
+    const t = annotText(a)?.text || clean(a.contentsObj?.str || '');
+    for (const w of t.split(/\s+/)) if (w) words.push({ w, box: a.rect ? normRect(a.rect) : null });
+  }
+  return words;
+}
+
+// Words of `old` not in `now` (arrays of { w }), compared by wordKey.
+function removedWords(old, now) {
+  const left = new Map();
+  for (const w of now) for (const k of wordKey(w.w)) left.set(k, (left.get(k) || 0) + 1);
+  const removed = [];
+  for (const ow of old) {
+    const keys = wordKey(ow.w);
+    if (keys.every((k) => (left.get(k) || 0) > 0)) for (const k of keys) left.set(k, left.get(k) - 1);
+    else removed.push(ow);
+  }
+  return removed;
+}
+
 // What a word says, for telling whether an earlier version's word is still
 // on the page: its letters and digits, case folded ("Column…" and "column").
 // Punctuation and symbols alone (a lone "/") say nothing: no keys. Any other
@@ -3399,6 +3426,12 @@ async function onlyAddsAnnotations(ctx, sections, cut) {
     }
     const oldObj = await objectOf(ctx, num, was, before);
     if (!oldObj || !(await same(oldObj, newObj, num))) return false;
+    // A page that lost an annotation (and the text it holds) did not only add.
+    if (oldObj.body !== newObj.body && isPageDict(oldObj)) {
+      const annots = (o) => refsIn(o.val.map.get('Annots') || { t: 'null' }).map((r) => `${r.v} ${r.gen}`);
+      const kept = new Set(annots(newObj));
+      if (annots(oldObj).some((k) => !kept.has(k))) return false;
+    }
   }
   return true;
 }
@@ -3568,6 +3601,13 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
         shared = null;
       }
       for (let n = 1; n <= old.numPages; n++) {
+        // Comments and field values: not in the text, and not covered by
+        // `shared` (which ignores /Annots), so compared on every page.
+        const oldNotes = await annotWords(old, n);
+        if (oldNotes.length) {
+          const gone = removedWords(oldNotes, n <= doc.numPages ? await annotWords(doc, n) : []);
+          if (gone.length) found.push({ n, removed: gone, notes: true });
+        }
         // Same objects as now: the text is the current page's, skipped below.
         if (shared && (await shared(n).catch(() => false))) continue;
         const oldWords = await pageWords(old, n);
@@ -3599,14 +3639,27 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
       seen.add(key);
       out.push(f);
     }
-    for (const { n, removed } of found) {
+    for (const { n, removed, notes } of found) {
       const recovered = removed.map((x) => x.w).join(' ');
-      const key = `${n}|${recovered}`;
+      const key = `${notes ? 'note|' : ''}${n}|${recovered}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const exists = n <= doc.numPages;
       let box = null;
-      for (const x of removed) box = union(box, x.box);
+      for (const x of removed) if (x.box) box = union(box, x.box);
+      if (notes) {
+        out.push({
+          check: 'revisions',
+          severity: 'leak',
+          page: exists ? n : null,
+          rect: exists && box ? round2(box) : null,
+          title: `Earlier version of page ${n} still has a removed comment`,
+          detail: `The file still contains an earlier saved version, and in it a comment or form field on ${exists ? 'this page' : 'that page'} holds ${plural(removed.length, 'word')} that the current version no longer has. Deleting the comment and saving only added a change to the end of the file, so anyone can cut the file back to the earlier version and open the comment again.`,
+          fix: REVISION_FIX,
+          recovered,
+        });
+        continue;
+      }
       out.push({
         check: 'revisions',
         severity: 'leak',
