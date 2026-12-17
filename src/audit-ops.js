@@ -486,8 +486,9 @@ function fontInfo(page, id, cache) {
  *           had subpaths that are not rectangles, else null;
  *           clip: bounding box of the active clipping path, or null: box
  *           itself is not cut to it)
- *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm }
+ *   image: { box, idx, annot, ocHidden, cover, objId, inline, alpha, smask, ctm, paint, mask }
  *          (cover: a single image placement; objId / inline: where its pixels are;
+ *           mask: a single stencil mask's { data, width, height }, data its bits or their objId;
  *           ctm: maps the image's unit square onto the page)
  *   shape: { box, idx, rgb, lum, alpha, pattern, opaque, masked, blend, ocHidden, annot, path, clip }
  *          (bounding box of a fill that is not a rectangle: rounded boxes,
@@ -1022,9 +1023,18 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
               cover: one,
               objId: op === 'paintImageXObject' && typeof args?.[0] === 'string' ? args[0] : null,
               inline: op === 'paintInlineImageXObject' ? args?.[0] ?? null : null,
+              // A single stencil mask: its bits (in page.objs, or inline),
+              // so checkHidden can tell where it paints and where it leaves
+              // the page beneath showing.
+              mask: op === 'paintImageMaskXObject' && args?.[0] ? args[0] : null,
               alpha: g.alpha,
               smask: g.smask,
               ctm: g.ctm,
+              // A stencil mask paints the current fill colour: kept in the
+              // same shape as a rect, so paintsColour can judge it.
+              paint: op.startsWith('paintImageMask')
+                ? { rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, pattern: g.pattern && !g.smask }
+                : null,
             });
           }
         }

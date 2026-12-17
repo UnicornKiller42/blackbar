@@ -63,6 +63,17 @@ test('recovered text is labelled with where it was found', () => {
   assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a white line on page 1' }), 'Text found under the line:');
   assert.equal(app.recoveredLabel({ check: 'revisions', title: 'x' }), 'Text found in the earlier version:');
   assert.equal(app.recoveredLabel({ check: 'hidden', title: 'x' }), 'Text found in the file:');
+  assert.equal(app.recoveredLabel({ check: 'hidden', title: 'Hidden text in a form field on page 1' }), 'Text found in the form field:');
+  assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Form field text under a black box on page 1' }), 'Text found under the box:');
+});
+
+test('the Hidden text check names layers, pictures and form fields in its one-line summary', () => {
+  const js = read('src/app.js');
+  const about = js.match(/hidden: \{ name: 'Hidden text', about: '([^']+)' \}/)[1];
+  assert.match(about, /hidden-layer/);
+  assert.match(about, /pictures/);
+  assert.match(about, /form field/);
+  assert.ok(!/\bsafe/i.test(about));
 });
 
 test('findings link to their outlines on the page, by click and by keyboard focus', () => {

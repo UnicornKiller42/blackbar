@@ -33,6 +33,9 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - Scanned pages are checked for grey bars too: flat fills of one tone clearly darker than the page's paper (such as mid-grey bars of luminance 0.3 to 0.6), at least 8 x 24 pt, with paper around them and no letters inside. They are reported like black bars, as "grey bar". Photos, halftone areas and shaded table headers with text in them are not taken for bars.
 - White-out on scanned pages is reported when the OCR text layer holds two or more real words over a part of the scan with no ink at all: "Words in the text layer over a blank area of the scan". The image was edited after text recognition ran, so the words are still in the file. OCR a couple of points off the printed text, and a text layer that does not line up with the image at all, are not reported.
 - Each verdict now has one plain sentence saying what it means and what to do, clicking a finding jumps to its outline(s), recovered text is labelled, and a "Scanned page" sample shows how scans are read.
+- White or near-white text is reported as hidden text when it sits on a white part of a photo, a bright sky, the empty part of a stencil logo, or a box, image or mask in a layer that is switched off. When only part of a line sits on white, just those words are listed.
+- A form field value drawn in white on a white or empty field background is reported as "Hidden text in a form field".
+- When the given paths hold no PDF, `--sarif <file>` still writes a SARIF log with no results and a notification saying so, so the code scanning upload step has a log to read.
 
 ### Changed
 
@@ -43,6 +46,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - The How it works link stays reachable on narrow phone screens as a small ? button.
 - README and How it works describe what each check catches today and list plainly what blackbar can't catch.
 - A redaction mark with no text under it no longer says it was never applied, since some tools apply marks and keep them.
+- When the paths given to the command line or the Action's `path` input match no PDF at all, the check now exits with code 2 and the message "no PDF files found in the given paths". A workflow that can run with no PDFs should limit itself with a `paths` filter on its trigger.
+- The SARIF fingerprint key is now `blackbarFinding/v2` instead of `blackbarFinding/v1`. Two findings of the same kind on one page get separate fingerprints, and each result carries its box. Alerts already uploaded to code scanning are matched afresh once, so old ones close and the same findings open as new ones.
 
 ### Fixed
 
@@ -76,6 +81,11 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - An image whose decoded pixels come back in a shape blackbar does not expect now gives a warning for that image instead of failing the whole check.
 - Fewer false alarms found by checking a second set of 136 PDFs that ship with macOS and its apps: a line too long for its page, such as a long link in a LaTeX manual, that runs off the right edge of a page that was never cropped is no longer reported as text outside the visible page. Text on a cropped page, and lines set wholly off the page, are still reported. Text on the display of a device drawn on an icon-sized page is no longer reported as too small to read, and the stem of an exclamation mark drawn as a shape (in a warning sign, say) no longer gets a box width warning.
 - Fewer false alarms found by checking a third set of 140 PDFs, half of them iOS simulator artwork: a white check mark, star or exclamation mark on an icon-sized page is no longer reported as white text (white letters or digits still are), and a glyph next to a box filled through an icon-shaped clip, such as a music note, is no longer reported as black text on a black box. A box filled through a rounded clip still counts. Words in an earlier saved version that only changed case, or that the current version splits by switching font mid-word, are no longer reported as removed text.
+- A file with long runs of percent signs could make the Earlier versions check hang. It now finishes normally.
+- The Action passes its `path` input after `--`, so a path word starting with `-` can no longer turn into an option. Globs and several space-separated paths still work, and every word in `path` is read as a path.
+- File names, titles and recovered text from the PDF are escaped before the command line prints them, so a control character in a file name cannot start a GitHub workflow command or reach the terminal.
+- The command line follows folders reached through symbolic links, and a link loop is walked only once.
+- Piping the command line's output into a reader that stops early, such as `head`, no longer causes an error.
 
 ## [0.1.0] - 2026-12-14
 

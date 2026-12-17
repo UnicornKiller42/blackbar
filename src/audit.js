@@ -206,6 +206,64 @@ function pixelStats(img) {
   return { transparent, dark: hi < DARK };
 }
 
+// Text painted in a light colour (or fully transparent): it can only be read
+// on something coloured beneath it.
+const lightText = (run) => [0, 2, 4, 6].includes(run.mode % 8) && (run.lum > LIGHT || run.alpha === 0);
+
+// Indices of the light runs drawn on top of image im where the image itself
+// is near white: every glyph centre that falls on the image lands on a pixel
+// that, at its own and the image's opacity over a white page, is lighter than
+// LIGHT. Such an image is no background for white text. Only the pixel under
+// each glyph centre is read, so the white part of a picture that is dark
+// elsewhere counts as white. { runs, glyphs }: those runs, and every glyph of
+// a light run whose centre lands on a light pixel (for lines only partly on
+// white, see checkHidden). Null if the pixels are in a shape not handled.
+function whiteUnderText(model, im, img) {
+  const { width: w, height: h, kind, data } = img || {};
+  const m = im.ctm;
+  if (!data || !m || !(w > 0) || !(h > 0)) return null;
+  const row = Math.ceil(w / 8);
+  const need = kind === 1 ? row * h : kind === 2 ? w * h * 3 : kind === 3 ? w * h * 4 : Infinity;
+  if (data.length < need) return null;
+  const det = m[0] * m[3] - m[1] * m[2];
+  if (!det) return null;
+  const fade = im.alpha >= 0 && im.alpha <= 1 ? im.alpha : 1;
+  // Luminance seen at (x, y) on the page, or null off the image.
+  const seen = (x, y) => {
+    const dx = x - m[4], dy = y - m[5];
+    const u = (m[3] * dx - m[2] * dy) / det;
+    const v = (m[0] * dy - m[1] * dx) / det;
+    if (u < 0 || u >= 1 || v <= 0 || v > 1) return null;
+    const px = Math.min(w - 1, Math.floor(u * w));
+    const py = Math.min(h - 1, Math.floor((1 - v) * h));
+    let lum, a = 1;
+    if (kind === 1) lum = (data[py * row + (px >> 3)] >> (7 - (px & 7))) & 1;
+    else {
+      const o = (py * w + px) * (kind === 2 ? 3 : 4);
+      lum = luminance([data[o] / 255, data[o + 1] / 255, data[o + 2] / 255]);
+      if (kind === 3) a = data[o + 3] / 255;
+    }
+    a *= fade;
+    return a * lum + (1 - a);
+  };
+  const runs = new Set(), glyphs = new Set();
+  for (const run of model.runs) {
+    if (run.idx < im.idx || !lightText(run) || !overlaps(run.box, im.box)) continue;
+    let on = 0, light = true;
+    for (const gi of run.glyphs) {
+      const g = model.glyphs[gi];
+      if (g.space) continue;
+      const lum = seen(...center(g.box));
+      if (lum === null) continue;
+      on++;
+      if (lum <= LIGHT) light = false;
+      else glyphs.add(gi);
+    }
+    if (on && light) runs.add(run.idx);
+  }
+  return { runs, glyphs };
+}
+
 // Glyphs (drawn before the image) that show through transparent pixels of an
 // RGBA image: a signature or stamp on top of a line hides nothing. Five points
 // inside each glyph are looked up; a glyph is clear if two or more fall on
@@ -855,24 +913,43 @@ async function readPage(pdfjs, page, n, ocConfig, docBands) {
   const tiled = scanTiles(model.images, view);
   for (const im of model.images) {
     if (!im.cover || im.annot || im.ocHidden) {
+      // A stencil mask with light text on it: its bits say where it paints
+      // (0) and where the page beneath shows (1), which is how
+      // whiteUnderText reads a 1-bit image.
+      if (im.mask && !im.annot && !im.ocHidden && model.runs.some((r) => r.idx > im.idx && lightText(r) && overlaps(r.box, im.box))) {
+        const { data, width, height } = im.mask;
+        const bits = typeof data === 'string' ? (await imagePixels(page, { objId: data }))?.data : data;
+        try {
+          im.whiteUnder = whiteUnderText(model, im, { kind: 1, width, height, data: bits });
+        } catch {
+          im.whiteUnder = undefined;
+        }
+      }
+      im.mask = null;
       im.inline = null;
       continue;
     }
     const pageSized = coverage(view, im.box) >= SCAN_PAGE || tiled.has(im);
+    // Light text drawn on the image: checkHidden needs to know whether the
+    // image is white where that text sits.
+    const lightOnTop = model.runs.some((r) => r.idx > im.idx && lightText(r) && overlaps(r.box, im.box));
     if (
       model.runs.some((r) => (r.idx < im.idx || pageSized) && overlaps(r.box, im.box)) ||
-      textAnnots.some((b) => overlaps(b, im.box))
+      textAnnots.some((b) => overlaps(b, im.box)) ||
+      lightOnTop
     ) {
       const img = await imagePixels(page, im);
       // Pixels pdf.js hands over in a shape nothing here expected must not
       // fail the whole audit: the image is then one whose pixels could not
       // be read, which is a warning.
       try {
+        if (lightOnTop) im.whiteUnder = whiteUnderText(model, im, img);
         im.pixels = pixelStats(img);
         if (im.pixels?.transparent) im.clear = clearGlyphs(model, im, img);
         else if (pageSized && im.alpha >= 0.99 && !im.smask) im.scan = scanOf(img, im, view, model, tiled.has(im));
       } catch {
         im.pixels = null;
+        im.whiteUnder = undefined;
         im.clear = undefined;
         im.scan = undefined;
       }
@@ -2087,7 +2164,25 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     if (overlaps(box, p.view)) gr.box = union(gr.box, intersect(box, p.view));
   };
 
+  // Text fields by annotation id, for the value drawn in their appearance.
+  const fields = new Map((p.annotations || []).filter((a) => a.fieldType === 'Tx' && a.id).map((a) => [a.id, a]));
   for (const run of p.runs) {
+    if (run.annot && fields.has(run.annot) && clean(run.str) && !run.ocHidden) {
+      // A field's value drawn white (or near white) with nothing coloured
+      // under it, in its own appearance or on the page beneath, and no dark
+      // /MK /BG for a viewer to redraw it on: the value can't be seen.
+      const bg = fields.get(run.annot).backgroundColor;
+      const darkBg = bg?.length === 3 && luminance([bg[0] / 255, bg[1] / 255, bg[2] / 255]) <= LIGHT;
+      const [cx, cy] = center(run.box);
+      const own = (r) => r.idx < run.idx && (!r.annot || r.annot === run.annot) && !r.ocHidden && contains(r.box, cx, cy);
+      const coloured =
+        darkBg ||
+        p.rects.some((r) => own(r) && paintsColour(r)) ||
+        p.shapes.some((r) => own(r) && paintsColour(r)) ||
+        p.images.some((im) => own(im) && !im.whiteUnder?.runs.has(run.idx) && (!im.paint || paintsColour(im.paint)));
+      if ([0, 2, 4, 6].includes(run.mode % 8) && run.lum > LIGHT && run.alpha > 0 && !coloured) add('field', run);
+      continue;
+    }
     if (run.annot || !clean(run.str)) continue;
     const visibleGlyphs = run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space);
     if (!visibleGlyphs.length) continue;
@@ -2110,25 +2205,93 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     // Already reported as covered by a box: don't double count here.
     if (run.glyphs.every((i) => underGlyphs.has(i) || p.glyphs[i].space)) continue;
     const fills = mode === 0 || mode === 2 || mode === 4 || mode === 6;
-    // Drawn over a fill, shape or image painted before it.
+    // Drawn over a fill, shape or image painted before it. Not one in a
+    // layer that is switched off (it is not shown), and not an image that is
+    // near white where this text sits (whiteUnderText), and not a stencil
+    // mask painted in a near-white fill. An image whose pixels could not be
+    // read still counts.
     const onColour = () => {
       const [cx, cy] = center(run.box);
-      const beneath = (r) => r.idx < run.idx && !r.annot && paintsColour(r) && contains(r.box, cx, cy);
+      const beneath = (r) => r.idx < run.idx && !r.annot && !r.ocHidden && paintsColour(r) && contains(r.box, cx, cy);
       const at = [cx, cy, cx, cy];
       nearRects ??= bandIndex(p.rects);
       nearShapes ??= bandIndex(p.shapes);
       return (
         nearRects(at, beneath).length > 0 ||
         nearShapes(at, beneath).length > 0 ||
-        p.images.some((im) => im.idx < run.idx && !im.annot && contains(im.box, cx, cy))
+        p.images.some(
+          (im) =>
+            im.idx < run.idx && !im.annot && !im.ocHidden && !im.whiteUnder?.runs.has(run.idx) &&
+            (!im.paint || paintsColour(im.paint)) && contains(im.box, cx, cy),
+        )
       );
     };
-    if (fills && (run.lum > LIGHT || run.alpha === 0) && !onColour()) {
+    // The words of a light line whose every glyph centre is on nothing
+    // coloured: whole words of 3 or more letters, so a headline that
+    // overhangs its banner by a letter or two, or by a short word, has none.
+    // { glyphs, coloured }: coloured if any glyph is on colour.
+    const bareWords = () => {
+      nearRects ??= bandIndex(p.rects);
+      nearShapes ??= bandIndex(p.shapes);
+      const bare = (gi) => {
+        const [cx, cy] = center(p.glyphs[gi].box);
+        const at = [cx, cy, cx, cy];
+        const beneath = (r) => r.idx < run.idx && !r.annot && !r.ocHidden && paintsColour(r) && contains(r.box, cx, cy);
+        return !(
+          nearRects(at, beneath).length ||
+          nearShapes(at, beneath).length ||
+          p.images.some(
+            (im) =>
+              im.idx < run.idx && !im.annot && !im.ocHidden && !im.whiteUnder?.glyphs.has(gi) &&
+              (!im.paint || paintsColour(im.paint)) && contains(im.box, cx, cy),
+          )
+        );
+      };
+      const glyphs = [];
+      let word = [], coloured = false;
+      const flush = () => {
+        const isBare = word.map(bare);
+        if (isBare.some((b) => !b)) coloured = true;
+        const letters = word.filter((gi) => LETTER_OR_DIGIT.test(p.glyphs[gi].ch)).length;
+        if (letters >= 3 && isBare.every(Boolean) && word.some((gi) => !underGlyphs.has(gi))) word.forEach((gi) => hid.add(gi));
+        word = [];
+      };
+      const hid = new Set();
+      for (const gi of run.glyphs) {
+        if (p.glyphs[gi].space) flush();
+        else word.push(gi);
+      }
+      flush();
+      // The hidden words, with the spaces between neighbouring ones.
+      let last = false;
+      run.glyphs.forEach((gi, k) => {
+        if (hid.has(gi)) glyphs.push(p.glyphs[gi]), (last = true);
+        else if (!p.glyphs[gi].space) last = false;
+        else if (last && hid.has(run.glyphs.slice(k + 1).find((j) => !p.glyphs[j].space))) glyphs.push(p.glyphs[gi]);
+      });
+      return { glyphs, coloured };
+    };
+    const light = fills && (run.lum > LIGHT || run.alpha === 0);
+    if (light && !onColour()) {
       // A white symbol on an icon-sized page (a check mark or a star drawn
       // white to be laid on a coloured badge) holds nothing to recover.
       if (run.alpha > 0 && iconPage(p.view) && !/[\p{L}\p{N}]/u.test(run.str)) continue;
-      add(run.alpha === 0 ? 'invisible' : 'white', run);
+      // Part of the line on colour (the dark part of a photo, a dark box):
+      // only the words off it are hidden.
+      const part = run.alpha > 0 ? bareWords() : null;
+      if (part?.coloured) {
+        if (part.glyphs.length) add('white', run, part.glyphs);
+      } else add(run.alpha === 0 ? 'invisible' : 'white', run);
       continue;
+    }
+    // On colour where the line's centre is, but words further along run off
+    // it, onto white pixels or bare page.
+    if (light && run.alpha > 0 && !iconPage(p.view)) {
+      const part = bareWords();
+      if (part.glyphs.length) {
+        add('white', run, part.glyphs);
+        continue;
+      }
     }
     // On an icon-sized page, tiny text over a painted area is part of the
     // picture, such as the display of a device drawn on it.
@@ -2155,39 +2318,44 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   }
 
   const COPY = {
+    field: {
+      title: `Hidden text in a form field on page ${p.n}`,
+      detail: (n) => `${plural(n, 'form field value')} ${n === 1 ? 'is' : 'are'} drawn white or near white with no coloured field background under ${n === 1 ? 'it' : 'them'}, so nothing shows on the page, but the value is still in the file. Anyone can click into the field, copy it or read it from the form data.`,
+      fix: 'Clear the field, or flatten the form and remove hidden information (in Acrobat: Remove hidden information), then save as a new file.',
+    },
     layer: {
       title: `Text in a hidden layer on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text sit in a layer that is switched off, so it is not shown, but it is still in the file. Anyone can switch the layer on or copy the text.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'sits' : 'sit'} in a layer that is switched off, so it is not shown, but it is still in the file. Anyone can switch the layer on or copy the text.`,
       fix: "Delete the hidden layer, or flatten the file so only visible content is kept (in Acrobat: Remove hidden information), then save as a new file.",
     },
     invisible: {
       title: `Invisible text on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text are set to draw nothing, and there is no scanned image under them. The text is still in the file and can be selected, copied or searched.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} set to draw nothing, and there is no scanned image under ${n === 1 ? 'it' : 'them'}. The text is still in the file and can be selected, copied or searched.`,
       fix: "Delete the invisible text, or use Acrobat's Remove hidden information, then save as a new file.",
     },
     white: {
       title: `White text on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text are printed white on a white page, so they cannot be seen, but they are still in the file. Anyone can select, copy or search them.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} printed white or near white on something white, such as the bare page, a white part of a picture, or a box in a layer that is switched off, so ${n === 1 ? 'it cannot be seen, but it is' : 'they cannot be seen, but they are'} still in the file. Anyone can select, copy or search ${n === 1 ? 'it' : 'them'}.`,
       fix: "Delete the white text, or use Acrobat's Remove hidden information, then save as a new file.",
     },
     tiny: {
       title: `Text too small to read on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text are set smaller than 2 points, which looks like a dot or nothing on the page. The text is still in the file and can be copied or searched.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} set smaller than 2 points, which looks like a dot or nothing on the page. The text is still in the file and can be copied or searched.`,
       fix: "Delete the tiny text, or use Acrobat's Remove hidden information, then save as a new file.",
     },
     squeezed: {
       title: `Text squeezed too narrow to read on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text are drawn with the letters squeezed on top of each other or squashed sideways, so they show as a smudge or a thin line, but the text is still in the file. Anyone can select, copy or search it.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} drawn with the letters squeezed on top of each other or squashed sideways, so they show as a smudge or a thin line, but the text is still in the file. Anyone can select, copy or search it.`,
       fix: "Delete the squeezed text, or redact it with a tool that removes it (in Acrobat: Redact > Apply), then save as a new file.",
     },
     clipped: {
       title: `Text clipped out of view on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text are drawn outside a clipping path, so nothing shows on the page, but the text is still in the file. Anyone can select, copy or search it.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} drawn outside a clipping path, so nothing shows on the page, but the text is still in the file. Anyone can select, copy or search it.`,
       fix: "Delete the clipped text, or redact it with a tool that removes it (in Acrobat: Redact > Apply, or Remove hidden information), then save as a new file.",
     },
     outside: {
       title: `Text outside the visible page on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text are placed outside the visible area, often after cropping. They are not shown, but they are still in the file and can be copied or searched.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is placed outside the visible area, often after cropping. It is not shown, but it is' : 'are placed outside the visible area, often after cropping. They are not shown, but they are'} still in the file and can be copied or searched.`,
       fix: "Remove the cropped-away content, not just the crop (in Acrobat: Remove hidden information, or print to a new PDF), then check again.",
     },
   };
@@ -2470,39 +2638,251 @@ async function readStream(src, bytes, at, num) {
   return { dict, data };
 }
 
-const int = (dict, key) => {
-  const m = new RegExp(`/${key}\\s+(\\d+)(?!\\d)(?!\\s+\\d+\\s+R)`).exec(dict);
-  return m ? +m[1] : null;
+// ---- the strict raw reader
+//
+// The shortcuts below trust what this reader says changed between two
+// saved versions, so it must read the file the way pdf.js does: where they
+// could differ (a comment inside an object, a stream whose /Length does not
+// end at `endstream`, an oddly written number, a key that is not a name, a
+// repeated entry) it gives up with null, unknown, and callers then treat
+// the object as changed and read the page.
+
+const PDF_WS = new Set([0, 9, 10, 12, 13, 32]); // NUL counts, as in pdf.js
+const PDF_DELIM = new Set([...'()<>[]{}/%'].map((c) => c.charCodeAt(0)));
+const regularChar = (c) => !Number.isNaN(c) && !PDF_WS.has(c) && !PDF_DELIM.has(c);
+
+// A number token the way pdf.js's lexer reads it (a doubled leading minus
+// and minus signs in the middle are skipped).
+function pdfNumber(s) {
+  let i = 0;
+  let sign = 1;
+  if (s[i] === '-') {
+    sign = -1;
+    if (s[++i] === '-') i++;
+  } else if (s[i] === '+') i++;
+  let div = 0;
+  if (s[i] === '.') div = 10, i++;
+  if (!(s[i] >= '0' && s[i] <= '9')) return null;
+  let v = 0;
+  for (; i < s.length; i++) {
+    const c = s[i];
+    if (c >= '0' && c <= '9') {
+      if (div) div *= 10;
+      v = v * 10 + (c.charCodeAt(0) - 48);
+    } else if (c === '.') {
+      if (div) break;
+      div = 1;
+    } else if (c !== '-') break;
+  }
+  return sign * (div ? v / div : v);
+}
+
+// The token of src at pos (white space skipped): { t, v, s, e } with t
+// 'num', 'name' (v #-decoded), 'str', 'kw', '<<', '>>', '[', ']' or 'eof'.
+// null on a comment, an unclosed string, an odd number or a stray
+// delimiter: the caller can't be sure how pdf.js reads it.
+function tok(src, pos) {
+  const n = src.length;
+  while (pos < n && PDF_WS.has(src.charCodeAt(pos))) pos++;
+  if (pos >= n) return { t: 'eof', s: pos, e: pos };
+  const s = pos;
+  const c = src.charCodeAt(pos);
+  if (c === 0x28) {
+    // ( literal string, with escapes and balanced parentheses
+    for (let depth = 1, i = pos + 1; i < n; i++) {
+      const d = src.charCodeAt(i);
+      if (d === 0x5c) i++;
+      else if (d === 0x28) depth++;
+      else if (d === 0x29 && --depth === 0) return { t: 'str', s, e: i + 1 };
+    }
+    return null;
+  }
+  if (c === 0x3c) {
+    if (src.charCodeAt(pos + 1) === 0x3c) return { t: '<<', s, e: pos + 2 };
+    const end = src.indexOf('>', pos);
+    if (end < 0 || !/^[0-9A-Fa-f\s\0]*$/.test(src.slice(pos + 1, end))) return null;
+    return { t: 'str', s, e: end + 1 };
+  }
+  if (c === 0x3e) return src.charCodeAt(pos + 1) === 0x3e ? { t: '>>', s, e: pos + 2 } : null;
+  if (c === 0x5b || c === 0x5d) return { t: src[pos], s, e: pos + 1 };
+  if (c === 0x2f) {
+    let i = pos + 1;
+    while (regularChar(src.charCodeAt(i))) i++;
+    const raw = src.slice(pos + 1, i);
+    const v = raw.includes('#') ? raw.replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))) : raw;
+    return { t: 'name', v, s, e: i };
+  }
+  if ((c >= 0x30 && c <= 0x39) || c === 0x2b || c === 0x2d || c === 0x2e) {
+    let i = pos;
+    while (i < n && /[0-9.+-]/.test(src[i])) i++;
+    const raw = src.slice(pos, i);
+    if (!/^[+-]?(\d+\.?\d*|\.\d+)$/.test(raw)) return null;
+    return { t: 'num', v: +raw, s, e: i };
+  }
+  if (!regularChar(c)) return null; // % comment, ), {, }
+  let i = pos;
+  while (regularChar(src.charCodeAt(i))) i++;
+  return { t: 'kw', v: src.slice(pos, i), s, e: i };
+}
+
+const isIndex = (x) => x?.t === 'num' && Number.isInteger(x.v) && x.v >= 0;
+
+// One object of src at pos: a token, { t: 'ref', v: num, gen }, { t:
+// 'array', items } or { t: 'dict', map } (name -> value, each value with
+// .key, where its key starts), all with s and e. null when unsure.
+function value(src, pos, depth = 0) {
+  const a = tok(src, pos);
+  if (!a || depth > 64) return null;
+  if (a.t === 'num') {
+    const b = tok(src, a.e);
+    if (!b) return null;
+    if (b.t !== 'num' || !Number.isInteger(a.v) || !Number.isInteger(b.v)) return a;
+    const r = tok(src, b.e);
+    if (!r) return null;
+    if (r.t !== 'kw' || r.v !== 'R') return a;
+    return isIndex(a) && isIndex(b) ? { t: 'ref', v: a.v, gen: b.v, s: a.s, e: r.e } : null;
+  }
+  if (a.t === '[') {
+    const items = [];
+    for (let p = a.e; ; ) {
+      const k = tok(src, p);
+      if (!k || k.t === 'eof') return null;
+      if (k.t === ']') return { t: 'array', items, s: a.s, e: k.e };
+      const v = value(src, p, depth + 1);
+      if (!v) return null;
+      items.push(v);
+      p = v.e;
+    }
+  }
+  if (a.t === '<<') {
+    const map = new Map();
+    for (let p = a.e; ; ) {
+      const k = tok(src, p);
+      if (!k || k.t === 'eof') return null;
+      if (k.t === '>>') return { t: 'dict', map, s: a.s, e: k.e };
+      if (k.t !== 'name' || map.has(k.v)) return null;
+      const v = value(src, k.e, depth + 1);
+      if (!v) return null;
+      v.key = k.s;
+      map.set(k.v, v);
+      p = v.e;
+    }
+  }
+  if (a.t === 'str' || a.t === 'name') return a;
+  if (a.t === 'kw' && (a.v === 'true' || a.v === 'false' || a.v === 'null')) return a;
+  return null;
+}
+
+// The value of key in dict as a whole number: null when absent, undefined
+// when it is something else.
+const intKey = (dict, key) => {
+  const v = dict.map.get(key);
+  return v == null ? null : isIndex(v) ? v.v : undefined;
 };
 
+// The object at `at` the way pdf.js reads it: `num gen obj`, one value, and
+// for a dictionary followed by `stream`, the data, ended by its /Length
+// (direct, or lengthOf(num, gen) for an indirect one) right before
+// `endstream`. { num, gen, val, from, end, data } where from..end is the
+// text after the header through the end of the object (`endstream`
+// included) and data is [start, end) of the stream data or null.
+function rawObject(src, at, lengthOf = null) {
+  const a = tok(src, at);
+  const b = a && tok(src, a.e);
+  const c = b && tok(src, b.e);
+  if (!c || a.s !== at || !isIndex(a) || !isIndex(b) || c.t !== 'kw' || c.v !== 'obj') return null;
+  const val = value(src, c.e);
+  if (!val) return null;
+  const obj = { num: a.v, gen: b.v, val, from: c.e, end: val.e, data: null };
+  if (val.t !== 'dict') return obj;
+  const k = tok(src, val.e);
+  if (!k) return null;
+  if (k.t !== 'kw' || k.v !== 'stream') return obj;
+  const len = val.map.get('Length');
+  const n = isIndex(len) ? len.v : len?.t === 'ref' && lengthOf ? lengthOf(len.v, len.gen) : null;
+  if (n == null) return null;
+  // pdf.js starts the data after the end of the line `stream` is on.
+  let start = k.e;
+  while (start < src.length && src[start] !== '\n' && src[start] !== '\r') start++;
+  if (start >= src.length) return null;
+  start += src.startsWith('\r\n', start) ? 2 : 1;
+  const end = start + n <= src.length ? tok(src, start + n) : null;
+  if (!end || end.t !== 'kw' || end.v !== 'endstream') return null;
+  obj.data = [start, start + n];
+  obj.end = end.e;
+  return obj;
+}
+
+// The data of a stream object read by rawObject, decoded: no filter, or
+// FlateDecode with an optional PNG predictor (8 bits, one colour). null
+// for anything else.
+async function decodeRaw(obj, bytes) {
+  const d = obj.val.map;
+  if (!obj.data || d.has('F') || d.has('DP') || d.has('FFilter')) return null;
+  let data = bytes.subarray(obj.data[0], obj.data[1]);
+  let filter = d.get('Filter');
+  let parms = d.get('DecodeParms');
+  if (filter?.t === 'array') {
+    if (filter.items.length !== 1) return null;
+    filter = filter.items[0];
+    if (parms?.t === 'array') {
+      if (parms.items.length !== 1) return null;
+      parms = parms.items[0];
+    }
+  }
+  if (parms?.t === 'kw' && parms.v === 'null') parms = null;
+  if (parms && parms.t !== 'dict') return null;
+  if (filter) {
+    if (filter.t !== 'name' || filter.v !== 'FlateDecode') return null;
+    data = await inflate(data);
+    if (!data) return null;
+  }
+  if (parms) {
+    const get = (key, dflt) => (parms.map.has(key) ? intKey(parms, key) ?? NaN : dflt);
+    const [pred, colors, bpc, cols] = [get('Predictor', 1), get('Colors', 1), get('BitsPerComponent', 8), get('Columns', 1)];
+    if ([pred, colors, bpc, cols].some((x) => !Number.isInteger(x))) return null;
+    if (pred > 1) {
+      if (!filter || pred < 10 || colors !== 1 || bpc !== 8) return null;
+      data = unpredict(data, cols);
+      if (!data) return null;
+    }
+  }
+  return data;
+}
+
 // Entries of a cross-reference stream. Type 2 entries point into an
-// object stream: { stm, idx }.
+// object stream: { stm, idx }. Its /Length must be direct.
 async function readXRefStream(src, bytes, at) {
-  const s = await readStream(src, bytes, at);
-  if (!s || !/\/Type\s*\/XRef\b/.test(s.dict)) return null;
-  const w = /\/W\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s*\]/.exec(s.dict);
-  const size = int(s.dict, 'Size');
-  if (!w || size == null) return null;
-  const [w0, w1, w2] = [+w[1], +w[2], +w[3]];
+  const obj = rawObject(src, at);
+  if (!obj?.data) return null;
+  const dict = obj.val;
+  const type = dict.map.get('Type');
+  if (type?.t !== 'name' || type.v !== 'XRef') return null;
+  const data = await decodeRaw(obj, bytes);
+  const w = dict.map.get('W');
+  const size = intKey(dict, 'Size');
+  const prev = intKey(dict, 'Prev');
+  if (!data || w?.t !== 'array' || w.items.length !== 3 || !w.items.every(isIndex) || size == null || prev === undefined) return null;
+  const [w0, w1, w2] = w.items.map((x) => x.v);
   const rowLen = w0 + w1 + w2;
   if (!rowLen || w0 > 4 || w1 > 6 || w2 > 4) return null;
   let index = [0, size];
-  const im = /\/Index\s*\[([^\]]*)\]/.exec(s.dict);
+  const im = dict.map.get('Index');
   if (im) {
-    index = im[1].trim().split(/\s+/).map(Number);
-    if (index.length % 2 || index.some((n) => !Number.isInteger(n) || n < 0)) return null;
+    if (im.t !== 'array' || im.items.length % 2 || !im.items.every(isIndex)) return null;
+    index = im.items.map((x) => x.v);
   }
   const field = (p, n, dflt) => {
     if (!n) return dflt;
     let v = 0;
-    for (let k = 0; k < n; k++) v = v * 256 + s.data[p + k];
+    for (let k = 0; k < n; k++) v = v * 256 + data[p + k];
     return v;
   };
   const entries = new Map();
   let p = 0;
   for (let i = 0; i < index.length; i += 2) {
     for (let k = 0; k < index[i + 1]; k++, p += rowLen) {
-      if (p + rowLen > s.data.length) return null;
+      if (p + rowLen > data.length) return null;
       const type = field(p, w0, 1);
       const a = field(p + w0, w1, 0);
       const b = field(p + w0 + w1, w2, 0);
@@ -2514,7 +2894,7 @@ async function readXRefStream(src, bytes, at) {
       else return null;
     }
   }
-  return { entries, prev: int(s.dict, 'Prev') };
+  return { entries, prev, encrypt: dict.map.has('Encrypt') };
 }
 
 function readTable(src, at) {
@@ -2526,15 +2906,24 @@ function readTable(src, at) {
     const head = /^\s*(\d+)\s+(\d+)\s*$/.exec(lines[i++]);
     if (!head) return null;
     for (let k = 0; k < +head[2]; k++) {
-      const e = /^\s*(\d{10})\s+(\d{5})\s+([nf])/.exec(lines[i++] || '');
-      if (!e) return null;
+      const e = /^\s*(\d{10})\s+(\d{5})\s+([nf])(?=[\s\0]|$)/.exec(lines[i++] || '');
+      // pdf.js keeps the first of two entries for one number; give up instead.
+      if (!e || entries.has(+head[1] + k)) return null;
       entries.set(+head[1] + k, { offset: +e[1], gen: +e[2], free: e[3] === 'f' });
     }
   }
-  const trailer = src.slice(tEnd, src.indexOf('startxref', tEnd));
-  return { entries, prev: int(trailer, 'Prev'), xrefStm: int(trailer, 'XRefStm') };
+  // Keys of the trailer dictionary itself, not inside its strings or
+  // nested dictionaries.
+  const dict = value(src, tEnd + 7);
+  if (dict?.t !== 'dict') return null;
+  const prev = intKey(dict, 'Prev');
+  const xrefStm = intKey(dict, 'XRefStm');
+  if (prev === undefined || xrefStm === undefined) return null;
+  return { entries, prev, xrefStm, encrypt: dict.map.has('Encrypt') };
 }
 
+// The cross-reference sections of the file, newest first: { at, entries,
+// encrypt, streams } (streams: how many cross-reference streams it holds).
 async function readSections(src, bytes) {
   const m = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(src.slice(-1024));
   if (!m) return null;
@@ -2545,6 +2934,7 @@ async function readSections(src, bytes) {
     if (visited.has(at) || sections.length > 64 || at >= src.length) return null;
     visited.add(at);
     let sec;
+    let streams = 0;
     if (src.startsWith('xref', at)) {
       sec = readTable(src, at);
       if (sec && sec.xrefStm != null) {
@@ -2552,7 +2942,9 @@ async function readSections(src, bytes) {
         // number free in the table but used in the stream is read
         // differently by different readers; mark it so it is never trusted.
         const extra = sec.xrefStm < at ? await readXRefStream(src, bytes, sec.xrefStm) : null;
-        if (!extra) return null;
+        if (!extra || extra.prev != null) return null;
+        streams = 1;
+        sec.encrypt ||= extra.encrypt;
         for (const [num, e] of extra.entries) {
           const t = sec.entries.get(num);
           if (!t) sec.entries.set(num, e);
@@ -2562,9 +2954,10 @@ async function readSections(src, bytes) {
       }
     } else {
       sec = await readXRefStream(src, bytes, at);
+      streams = 1;
     }
     if (!sec) return null;
-    sections.push({ at, entries: sec.entries });
+    sections.push({ at, entries: sec.entries, encrypt: sec.encrypt, streams });
     at = sec.prev;
   }
   return sections; // newest first
@@ -2572,19 +2965,25 @@ async function readSections(src, bytes) {
 
 const latestEntry = (list, num) => list.find((x) => x.entries.has(num))?.entries.get(num);
 
-// Objects of an object stream, decoded once per offset.
+// Objects of an object stream, decoded once per offset. Its /Length must
+// be direct, unless ctx.lenient (no shortcut relies on what it reads).
 async function objectStream(ctx, num, entry) {
   const key = entry.offset;
   if (!ctx.stms.has(key)) {
     ctx.stms.set(key, (async () => {
-      const s = await readStream(ctx.src, ctx.bytes, entry.offset, num);
-      if (!s || !/\/Type\s*\/ObjStm\b/.test(s.dict)) return null;
-      const n = int(s.dict, 'N');
-      const first = int(s.dict, 'First');
-      if (n == null || first == null || first > s.data.length) return null;
-      const text = latin1(s.data);
-      const nums = text.slice(0, first).trim().split(/\s+/).map(Number);
-      if (nums.length < 2 * n || nums.some((x) => !Number.isInteger(x) || x < 0)) return null;
+      if (ctx.lenient) return lenientObjectStream(ctx, num, entry);
+      const obj = rawObject(ctx.src, entry.offset);
+      if (!obj?.data || obj.num !== num || (entry.gen != null && obj.gen !== entry.gen)) return null;
+      const type = obj.val.map.get('Type');
+      if (type?.t !== 'name' || type.v !== 'ObjStm') return null;
+      const data = await decodeRaw(obj, ctx.bytes);
+      const n = intKey(obj.val, 'N');
+      const first = intKey(obj.val, 'First');
+      if (!data || n == null || first == null || first > data.length) return null;
+      const text = latin1(data);
+      const words = text.slice(0, first).trim().split(/[\s\0]+/);
+      if (words.length < 2 * n || words.some((x) => !/^\d+$/.test(x))) return null;
+      const nums = words.map(Number);
       const objs = [];
       for (let i = 0; i < n; i++) {
         const from = first + nums[2 * i + 1];
@@ -2592,14 +2991,71 @@ async function objectStream(ctx, num, entry) {
         if (from > to || to > text.length) return null;
         objs.push({ num: nums[2 * i], body: text.slice(from, to) });
       }
+      objs.end = obj.end;
       return objs;
     })());
   }
   return ctx.stms.get(key);
 }
 
-// Body of object `num` as seen through `list` (sections, newest first).
+// The same read by regular expressions, as before the strict reader: for
+// checks that only look for things, where reading more is the safe side.
+async function lenientObjectStream(ctx, num, entry) {
+  const s = await readStream(ctx.src, ctx.bytes, entry.offset, num);
+  if (!s || !/\/Type\s*\/ObjStm\b/.test(s.dict)) return null;
+  const get = (key) => +(new RegExp(`/${key}\\s+(\\d+)(?!\\d)(?!\\s+\\d+\\s+R)`).exec(s.dict)?.[1] ?? NaN);
+  const n = get('N');
+  const first = get('First');
+  if (!Number.isInteger(n) || !Number.isInteger(first) || first > s.data.length) return null;
+  const text = latin1(s.data);
+  const nums = text.slice(0, first).trim().split(/\s+/).map(Number);
+  if (nums.length < 2 * n || nums.some((x) => !Number.isInteger(x) || x < 0)) return null;
+  const objs = [];
+  for (let i = 0; i < n; i++) {
+    const from = first + nums[2 * i + 1];
+    const to = i + 1 < n ? first + nums[2 * i + 3] : text.length;
+    if (from > to || to > text.length) return null;
+    objs.push({ num: nums[2 * i], body: text.slice(from, to) });
+  }
+  return objs;
+}
+
+// The number an indirect /Length points to, as seen through `list`.
+function lengthIn(ctx, list, num, gen) {
+  const e = latestEntry(list, num);
+  if (!e || e.free || e.ambiguous || e.stm != null || e.gen !== gen) return null;
+  const obj = rawObject(ctx.src, e.offset);
+  return obj && obj.num === num && obj.gen === gen && obj.end <= (list.end ?? ctx.src.length) && isIndex(obj.val) ? obj.val.v : null;
+}
+
+// Object `num` as seen through `list` (sections, newest first): { body,
+// val, text, data } with body its raw text (stream data included) and val
+// its parsed value, positions in text. null when unsure, or when it runs
+// past list.end (where an earlier version ends).
+async function objectOf(ctx, num, entry, list) {
+  if (entry.ambiguous) return null;
+  const limit = list.end ?? ctx.src.length;
+  if (entry.stm != null) {
+    const holder = latestEntry(list, entry.stm);
+    if (!holder || holder.free || holder.ambiguous || holder.stm != null || holder.gen !== 0) return null;
+    const objs = await objectStream(ctx, entry.stm, holder);
+    const obj = objs?.[entry.idx];
+    if (!obj || obj.num !== num || objs.end > limit) return null;
+    const val = value(obj.body, 0);
+    return val ? { body: obj.body, val, text: obj.body, data: null } : null;
+  }
+  const obj = rawObject(ctx.src, entry.offset, (n, g) => lengthIn(ctx, list, n, g));
+  if (!obj || obj.num !== num || obj.gen !== entry.gen || obj.end > limit) return null;
+  return { body: ctx.src.slice(obj.from, obj.end), val: obj.val, text: ctx.src, data: obj.data };
+}
+
+// Body of object `num` as seen through `list`, or null. With ctx.lenient
+// it is read by regular expressions, as before the strict reader: the
+// checks that use it only look for things (an opacity, a media box), and
+// the strict reader gives up on objects pdf.js reads well, such as one with
+// a comment or a repeated key.
 async function objectBody(ctx, num, entry, list) {
+  if (!ctx.lenient) return (await objectOf(ctx, num, entry, list))?.body ?? null;
   if (entry.ambiguous) return null;
   if (entry.stm != null) {
     const holder = latestEntry(list, entry.stm);
@@ -2696,19 +3152,234 @@ async function shownWhole(raw, p) {
   return null;
 }
 
-const withoutAnnots = (body) => body.replace(/\/Annots\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/g, '').replace(/\s+/g, ' ').trim();
-const refsIn = (text, set) => {
-  for (const x of text.matchAll(/(\d+)\s+\d+\s+R\b/g)) set.add(+x[1]);
-  return set;
+// Object numbers referenced anywhere in some raw text (strings and stream
+// data too, which only adds numbers): fn(num, name, at) for each, with the
+// name written right before it, if any, and where the match starts. Loose
+// on purpose: white space with NUL, comments between the parts and numbers
+// written the way pdf.js still reads them (6 0R, 6.0 0 R, +6 0 R) count.
+function looseRefs(text, fn) {
+  // A comment runs to the end of its line, never shorter: otherwise a run
+  // of % could be split into comments in exponentially many ways.
+  const re = /(?:\/([^\s\0()<>[\]{}/%]*)(?:[\s\0]|%[^\r\n]*(?![^\r\n]))*)?([+\-.\d]+)(?:[\s\0]|%[^\r\n]*(?![^\r\n]))+[+\-.\d]+(?:[\s\0]|%[^\r\n]*(?![^\r\n]))*R/g;
+  for (const m of text.matchAll(re)) {
+    const num = pdfNumber(m[2]);
+    if (Number.isInteger(num) && num >= 0) fn(num, m[1], m.index);
+  }
+}
+
+// The refs inside a parsed value.
+function refsIn(v, out = []) {
+  if (v.t === 'ref') out.push(v);
+  else if (v.t === 'array') for (const x of v.items) refsIn(x, out);
+  else if (v.t === 'dict') for (const x of v.map.values()) refsIn(x, out);
+  return out;
+}
+
+// A parsed value written out the same way whatever its spacing, key order
+// or name escapes; a page dictionary without its top-level /Annots.
+function canon(v, text) {
+  if (v.t === 'dict') {
+    const keys = [...v.map.keys()].sort();
+    return `<<${keys.map((k) => `${JSON.stringify(k)} ${canon(v.map.get(k), text)}`).join(' ')}>>`;
+  }
+  if (v.t === 'array') return `[${v.items.map((x) => canon(x, text)).join(' ')}]`;
+  if (v.t === 'ref') return `${v.v} ${v.gen} R`;
+  if (v.t === 'name') return `/${JSON.stringify(v.v)}`;
+  return text.slice(v.s, v.e);
+}
+const pageWithoutAnnots = (obj) => {
+  if (obj.val.t !== 'dict' || obj.data) return null;
+  const map = new Map(obj.val.map);
+  map.delete('Annots');
+  return canon({ ...obj.val, map }, obj.text);
 };
+const isPageDict = (obj) => obj.val.t === 'dict' && !obj.data && obj.val.map.get('Type')?.t === 'name' && obj.val.map.get('Type').v === 'Page';
+
+// Whether pdf.js may start reading the file cut at `end` (and `length`
+// bytes long, as pdf.js gets it) from another cross-reference section than
+// `start`, the one its last startxref names. It does for a linearized
+// file: from the section right after the first object. Unsure is yes.
+function otherStart(src, end, length, start) {
+  const text = src.slice(0, Math.min(end, 65536));
+  let p = 0;
+  for (;;) {
+    while (p < text.length && PDF_WS.has(text.charCodeAt(p))) p++;
+    if (text[p] !== '%') break;
+    while (p < text.length && text[p] !== '\n' && text[p] !== '\r') p++;
+  }
+  const a = tok(text, p);
+  const b = a && tok(text, a.e);
+  const c = b && tok(text, b.e);
+  if (!c) return true;
+  if (a.t !== 'num' || b.t !== 'num' || !Number.isInteger(a.v) || !Number.isInteger(b.v) || c.t !== 'kw' || c.v !== 'obj') return false;
+  const v = value(text, c.e);
+  if (!v) return /Linearized|#/.test(text.slice(c.e, c.e + 4096));
+  const lin = v.t === 'dict' ? v.map.get('Linearized') : null;
+  if (lin?.t !== 'num' || !(lin.v > 0)) return false;
+  const len = v.map.get('L');
+  if (isIndex(len) && len.v !== length) return false; // not used as linearized
+  // pdf.js looks for `endobj` in the first 1024 bytes and starts after it.
+  const at = text.slice(0, 1024).indexOf('endobj');
+  if (at < 0) return true;
+  let q = at + 6;
+  while (/[ \t\r\n]/.test(text[q] || '')) q++;
+  return q !== start;
+}
+
+// Object headers (`num gen obj`) and cross-reference stream markers in the
+// raw text, as a reader that rebuilds a broken table by scanning the file
+// finds them (pdf.js does on a bad entry, or when the last page can't be
+// loaded): ctx.heads, num -> [[offset, gen], ...] in file order, and
+// ctx.marks, offsets of `/XRef` followed by a non-letter.
+function scanHeaders(ctx) {
+  if (ctx.heads) return;
+  ctx.heads = new Map();
+  for (const m of ctx.src.matchAll(/\b(\d+)\s+(\d+)\s+obj\b/g)) {
+    const num = +m[1];
+    if (!ctx.heads.has(num)) ctx.heads.set(num, []);
+    ctx.heads.get(num).push([m.index, +m[2]]);
+  }
+  ctx.marks = [];
+  for (const m of ctx.src.matchAll(/\/XRef/g)) if (ctx.src.charCodeAt(m.index + 5) < 64) ctx.marks.push(m.index);
+}
+
+// Whether pdf.js still reads object num as `entry` (the newest in `list`)
+// gives it, up to same(a, b), if it rebuilds the table by scanning the
+// file cut at `end` (it does when the table is broken, or the first or
+// last page can't be loaded). A scan takes the last `num gen obj` header,
+// so that must be the entry, all headers with the same generation; an
+// object in an object stream is then the oldest listing, so all listings
+// must read the same. A free or missing object must have neither.
+async function stableEntry(ctx, list, end, num, entry, same) {
+  const heads = (ctx.heads.get(num) || []).filter(([at]) => at < end);
+  const listed = list.map((s) => s.entries.get(num)).filter(Boolean);
+  if (!entry || entry.free) return !heads.length && !listed.some((e) => e.stm != null);
+  if (entry.stm == null) return heads.length > 0 && heads[heads.length - 1][0] === entry.offset && heads.every(([, gen]) => gen === entry.gen);
+  if (heads.length || listed.some((e) => e.free || e.stm == null || e.ambiguous)) return false;
+  const holders = new Set(listed.map((e) => e.stm));
+  for (const stm of holders) {
+    const h = latestEntry(list, stm);
+    if (!h || h.stm != null || !(await stableEntry(ctx, list, end, stm, h, null))) return false;
+  }
+  if (listed.length === 1) return true;
+  const newest = await objectOf(ctx, num, entry, list);
+  if (!newest) return false;
+  for (const e of listed.slice(1)) {
+    const o = await objectOf(ctx, num, e, list);
+    if (!o || !(await same(newest, o))) return false;
+  }
+  return true;
+}
+
+// Whether the version of the file that ends at `end` (its sections `list`,
+// `length` bytes as pdf.js gets it) is read by pdf.js from the same
+// cross-reference entries as here: starting from the same section, not encrypted, every
+// entry in use pointing below `end` at a matching `num gen obj` (or into
+// an object stream that does), no stray cross-reference streams.
+function trustedView(ctx, list, end, length) {
+  if (list.some((s) => s.encrypt) || otherStart(ctx.src, end, length, list[0].at)) return false;
+  scanHeaders(ctx);
+  if (ctx.marks.filter((at) => at < end).length !== list.reduce((n, s) => n + s.streams, 0)) return false;
+  const seen = new Set();
+  for (const s of list) {
+    for (const [num, e] of s.entries) {
+      if (seen.has(num)) continue;
+      seen.add(num);
+      if (e.free) continue;
+      if (num === 0) return false;
+      if (e.stm != null) {
+        const h = latestEntry(list, e.stm);
+        if (!h || h.free || h.stm != null || h.gen !== 0 || h.offset >= end) return false;
+        continue;
+      }
+      if (e.offset >= end) return false;
+      const a = tok(ctx.src, e.offset);
+      const b = a && tok(ctx.src, a.e);
+      const c = b && tok(ctx.src, b.e);
+      if (!c || a.s !== e.offset || a.v !== num || b.t !== 'num' || b.v !== e.gen || c.t !== 'kw' || c.v !== 'obj') return false;
+    }
+  }
+  return true;
+}
+
+// The sections before and after `cut`, when both the current file and the
+// earlier version it ends are read by pdf.js from the very entries read
+// here (see trustedView), and the earlier version's own chain, read from
+// its own end, is the one found here. null otherwise.
+function splitAt(ctx, sections, cut, own) {
+  const before = sections.filter((x) => x.at < cut);
+  const after = sections.filter((x) => x.at >= cut);
+  before.end = cut; // objects of the earlier version must end inside it
+  if (!before.length || !after.length || ctx.untrusted) return null;
+  if (!own || own.length !== before.length || own.some((s, i) => s.at !== before[i].at)) return null;
+  ctx.trustNow ??= trustedView(ctx, sections, ctx.src.length, ctx.fileLength ?? ctx.src.length);
+  if (!ctx.trustNow || !trustedView(ctx, before, cut, cut)) return null;
+  return { before, after };
+}
+
+async function ownSections(ctx, cut) {
+  try {
+    return await readSections(ctx.src.slice(0, cut), ctx.bytes.subarray(0, cut));
+  } catch {
+    return null;
+  }
+}
+
+// Resource categories whose entries are looked up by name: a page
+// dictionary used as one of these maps draws what its /Annots names.
+const NAME_MAPS = new Set(['XObject', 'Font', 'ExtGState', 'ColorSpace', 'Pattern', 'Shading', 'Properties', 'CharProcs']);
 
 async function onlyAddsAnnotations(ctx, sections, cut) {
   if (!sections) return false;
-  const after = sections.filter((x) => x.at >= cut);
-  const before = sections.filter((x) => x.at < cut);
-  if (!after.length || !before.length) return false;
+  const split = splitAt(ctx, sections, cut, await ownSections(ctx, cut));
+  if (!split) return false;
+  const { before, after } = split;
+  // Object numbers referenced in the earlier version (refs), and the names
+  // written right before references anywhere (names: num -> Set).
+  let scanned;
+  const scan = async () => {
+    if (scanned !== undefined) return scanned;
+    const refs = new Set();
+    const names = new Map();
+    const add = (earlier) => (num, name, at) => {
+      if (earlier(at)) refs.add(num);
+      if (name == null) return;
+      if (!names.has(num)) names.set(num, new Set());
+      names.get(num).add(name.replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))));
+    };
+    looseRefs(ctx.src, add((at) => at < cut));
+    // References inside object streams, of the earlier version and later.
+    scanned = null;
+    for (const [list, earlier] of [[before, true], [after, false]]) {
+      const stms = new Set();
+      for (const s of list) for (const e of s.entries.values()) if (e.stm != null) stms.add(e.stm);
+      for (const stm of stms) {
+        const holder = latestEntry(earlier ? before : sections, stm);
+        if (!holder || holder.free || holder.stm != null) return null;
+        const objs = await objectStream(ctx, stm, holder);
+        if (!objs) return null;
+        for (const o of objs) looseRefs(o.body, add(() => earlier));
+      }
+    }
+    return (scanned = { refs, names });
+  };
+  // Same bytes, or a page dictionary that differs in its own /Annots entry
+  // only, as long as it is never used as a map of named resources (it
+  // would then draw what its /Annots names).
+  const same = async (a, b, num) => {
+    if (a.body === b.body) return true;
+    if (!isPageDict(a) || !isPageDict(b) || pageWithoutAnnots(a) !== pageWithoutAnnots(b)) return false;
+    const s = await scan();
+    return !!s && ![...(s.names.get(num) || [])].some((name) => NAME_MAPS.has(name));
+  };
+  // The earlier version is not opened at all, so every object in it, and
+  // in the current file, must be read the same if pdf.js scans the file.
+  for (const [list, end] of [[before, cut], [sections, ctx.src.length]]) {
+    const nums = new Set(ctx.heads.keys());
+    for (const s of list) for (const num of s.entries.keys()) nums.add(num);
+    for (const num of nums) if (!(await stableEntry(ctx, list, end, num, latestEntry(list, num), (a, b) => same(a, b, num)))) return false;
+  }
   const changed = new Set(after.flatMap((x) => [...x.entries.keys()]));
-  let refs = null; // object numbers referenced in the earlier version
   for (const num of changed) {
     if (num === 0) continue;
     const now = latestEntry(after, num);
@@ -2717,30 +3388,111 @@ async function onlyAddsAnnotations(ctx, sections, cut) {
       if (!now.ambiguous && (!was || (was.free && !was.ambiguous))) continue; // free before and after
       return false;
     }
-    const newBody = await objectBody(ctx, num, now, sections);
-    if (newBody == null) return false;
+    const newObj = await objectOf(ctx, num, now, sections);
+    if (!newObj) return false;
     if (!was || was.free) {
+      // New: fine if the earlier version never referred to it.
       if (was?.ambiguous) return false;
-      if (!refs) {
-        refs = refsIn(ctx.src.slice(0, cut), new Set());
-        // References inside the earlier version's object streams.
-        const stms = new Set();
-        for (const s of before) for (const e of s.entries.values()) if (e.stm != null) stms.add(e.stm);
-        for (const stm of stms) {
-          const holder = latestEntry(before, stm);
-          if (!holder || holder.free || holder.stm != null) return false;
-          const objs = await objectStream(ctx, stm, holder);
-          if (!objs) return false;
-          for (const o of objs) refsIn(o.body, refs);
-        }
-      }
-      if (refs.has(num)) return false;
+      const s = await scan();
+      if (!s || s.refs.has(num)) return false;
       continue;
     }
-    const oldBody = await objectBody(ctx, num, was, before);
-    if (oldBody == null || withoutAnnots(oldBody) !== withoutAnnots(newBody)) return false;
+    const oldObj = await objectOf(ctx, num, was, before);
+    if (!oldObj || !(await same(oldObj, newObj, num))) return false;
   }
   return true;
+}
+
+// Pages of an earlier version (the file cut at `cut`) that are drawn from
+// exactly the same objects as now: a function (async, n -> bool) telling
+// whether page n's text needs no second read, as it can only come out the
+// same. Page n of both versions must be the same object, and every object
+// it reaches (contents, resources, fonts, the page tree nodes above it, but
+// not its annotations or the other pages) must have the same bytes in both.
+// null when either version may be read differently by pdf.js (see splitAt).
+async function unchangedPages(ctx, sections, cut, old, doc) {
+  if (!ctx || !sections) return null;
+  const split = splitAt(ctx, sections, cut, await ownSections(ctx, cut));
+  if (!split) return null;
+  const { before, after } = split;
+  const end = ctx.src.length;
+  const changed = new Set(after.flatMap((x) => [...x.entries.keys()]));
+  const objects = new Map(); // num -> Promise of the current object (or null)
+  const current = (num) => {
+    if (!objects.has(num)) {
+      const e = latestEntry(sections, num);
+      objects.set(num, e && !e.free && !e.ambiguous ? objectOf(ctx, num, e, sections) : Promise.resolve(null));
+    }
+    return objects.get(num);
+  };
+  // Whether object num differs from before. The page object itself is
+  // compared without its own /Annots; any other use compares every byte.
+  const dirty = new Map();
+  const isDirty = (num, asPage) => {
+    const key = `${asPage ? 'p' : 'o'}${num}`;
+    if (!dirty.has(key)) {
+      dirty.set(key, (async () => {
+        const now = latestEntry(sections, num);
+        const was = latestEntry(before, num);
+        const same = (x, y) => x.body === y.body || (asPage && pageWithoutAnnots(x) != null && pageWithoutAnnots(x) === pageWithoutAnnots(y));
+        if (!(await stableEntry(ctx, sections, end, num, now, same)) || !(await stableEntry(ctx, before, cut, num, was, same))) return true;
+        if (!changed.has(num) && !(now?.stm != null && changed.has(now.stm))) return false;
+        if (now?.ambiguous || was?.ambiguous) return true;
+        const gone = (e) => !e || e.free;
+        if (gone(now) || gone(was)) return !(gone(now) && gone(was));
+        const a = await current(num);
+        const b = await objectOf(ctx, num, was, before);
+        if (!a || !b) return true;
+        if (a.body === b.body) return false;
+        if (!asPage) return true;
+        const x = pageWithoutAnnots(a);
+        return x == null || x !== pageWithoutAnnots(b);
+      })());
+    }
+    return dirty.get(key);
+  };
+  // Objects a value leads to, by role: the page's own /Annots and a tree
+  // node's /Kids (reached through /Parent) are not followed; anything
+  // reached any other way is followed in full.
+  const next = (val, role) => {
+    if (role === 'other' || val.t !== 'dict') return refsIn(val).map((x) => [x, 'other']);
+    const out = [];
+    for (const [k, v] of val.map) {
+      if ((role === 'page' && k === 'Annots') || (role === 'node' && k === 'Kids')) continue;
+      if (k === 'Parent' && v.t === 'ref') out.push([v, 'node']);
+      else for (const x of refsIn(v)) out.push([x, 'other']);
+    }
+    return out;
+  };
+  // A ref whose generation is not the entry's fails to load in pdf.js.
+  const genOk = (list, num, gen) => {
+    const e = latestEntry(list, num);
+    return !e || e.free || (e.stm != null ? gen === 0 : e.gen === gen);
+  };
+  return async (n) => {
+    if (n > doc.numPages) return false;
+    const [a, b] = await Promise.all([old.getPage(n), doc.getPage(n)]);
+    if (!a.ref || !b.ref || a.ref.num !== b.ref.num || a.ref.gen !== b.ref.gen) return false;
+    const seen = new Set([`page ${a.ref.num}`]);
+    const queue = [[a.ref.num, a.ref.gen, 'page']];
+    while (queue.length) {
+      const [num, gen, role] = queue.pop();
+      if (!genOk(sections, num, gen) || !genOk(before, num, gen)) return false;
+      if (await isDirty(num, role === 'page')) return false;
+      const obj = await current(num);
+      if (!obj) {
+        // Not an object now: fine only if there is no entry for it at all.
+        const e = latestEntry(sections, num);
+        if (e && !e.free) return false;
+        continue;
+      }
+      for (const [ref, r] of next(obj.val, role)) {
+        const key = `${r} ${ref.v} ${ref.gen}`;
+        if (!seen.has(key)) seen.add(key), queue.push([ref.v, ref.gen, r]);
+      }
+    }
+    return true;
+  };
 }
 
 async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images = null) {
@@ -2752,19 +3504,35 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
   earlier = earlier.slice(-MAX_REVISIONS);
   if (!earlier.length) return 1;
 
-  let ctx = null;
+  // The raw objects, read once: to settle a save that only added
+  // annotations, and to tell which pages an earlier version shares with the
+  // current one. The first is not tried on a linearized file.
+  const head = bytes.subarray(0, last);
+  // pdf.js gets the whole file: an object or startxref after the last
+  // marker could make it read objects other than the ones read here.
+  const tail = latin1(bytes.subarray(last));
+  const ctx = { src: latin1(head), bytes: head, stms: new Map(), fileLength: bytes.length, untrusted: /obj|xref/.test(tail) };
   let sections = null;
-  if (!info?.IsLinearized) {
-    const head = bytes.subarray(0, last);
-    ctx = { src: latin1(head), bytes: head, stms: new Map() };
-    try {
-      sections = await readSections(ctx.src, head);
-    } catch {
-      sections = null;
-    }
+  try {
+    sections = await readSections(ctx.src, head);
+  } catch {
+    sections = null;
   }
+  const annotSections = info?.IsLinearized ? null : sections;
   // Per-page text of the current version, to skip pages that did not change.
-  const finalText = await getFinalText();
+  // Read on the first page that needs it: not at all when every earlier page
+  // is drawn from the same objects as now.
+  let finalText = null;
+  let finalRead = null;
+  let finalError = null; // a current page whose text can't be read fails the check, as before
+  const needFinalText = async () => {
+    try {
+      finalText ??= await (finalRead ??= getFinalText());
+    } catch (err) {
+      finalError = err;
+      throw err;
+    }
+  };
   // The words, split back out of the text (a word holds no white space).
   const finalWords = (n) => (finalText[n - 1] ? finalText[n - 1].split(' ') : []);
 
@@ -2773,7 +3541,7 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
   for (let r = 0; r < earlier.length; r++) {
     let same = false;
     try {
-      same = await onlyAddsAnnotations(ctx, sections, earlier[r]);
+      same = await onlyAddsAnnotations(ctx, annotSections, earlier[r]);
     } catch {
       same = false;
     }
@@ -2793,9 +3561,18 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
     const found = [];
     let imageFound = [];
     try {
+      let shared = null;
+      try {
+        shared = await unchangedPages(ctx, sections, earlier[r], old, doc);
+      } catch {
+        shared = null;
+      }
       for (let n = 1; n <= old.numPages; n++) {
+        // Same objects as now: the text is the current page's, skipped below.
+        if (shared && (await shared(n).catch(() => false))) continue;
         const oldWords = await pageWords(old, n);
         if (!oldWords.length) continue;
+        await needFinalText();
         if (n <= finalText.length && oldWords.map((x) => x.w).join(' ') === finalText[n - 1]) continue;
         const now = new Map();
         for (const w of finalWords(n)) for (const k of wordKey(w)) now.set(k, (now.get(k) || 0) + 1);
@@ -2810,6 +3587,7 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
       }
       if (images) imageFound = await compareVersionImages(pdfjs, images, old, earlier[r]).catch(() => []);
     } catch {
+      if (finalError) throw finalError;
       continue;
     } finally {
       await closeDocument(old);
@@ -2849,7 +3627,7 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
       severity: 'warn',
       page: null,
       rect: null,
-      title: `Changed images on ${plural(images.skipped.size, 'more page')} not compared with earlier versions`,
+      title: `Some changed images on ${plural(images.skipped.size, 'page')} not compared with earlier versions`,
       detail: `Only the first ${REVIMG_PAIRS} images that changed between saved versions are compared, within a fixed amount of decoding work and time, so a long file stays quick to check. On the rest, an earlier version of an image may still show what black bars in the current version cover.`,
       fix: REVISION_FIX,
     });
@@ -3449,7 +4227,7 @@ async function rawObjects(src, bytes) {
     if (kw && /\/Type\s*\/ObjStm\b/.test(body)) stms.push({ num: +m[1], at: m.index });
     heads.lastIndex = end + 6;
   }
-  const ctx = { src, bytes, stms: new Map() };
+  const ctx = { src, bytes, stms: new Map(), lenient: true };
   for (const { num, at } of stms) {
     const list = await objectStream(ctx, num, { offset: at }).catch(() => null);
     for (const o of list || []) {
@@ -3777,9 +4555,13 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
     if (f.severity === 'leak' && typeof f.recovered === 'string') countInto(hidden, f.recovered);
   }
   const secret = new Set([...hidden].filter(([k, n]) => (visible.get(k) || 0) <= n).map(([k]) => k));
-  // Comment and field text already reported as under a box.
+  // Comment and field text already reported as under a box, or as a field
+  // value drawn so it does not show.
   const reported = new Set(
-    byChecks['under-box'].filter((f) => /^(?:Form field|Comment) text under/.test(f.title)).map((f) => `${f.page}\0${f.recovered}`),
+    [
+      ...byChecks['under-box'].filter((f) => /^(?:Form field|Comment) text under/.test(f.title)),
+      ...byChecks.hidden.filter((f) => /^Hidden text in a form field/.test(f.title)),
+    ].map((f) => `${f.page}\0${f.recovered}`),
   );
 
   let items = [];
@@ -4667,7 +5449,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     const rawIndex = async () => {
       if (raw === undefined) {
         try {
-          const ctx = { src: latin1(input), bytes: input, stms: new Map() };
+          const ctx = { src: latin1(input), bytes: input, stms: new Map(), lenient: true };
           raw = { ctx, sections: await readSections(ctx.src, input) };
         } catch {
           raw = null;

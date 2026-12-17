@@ -147,7 +147,7 @@ test('past the cap the rest are one warning', async () => {
   assert.equal(f.filter((x) => x.severity === 'leak').length, 40);
   const cap = f.filter((x) => x.severity === 'warn');
   assert.equal(cap.length, 1);
-  assert.equal(cap[0].title, 'Changed images on 2 more pages not compared with earlier versions');
+  assert.equal(cap[0].title, 'Some changed images on 2 pages not compared with earlier versions');
   assert.equal(r.stats.revisionImages, 40);
 });
 
@@ -180,7 +180,7 @@ function manyImages(n, bars) {
 test('the cap holds inside one page with many changed images', async () => {
   const r = await run(manyImages(60, true));
   assert.equal(r.stats.revisionImages, 40);
-  const cap = imageFindings(r).filter((x) => x.title.startsWith('Changed images'));
+  const cap = imageFindings(r).filter((x) => x.title.startsWith('Some changed images'));
   assert.equal(cap.length, 1);
 });
 
@@ -188,5 +188,5 @@ test('an earlier image is not decoded when the current one has no bars', async (
   // Only the first image gets a bar; the others change without one.
   const r = await run(manyImages(60, false));
   assert.equal(r.stats.revisionImages, 1);
-  assert.equal(imageFindings(r).filter((x) => x.title.startsWith('Changed images')).length, 0);
+  assert.equal(imageFindings(r).filter((x) => x.title.startsWith('Some changed images')).length, 0);
 });

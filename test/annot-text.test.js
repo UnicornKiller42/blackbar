@@ -487,6 +487,19 @@ test('the raw /CA is found past strings holding << or >>, and through a referenc
   assert.deepEqual(of(await run(page(NAME_LINE, [indirect])), 'unapplied'), [], 'indirect /CA');
 });
 
+test('the raw /CA is still read from a dictionary with a comment or a repeated key', async () => {
+  // The strict reader behind the revision shortcuts gives up on these; the
+  // opacity read must not, or a see-through box counts as a cover.
+  const cases = {
+    comment: ' /CA 0.3 % set by the editor\n',
+    'repeated key': ' /F 4 /CA 0.3',
+  };
+  for (const [what, extra] of Object.entries(cases)) {
+    const r = await run(page(NAME_LINE, [apOver('Square', NAME_RECT, yellowFill, extra)]));
+    assert.deepEqual(of(r, 'unapplied'), [], what);
+  }
+});
+
 test('an annotation drawing more bands than its budget warns about the annotations, under one title', async () => {
   const pts = ['10 100 m'];
   for (let k = 1; k <= MAX_ANNOT_BANDS + 10; k++) pts.push(`${(10 + k * 0.01).toFixed(2)} 100 l`);
