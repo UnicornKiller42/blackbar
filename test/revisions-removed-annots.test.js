@@ -66,7 +66,9 @@ for (const [name, make] of Object.entries(variants)) {
     const f = r.findings.filter((x) => x.check === 'revisions');
     assert.equal(f.length, 1, JSON.stringify(r.findings));
     assert.equal(f[0].page, 1);
-    assert.match(f[0].title, /removed comment/);
+    assert.equal(f[0].title, 'Earlier version of page 1 still has a removed comment');
+    assert.match(f[0].detail, /in it a comment on this page holds 1 word /);
+    assert.doesNotMatch(f[0].title + f[0].detail, /form field/);
     assert.equal(f[0].recovered, 'SECRET-1234');
   });
 }
@@ -89,10 +91,37 @@ for (const [name, make] of Object.entries(fieldVariants)) {
     const f = r.findings.filter((x) => x.check === 'revisions');
     assert.equal(f.length, 1, JSON.stringify(r.findings));
     assert.equal(f[0].page, 1);
-    assert.match(f[0].title, /removed comment/);
+    assert.equal(f[0].title, 'Earlier version of page 1 still has a removed form field value');
+    assert.match(f[0].detail, /in it a form field on this page holds 1 word /);
+    assert.doesNotMatch(f[0].title + f[0].detail, /comment/);
     assert.equal(f[0].recovered, 'SECRET-1234');
   });
 }
+
+// Both kinds gone from one page in one later save: one finding naming both.
+test('a comment and a form field value removed together: the title names both', async () => {
+  const FIELD8 = (v) => `<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (${v}) /Rect [72 500 300 530] /DA (/Helv 12 Tf 0 g) /F 4 >>`;
+  const CAT = '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R] >> >>';
+  const first = base(FREETEXT, '6 0 R 8 0 R', [[8, FIELD8('PRIVATE-5678')]]);
+  first[0] = [1, CAT];
+  const r = await audit(build([first, [[4, page(5, '8 0 R')], [8, FIELD8('')]]]), { pdfjs });
+  const f = r.findings.filter((x) => x.check === 'revisions');
+  assert.equal(f.length, 1, JSON.stringify(r.findings));
+  assert.equal(f[0].title, 'Earlier version of page 1 still has a removed comment and a removed form field value');
+  assert.match(f[0].detail, /in it a comment and a form field on this page hold 2 words /);
+  assert.match(f[0].detail, /Deleting the comment or clearing the field/);
+  assert.deepEqual(f[0].recovered.split(' ').sort(), ['PRIVATE-5678', 'SECRET-1234']);
+});
+
+// Counted per annotation: two removed comments are plural.
+test('two removed comments on one page: the title counts them', async () => {
+  const FT2 = '<< /Type /Annot /Subtype /FreeText /Rect [72 500 300 530] /Contents (OTHER-9) /DA (/Helv 12 Tf 0 g) /F 4 >>';
+  const r = await audit(build([base(FREETEXT, '6 0 R 8 0 R', [[8, FT2]]), [[4, page(5)]]]), { pdfjs });
+  const f = r.findings.filter((x) => x.check === 'revisions');
+  assert.equal(f.length, 1, JSON.stringify(r.findings));
+  assert.equal(f[0].title, 'Earlier version of page 1 still has 2 removed comments');
+  assert.match(f[0].detail, /in it 2 comments on this page hold 2 words /);
+});
 
 test('a comment added (not removed) by a later save is not a revisions leak', async () => {
   const bytes = build([

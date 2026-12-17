@@ -2564,12 +2564,34 @@ async function annotWords(doc, n) {
   const page = await doc.getPage(n);
   const all = await page.getAnnotations({ intent: 'any' }).catch(() => []);
   const words = [];
-  for (const a of all) {
+  for (const [id, a] of all.entries()) {
     if (a.subtype === 'Popup') continue; // shows its parent's text, counted there
-    const t = annotText(a)?.text || clean(a.contentsObj?.str || '');
-    for (const w of t.split(/\s+/)) if (w) words.push({ w, box: a.rect ? normRect(a.rect) : null });
+    const at = annotText(a);
+    const t = at?.text || clean(a.contentsObj?.str || '');
+    // kind: 'field' for a text or choice field's value, else 'comment'.
+    const kind = at?.text && at.kind === 'field' ? 'field' : 'comment';
+    for (const w of t.split(/\s+/)) if (w) words.push({ w, box: a.rect ? normRect(a.rect) : null, id, kind });
   }
   return words;
+}
+
+// Title and detail for words gone from an earlier version's comments and
+// form field values, named by what was removed: counted by annotation.
+function removedNotesCopy(n, removed, exists) {
+  const ids = { comment: new Set(), field: new Set() };
+  for (const x of removed) ids[x.kind === 'field' ? 'field' : 'comment'].add(x.id);
+  const c = ids.comment.size, f = ids.field.size;
+  const some = (k, word) => (k === 1 ? `a removed ${word}` : `${k} removed ${pluralOf(word)}`);
+  const what = [c && some(c, 'comment'), f && some(f, 'form field value')].filter(Boolean).join(' and ');
+  const holders = [c && (c === 1 ? 'a comment' : `${c} comments`), f && (f === 1 ? 'a form field' : `${f} form fields`)].filter(Boolean).join(' and ');
+  const hold = c + f === 1 ? 'holds' : 'hold';
+  const cm = c === 1 ? 'the comment' : 'the comments', fd = f === 1 ? 'the field' : 'the fields', val = f === 1 ? 'the old value' : 'the old values';
+  const undo = c && f ? `Deleting ${cm} or clearing ${fd}` : f ? `Clearing or changing ${fd}` : `Deleting ${cm}`;
+  const again = c && f ? `open ${cm} and read ${val} again` : f ? `read ${val} again` : `open ${cm} again`;
+  return {
+    title: `Earlier version of page ${n} still has ${what}`,
+    detail: `The file still contains an earlier saved version, and in it ${holders} on ${exists ? 'this page' : 'that page'} ${hold} ${plural(removed.length, 'word')} that the current version no longer has. ${undo} and saving only added a change to the end of the file, so anyone can cut the file back to the earlier version and ${again}.`,
+  };
 }
 
 // Words of `old` not in `now` (arrays of { w }), compared by wordKey.
@@ -3683,8 +3705,7 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
           severity: 'leak',
           page: exists ? n : null,
           rect: exists && box ? round2(box) : null,
-          title: `Earlier version of page ${n} still has a removed comment`,
-          detail: `The file still contains an earlier saved version, and in it a comment or form field on ${exists ? 'this page' : 'that page'} holds ${plural(removed.length, 'word')} that the current version no longer has. Deleting the comment and saving only added a change to the end of the file, so anyone can cut the file back to the earlier version and open the comment again.`,
+          ...removedNotesCopy(n, removed, exists),
           fix: REVISION_FIX,
           recovered,
         });

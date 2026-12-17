@@ -4,6 +4,9 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+- A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
