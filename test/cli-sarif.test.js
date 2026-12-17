@@ -154,3 +154,52 @@ test('no workflow commands outside GitHub Actions or with machine output', async
   assert.ok(!/^::/m.test(sarif.stdout));
   JSON.parse(sarif.stdout);
 });
+
+test('no PDF found still writes a valid, empty SARIF log, and exits 2', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blackbar-nopdf-'));
+  try {
+    const out = join(dir, 'out.sarif');
+    for (const args of [['--sarif', out, dir], ['--format', 'sarif', dir]]) {
+      const r = await run(args);
+      assert.equal(r.code, 2, args.join(' '));
+      assert.equal(r.stderr, 'blackbar: no PDF files found in the given paths.\n');
+      const log = JSON.parse(args[0] === '--sarif' ? readFileSync(out, 'utf8') : r.stdout);
+      assert.equal(log.version, '2.1.0');
+      assert.equal(log.runs.length, 1);
+      assert.deepEqual(log.runs[0].results, []);
+      const [inv] = log.runs[0].invocations;
+      assert.equal(inv.executionSuccessful, false);
+      assert.equal(inv.toolExecutionNotifications.length, 1);
+      assert.equal(inv.toolExecutionNotifications[0].level, 'error');
+      assert.match(inv.toolExecutionNotifications[0].message.text, /No PDF files were found/);
+      if (args[0] === '--sarif') assert.equal(r.stdout, '');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the SARIF rule list covers every check the audit can emit', async () => {
+  const { CHECKS } = await import('../src/audit.js');
+  const r = await run(['--format', 'sarif', ex('good.pdf')]);
+  const { rules } = JSON.parse(r.stdout).runs[0].tool.driver;
+  const ids = rules.map((x) => x.id);
+  assert.deepEqual(ids, CHECKS.map(([id]) => id));
+  assert.deepEqual(rules.map((x) => x.name), CHECKS.map(([, name]) => name));
+  // Every check id written into a finding in the engine has a rule.
+  const src = readFileSync(join(root, 'src', 'audit.js'), 'utf8');
+  const emitted = new Set([...src.matchAll(/\bcheck: '([a-z-]+)'/g)].map((m) => m[1]));
+  assert.ok(emitted.size >= ids.length);
+  for (const id of emitted) assert.ok(ids.includes(id), `no SARIF rule for check ${id}`);
+  for (const rule of rules) {
+    assert.ok(rule.fullDescription.text.startsWith(rule.shortDescription.text) || rule.fullDescription.text.length > rule.shortDescription.text.length);
+    assert.ok(rule.help.text.startsWith(rule.fullDescription.text));
+    for (const t of [rule.shortDescription.text, rule.fullDescription.text]) assert.ok(!/\bsafe/i.test(t), `${rule.id} says safe`);
+  }
+  // Hidden text explains its newer kinds: layers, pictures and form fields.
+  const hidden = rules.find((x) => x.id === 'hidden');
+  assert.match(hidden.shortDescription.text, /form field/);
+  for (const word of [/switched off/, /picture/, /stencil/, /form field values? drawn white/, /form data/]) {
+    assert.match(hidden.fullDescription.text, word);
+  }
+});

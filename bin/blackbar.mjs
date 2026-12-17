@@ -5,9 +5,10 @@
 //            [--sarif <file>] [--fail-on leak|warn|none]
 //
 // Exit codes: 0 nothing at or above --fail-on, 1 findings at or above it,
-// 2 a file could not be read, the --sarif file could not be written, or bad usage.
+// 2 a file could not be read, no PDF was found, the --sarif file could not be
+// written, or bad usage.
 
-import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -17,7 +18,8 @@ const HELP = `blackbar - check redacted PDFs for leaks before you publish them
 Usage:
   blackbar [options] <file.pdf | folder> ...
 
-Folders are searched recursively for *.pdf files.
+Folders are searched recursively for *.pdf files, following symbolic links.
+Everything after -- is read as a path, even if it starts with "-".
 
 Options:
   --json             One JSON object per file (one per line): the engine report
@@ -41,8 +43,8 @@ with --json or --format sarif, which keep stdout machine-readable.
 Exit codes:
   0  no findings at or above --fail-on
   1  findings at or above --fail-on
-  2  a file could not be read, the --sarif file could not be written, or
-     the command line was wrong
+  2  a file could not be read, no PDF files were found in the given paths,
+     the --sarif file could not be written, or the command line was wrong
 
 "No leaks found by these checks" is the strongest result it gives, and it
 never promises more than that.
@@ -59,27 +61,47 @@ if (!process.env.BLACKBAR_DEBUG) {
   console.log = (...args) => { if (!noisy(args)) log(...args); };
 }
 
+// A reader closing the pipe early (blackbar dir | head -1) is not an error:
+// stop printing, but keep checking so the exit code still tells the truth.
+process.stdout.on('error', (err) => {
+  if (err?.code !== 'EPIPE') throw err;
+  process.stdout.write = () => true;
+});
+
+// Untrusted text (file names, titles and details from the PDF, recovered
+// text, error messages) must not carry control characters to a terminal or a
+// CI log: a newline could start a GitHub workflow command, an ESC a terminal
+// escape sequence. They are shown as \xNN or \uNNNN instead.
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+const clean = (s) => String(s).replace(CONTROL, (c) => {
+  const n = c.charCodeAt(0);
+  return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u${n.toString(16).padStart(4, '0')}`;
+});
+
 const LEVELS = { none: Infinity, warn: 1, leak: 2 };
 const RANK = { warn: 1, leak: 2 };
 const FORMATS = ['text', 'json', 'sarif'];
 
-// One SARIF rule per check. The anchors are the section ids in how-it-works.html.
+// One SARIF rule per check, with a longer full description where one
+// line can't cover every kind of finding. The anchors are the section ids in how-it-works.html.
 const DOCS = 'https://unicornkiller42.github.io/blackbar/how-it-works.html';
 const RULES = [
   ['under-box', 'Text under boxes', 'Text is still in the page under a box, a filled shape, a thick line or a pasted image.', 'error'],
   ['unapplied', 'Unapplied redactions', 'A redaction mark or a covering annotation was placed over text but never applied.', 'error'],
   ['revisions', 'Earlier versions', 'An earlier saved version inside the file still has text the final version removed or an image from before black bars were painted into it, or a page thumbnail shows the page before its boxes went on.', 'error'],
-  ['hidden', 'Hidden text', 'White, invisible, tiny, off-page, clipped-out or switched-off text is still in the file.', 'error'],
+  ['hidden', 'Hidden text', 'White, invisible, tiny, squeezed, off-page, clipped-out or switched-off text, or a form field value drawn in white, is still in the file.', 'error',
+    'Text is in the file but drawn so that nobody sees it. This covers white or near-white text on the bare page, on a white part of a picture or stencil logo, or on a box in a layer that is switched off, where only the words that sit on white are reported; text that is invisible, smaller than 2 points, squeezed to a smudge, off the page, clipped out or in a switched-off layer; and form field values drawn white or near white with no coloured field background. Anyone can still select, copy or search the text, or read a field value from the form data. Delete the text or clear the field, or use a remove-hidden-information command, then save as a new file.'],
   ['outside', 'Text outside the page', 'A bookmark, comment, form field, tag, link, page label or named destination holds words no page shows, or words hidden under a box.', 'warning'],
   ['metadata', 'Metadata', 'Document properties or XMP metadata name a person or describe the document.', 'warning'],
   ['attachments', 'Attachments', 'Files are embedded in the PDF or pinned to a page.', 'warning'],
   ['widths', 'Box widths', 'A redaction box is sized to its hidden word, so its width tells how many characters it hides.', 'warning'],
-].map(([id, name, text, level]) => ({
+].map(([id, name, text, level, full = text]) => ({
   id,
   name,
   shortDescription: { text },
+  fullDescription: { text: full },
   helpUri: `${DOCS}#${id}`,
-  help: { text: `${text} See ${DOCS}#${id}` },
+  help: { text: `${full} See ${DOCS}#${id}` },
   defaultConfiguration: { level },
   properties: { tags: ['security', 'redaction'] },
 }));
@@ -92,10 +114,21 @@ function artifactUri(file) {
   return file.split(sep).join('/').split('/').map(encodeURIComponent).join('/');
 }
 
-function sarifResult(file, f, showRecovered) {
+// Where on the page a finding is, rounded to whole points, so two findings
+// on one page get different fingerprints.
+function findingRect(f) {
+  const r = Array.isArray(f.rect) ? f.rect : Array.isArray(f.rects?.[0]) ? f.rects[0] : null;
+  return r && r.every(Number.isFinite) ? r.map((v) => Math.round(v)) : null;
+}
+
+// seen: Map shared by one log, counting findings that hash the same, so exact
+// duplicates still get distinct fingerprints.
+function sarifResult(file, f, showRecovered, seen = new Map()) {
   const page = f.page ?? null;
+  const rect = findingRect(f);
   const properties = { severity: f.severity };
   if (page != null) properties.page = page;
+  if (rect) properties.rect = rect;
   if (f.fix) properties.fix = f.fix;
   if (showRecovered && typeof f.recovered === 'string' && f.recovered) properties.recovered = f.recovered;
   const result = {
@@ -104,13 +137,18 @@ function sarifResult(file, f, showRecovered) {
     message: { text: f.detail ? `${f.title}. ${f.detail}` : f.title },
     locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }],
     // GitHub matches alerts across runs by fingerprint; a PDF has no lines to hash.
-    partialFingerprints: {
-      'blackbarFinding/v1': createHash('sha256').update([file, f.check, page ?? '', f.title].join('\0')).digest('hex'),
-    },
+    partialFingerprints: { 'blackbarFinding/v2': fingerprint(file, f, page, rect, seen) },
     properties,
   };
   if (RULE_INDEX.has(f.check)) result.ruleIndex = RULE_INDEX.get(f.check);
   return result;
+}
+
+function fingerprint(file, f, page, rect, seen) {
+  const key = [file, f.check, page ?? '', f.title, rect ? rect.join(',') : ''].join('\0');
+  const occurrence = (seen.get(key) ?? 0) + 1;
+  seen.set(key, occurrence);
+  return createHash('sha256').update(`${key}\0${occurrence}`).digest('hex');
 }
 
 function sarifLog(version, results, notifications) {
@@ -134,14 +172,15 @@ function sarifLog(version, results, notifications) {
 }
 
 // GitHub workflow commands: https://docs.github.com/actions/reference/workflow-commands-for-github-actions
-const escapeData = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
-const escapeProperty = (s) => escapeData(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
+const escapeData = (s) => clean(String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A'));
+const escapeDataRaw = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+const escapeProperty = (s) => escapeDataRaw(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
 function annotation(kind, file, title, message) {
-  return `::${kind} file=${escapeProperty(file)},title=${escapeProperty(title)}::${escapeData(message)}\n`;
+  return `::${kind} file=${clean(escapeProperty(file))},title=${clean(escapeProperty(title))}::${escapeData(message)}\n`;
 }
 
 function usageError(msg) {
-  process.stderr.write(`blackbar: ${msg}\nRun blackbar --help for usage.\n`);
+  process.stderr.write(`blackbar: ${clean(msg)}\nRun blackbar --help for usage.\n`);
   process.exit(2);
 }
 
@@ -175,11 +214,17 @@ function parseArgs(argv) {
   return opts;
 }
 
-// Expand folders into their *.pdf files (sorted, recursive). Paths that
-// cannot be listed are returned as-is so reading them reports the error.
+// Expand folders into their *.pdf files (sorted, recursive). Symbolic links
+// are followed; a folder reached twice (a link loop) is walked once. Paths
+// that cannot be listed are returned as-is so reading them reports the error.
 function expand(paths) {
   const out = [];
+  const visited = new Set();
   const walk = (dir) => {
+    let real;
+    try { real = realpathSync(dir); } catch { real = dir; }
+    if (visited.has(real)) return;
+    visited.add(real);
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -189,8 +234,18 @@ function expand(paths) {
     }
     for (const e of entries) {
       const p = join(dir, e.name);
-      if (e.isDirectory()) walk(p);
-      else if (e.isFile() && /\.pdf$/i.test(e.name)) out.push(p);
+      let isDir = e.isDirectory(), isFile = e.isFile();
+      if (e.isSymbolicLink()) {
+        try {
+          const st = statSync(p);
+          isDir = st.isDirectory();
+          isFile = st.isFile();
+        } catch {
+          isFile = true; // a dangling link named *.pdf is reported when read
+        }
+      }
+      if (isDir) walk(p);
+      else if (isFile && /\.pdf$/i.test(e.name)) out.push(p);
     }
   };
   for (const p of paths) {
@@ -208,15 +263,15 @@ const red = paint('31;1'), yellow = paint('33;1'), green = paint('32;1'), dim = 
 const TONE = { leak: red, warn: yellow, pass: green };
 
 function plainSummary(file, report, verdict, showRecovered) {
-  const lines = [`${TONE[verdict.tone](verdict.line)}  ${file}`];
+  const lines = [`${TONE[verdict.tone](clean(verdict.line))}  ${clean(file)}`];
   for (const f of report.findings) {
     const where = (f.page != null ? `p.${f.page}` : 'file').padEnd(5);
     const sev = (f.severity === 'leak' ? red : yellow)(f.severity.padEnd(4));
     // "on page N" in a title repeats the first column.
-    const title = f.title.replace(/ on page \d+\b/, '');
-    lines.push(`  ${where}  ${sev}  ${title}  ${dim(`(fix: ${f.fix})`)}`);
+    const title = clean(String(f.title).replace(/ on page \d+\b/, ''));
+    lines.push(`  ${where}  ${sev}  ${title}  ${dim(`(fix: ${clean(f.fix)})`)}`);
     if (showRecovered && typeof f.recovered === 'string' && f.recovered) {
-      for (const l of f.recovered.split('\n')) lines.push(`         ${dim('|')} ${l}`);
+      for (const l of f.recovered.split(/\r?\n/)) lines.push(`         ${dim('|')} ${clean(l)}`);
     }
   }
   return lines.join('\n');
@@ -234,17 +289,42 @@ async function main() {
   const pdfjs = await import('../vendor/pdfjs/pdf.min.mjs');
   const { verdictFor } = await import('../src/app.js');
 
-  const threshold = LEVELS[opts.failOn];
   const json = opts.format === 'json';
   const sarif = opts.format === 'sarif' || opts.sarifFile != null;
+  // Prints the SARIF log and writes it to --sarif; false if that file could
+  // not be written.
+  const emitSarif = (results, notifications) => {
+    const log = JSON.stringify(sarifLog(pkg.version ?? '0.0.0', results, notifications), null, 2) + '\n';
+    if (opts.format === 'sarif') process.stdout.write(log);
+    if (opts.sarifFile != null) {
+      try {
+        writeFileSync(opts.sarifFile, log);
+      } catch (err) {
+        process.stderr.write(`blackbar: could not write ${clean(opts.sarifFile)}: ${clean(err?.message || err)}\n`);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const files = expand(opts.paths);
+  if (!files.length) {
+    process.stderr.write('blackbar: no PDF files found in the given paths.\n');
+    // Still a valid log, so a following upload-sarif step finds its file.
+    if (sarif) emitSarif([], [{ level: 'error', message: { text: 'No PDF files were found in the given paths.' } }]);
+    return 2;
+  }
+
+  const threshold = LEVELS[opts.failOn];
   const annotate = process.env.GITHUB_ACTIONS === 'true' && opts.format === 'text';
   const results = [];
   const notifications = [];
   let failed = false;
   let unreadable = false;
   let printed = 0;
+  const seen = new Map();
 
-  for (const path of expand(opts.paths)) {
+  for (const path of files) {
     const file = relative(process.cwd(), path).startsWith('..') ? path : relative(process.cwd(), path) || path;
     let bytes, report;
     try {
@@ -254,7 +334,7 @@ async function main() {
       unreadable = true;
       const message = err?.code === 'ENOENT' ? 'No such file.' : err?.code === 'EISDIR' ? 'Is a directory.' : err?.message || String(err);
       if (json) process.stdout.write(JSON.stringify({ file, error: message }) + '\n');
-      else process.stderr.write(`${red('error')}  ${file}: ${message}\n`);
+      else process.stderr.write(`${red('error')}  ${clean(file)}: ${clean(message)}\n`);
       if (annotate) process.stdout.write(annotation('error', file, 'blackbar could not read this file', message));
       if (sarif) {
         notifications.push({
@@ -266,7 +346,7 @@ async function main() {
       continue;
     }
     if (report.findings.some((f) => RANK[f.severity] >= threshold)) failed = true;
-    if (sarif) for (const f of report.findings) results.push(sarifResult(file, f, opts.showRecovered));
+    if (sarif) for (const f of report.findings) results.push(sarifResult(file, f, opts.showRecovered, seen));
     if (opts.quiet && !report.findings.length) continue;
 
     if (opts.format === 'sarif') {
@@ -285,25 +365,14 @@ async function main() {
       }
     }
   }
-  if (sarif) {
-    const log = JSON.stringify(sarifLog(pkg.version ?? '0.0.0', results, notifications), null, 2) + '\n';
-    if (opts.format === 'sarif') process.stdout.write(log);
-    if (opts.sarifFile != null) {
-      try {
-        writeFileSync(opts.sarifFile, log);
-      } catch (err) {
-        process.stderr.write(`blackbar: could not write ${opts.sarifFile}: ${err?.message || err}\n`);
-        return 2;
-      }
-    }
-  }
+  if (sarif && !emitSarif(results, notifications)) return 2;
   return unreadable ? 2 : failed ? 1 : 0;
 }
 
 main().then(
   (code) => { process.exitCode = code; },
   (err) => {
-    process.stderr.write(`blackbar: ${err?.stack || err}\n`);
+    process.stderr.write(`blackbar: ${clean(err?.stack || err).replace(/\\x0a/g, '\n')}\n`);
     process.exitCode = 2;
   },
 );

@@ -14,6 +14,8 @@ inputs:
     description: >-
       Optional file to write a SARIF 2.1.0 log to, for
       github/codeql-action/upload-sarif. Recovered text is never included.
+      The file is written even when no PDF is found, so the upload step
+      still has a log to read.
     required: false
     default: ''
 runs:
@@ -31,4 +33,5 @@ runs:
         sarif=()
         if [ -n "$BLACKBAR_SARIF" ]; then sarif=(--sarif "$BLACKBAR_SARIF"); fi
         # Word-splitting on purpose: path takes several space-separated entries.
-        node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "$BLACKBAR_FAIL_ON" "${sarif[@]}" $BLACKBAR_PATHS
+        # "--" ends the options: a path word starting with "-" stays a path.
+        node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "$BLACKBAR_FAIL_ON" "${sarif[@]}" -- $BLACKBAR_PATHS
