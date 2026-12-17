@@ -6,7 +6,7 @@
 // See the contract in the README for the Report shape.
 
 import './audit-polyfills.js';
-import { walkOperatorList, luminance, flattenPath, insidePolys, MAX_DOC_BANDS } from './audit-ops.js';
+import { walkOperatorList, luminance, flattenPath, insidePolys, MAX_DOC_BANDS, LIGHT } from './audit-ops.js';
 
 export const CHECKS = [
   ['under-box', 'Text under boxes'],
@@ -20,7 +20,6 @@ export const CHECKS = [
 ];
 
 const DARK = 0.2;
-const LIGHT = 0.95;
 const MAX_REVISIONS = 12;
 
 const FIX_REMOVE =
@@ -1251,6 +1250,14 @@ function checkUnderBox(p, out) {
   const rects = p.rects
     .filter(covers)
     .map((r) => (r.shapeBox ? { ...r, box: r.shapeBox } : r))
+    // A box paints only inside its clip: cut it to the clip's box, and drop
+    // one the clip hides altogether.
+    .map((r) => {
+      if (!r.clip) return r;
+      const box = intersect(r.box, r.clip);
+      return box[2] > box[0] && box[3] > box[1] ? { ...r, box } : null;
+    })
+    .filter(Boolean)
     .filter((r) => r.lum < DARK || !fields.some((f) => coverage(r.box, f) > 0.5));
   // Filled shapes that are not rectangles (rounded boxes, ellipses,
   // polygons) cover what lies inside their outline, on the same rules. Not
@@ -2204,6 +2211,12 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     }
     // Already reported as covered by a box: don't double count here.
     if (run.glyphs.every((i) => underGlyphs.has(i) || p.glyphs[i].space)) continue;
+    // A Type3 font whose glyph procedures paint nothing: the letters are in
+    // the text, but nothing is drawn for them.
+    if (visibleGlyphs.every((g) => g.blank)) {
+      add('blank', run);
+      continue;
+    }
     const fills = mode === 0 || mode === 2 || mode === 4 || mode === 6;
     // Drawn over a fill, shape or image painted before it. Not one in a
     // layer that is switched off (it is not shown), and not an image that is
@@ -2349,6 +2362,11 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       title: `White text on page ${p.n}`,
       detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} printed white or near white on something white, such as the bare page, a white part of a picture, or a box in a layer that is switched off, so ${n === 1 ? 'it cannot be seen, but it is' : 'they cannot be seen, but they are'} still in the file. Anyone can select, copy or search ${n === 1 ? 'it' : 'them'}.`,
       fix: "Delete the white text, or use Acrobat's Remove hidden information, then save as a new file.",
+    },
+    blank: {
+      title: `Text drawn with empty glyphs on page ${p.n}`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'uses' : 'use'} a font whose letters draw nothing, so the page shows a blank where the text sits. The text is still in the file. Anyone can select, copy or search it.`,
+      fix: "Delete the text drawn with empty glyphs, or use Acrobat's Remove hidden information, then save as a new file.",
     },
     tiny: {
       title: `Text too small to read on page ${p.n}`,

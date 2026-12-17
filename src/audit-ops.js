@@ -45,6 +45,37 @@ function bboxOf(m, x0, y0, x1, y1) {
 
 export const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
+// Text this light or lighter (luminance) cannot be seen on white paper.
+export const LIGHT = 0.95;
+
+// The luminance of the lightest colour a shading (sh) paints, from the IR
+// pdf.js keeps for it in page.objs: an axial or radial shading's colour
+// stops, sampled from its function across the domain (a blend between two
+// stops is never lighter than both), or a mesh's vertex colours. null when
+// the colours cannot be read.
+function shadingLightest(page, id) {
+  let ir;
+  try {
+    ir = typeof id === 'string' && page?.objs?.has(id) ? page.objs.get(id) : null;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(ir)) return null;
+  const hex = (h) => (typeof h === 'string' && /^#[0-9a-f]{6}$/i.test(h) ? [1, 3, 5].map((k) => parseInt(h.slice(k, k + 2), 16) / 255) : null);
+  let max = -1;
+  if (ir[0] === 'RadialAxial' && Array.isArray(ir[3]) && ir[3].length) {
+    for (const stop of ir[3]) {
+      const rgb = hex(stop?.[1]);
+      if (!rgb) return null;
+      max = Math.max(max, luminance(rgb));
+    }
+  } else if (ir[0] === 'Mesh' && ir[3]?.length >= 3) {
+    const c = ir[3];
+    for (let k = 0; k + 2 < c.length; k += 3) max = Math.max(max, luminance([c[k] / 255, c[k + 1] / 255, c[k + 2] / 255]));
+  } else return null;
+  return max >= 0 ? max : null;
+}
+
 function parseColor(args) {
   const a = args?.[0];
   if (typeof a === 'string' && /^#[0-9a-f]{6}$/i.test(a)) {
@@ -446,7 +477,30 @@ export function insidePolys(polys, evenOdd, x, y) {
   return evenOdd ? cross % 2 === 1 : wind !== 0;
 }
 
-function fontInfo(page, id, cache) {
+// Operators by which a Type3 glyph procedure puts ink on the page.
+const PAINTS = /^(constructPath|shadingFill|showText|showSpacedText|nextLineShowText|nextLineSetSpacingShowText|paintFormXObjectBegin|paint\w*Image\w*)$/;
+
+// The Type3 glyph procedures (by name) that paint nothing: a path that is
+// only ended (n) paints nothing either. null when none is blank.
+function blankProcs(procs, opName) {
+  if (!procs || typeof procs !== 'object') return null;
+  let out = null;
+  for (const [key, list] of procs instanceof Map ? procs.entries() : Object.entries(procs)) {
+    const fns = list?.fnArray;
+    if (!fns) continue;
+    let ink = false;
+    for (let k = 0; k < fns.length && !ink; k++) {
+      const op = opName[fns[k]];
+      if (!op) ink = true; // an operator not known here: assume it paints
+      else if (op === 'constructPath') ink = opName[list.argsArray?.[k]?.[0]] !== 'endPath';
+      else ink = PAINTS.test(op);
+    }
+    if (!ink) (out ||= new Set()).add(key);
+  }
+  return out;
+}
+
+function fontInfo(page, id, cache, opName) {
   if (cache.has(id)) return cache.get(id);
   let info = { fm: 0.001, ascent: 0.8, descent: -0.2, vertical: false };
   try {
@@ -458,6 +512,7 @@ function fontInfo(page, id, cache) {
         ascent: f?.ascent > 0 && f.ascent < 1.5 ? f.ascent : 0.8,
         descent: f?.descent < 0 && f.descent > -1 ? f.descent : -0.2,
         vertical: !!f?.vertical,
+        blank: f?.isType3Font ? blankProcs(f.charProcOperatorList, opName) : null,
       };
     }
   } catch {
@@ -581,7 +636,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
 
   const showGlyphs = (arr, idx) => {
     if (!Array.isArray(arr) || !g.font || g.size === 0) return;
-    const fi = fontInfo(page, g.font, fonts);
+    const fi = fontInfo(page, g.font, fonts, name);
     const size = g.size;
     const m = mul(tm, g.ctm);
     const run = {
@@ -599,7 +654,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       blend: g.blend,
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
       xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
-      m, // text space to the page: a glyph's own box is m over [tx, yLo, tx + tw, yHi]
+      // text space to the page: a glyph's own box is m over [tx, yLo, tx + tw, yHi].
+      // Not in vertical writing, where glyphs stack down the column.
+      m: fi.vertical ? null : m,
       ocHidden: ocHidden(),
       annot,
       clip: g.clip,
@@ -627,7 +684,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     let lastCh = '';
     for (const gl of arr) {
       if (typeof gl === 'number') {
-        M -= (gl * size) / 1000;
+        // A TJ shift moves the pen back along the line, and in vertical
+        // writing down the column (pdf.js: +1 there, -1 across).
+        M += ((fi.vertical ? gl : -gl) * size) / 1000;
         kern -= gl / 1000;
         continue;
       }
@@ -636,10 +695,18 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       const adv = (gl.width || 0) * size * fi.fm + spacing;
       const x0 = tx + M * g.hs;
       const x1 = x0 + ((gl.width || 0) * size * fi.fm) * g.hs;
-      const box = bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
+      // Vertical writing (Identity-V and other -V encodings): each glyph
+      // hangs below the pen, centred on it, one em tall: the default DW2
+      // position vector [880 -1000], with the glyph's width across.
+      const w = Math.abs((gl.width || 0) * size * fi.fm);
+      const box = fi.vertical
+        ? bboxOf(m, tx - w / 2, ty - M - Math.abs(size), tx + w / 2, ty - M)
+        : bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
       const ch = gl.unicode ?? '';
       const space = !!gl.isSpace || /^\s*$/.test(ch);
       const glyph = { ch, box, idx, run: runIndex, space, adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) };
+      // A Type3 glyph whose procedure paints nothing.
+      if (fi.blank?.has(gl.operatorListId)) glyph.blank = true;
       // gap: a word break before this glyph that no space glyph shows.
       if (!fi.vertical && kern > 0.15 && !space && !lastSpace && GAP_SCRIPT.test(lastCh) && GAP_SCRIPT.test(ch)) {
         glyph.gap = true;
@@ -679,10 +746,27 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       case 'transform':
         g.ctm = mul(args, g.ctm);
         break;
-      case 'paintFormXObjectBegin':
+      case 'paintFormXObjectBegin': {
         save();
         if (args?.[0]) g.ctm = mul(args[0], g.ctm);
+        // The form's /BBox clips everything it draws.
+        const bb = args?.[1];
+        if (bb && bb.length === 4 && [...bb].every(Number.isFinite)) {
+          const b = bboxOf(g.ctm, Math.min(bb[0], bb[2]), Math.min(bb[1], bb[3]), Math.max(bb[0], bb[2]), Math.max(bb[1], bb[3]));
+          const c = g.clip;
+          g.clip = c ? [Math.max(c[0], b[0]), Math.max(c[1], b[1]), Math.min(c[2], b[2]), Math.min(c[3], b[3])] : b;
+          if (g.clipRects) {
+            g.clipRects = g.clipRects
+              .map((r) => [Math.max(r[0], g.clip[0]), Math.max(r[1], g.clip[1]), Math.min(r[2], g.clip[2]), Math.min(r[3], g.clip[3])])
+              .filter((r) => r[0] < r[2] && r[1] < r[3]);
+          }
+          // A BBox turned by other than a right angle is not its bounding box.
+          const [a, bm, cm, d] = g.ctm;
+          const eps = 1e-6 * (Math.abs(a) + Math.abs(bm) + Math.abs(cm) + Math.abs(d));
+          if (!((Math.abs(bm) <= eps && Math.abs(cm) <= eps) || (Math.abs(a) <= eps && Math.abs(d) <= eps))) g.clipShaped = true;
+        }
         break;
+      }
       case 'paintFormXObjectEnd':
         restore();
         break;
@@ -795,9 +879,12 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         g.pattern = false;
         break;
       case 'shadingFill':
-        // sh paints a gradient over the whole clip.
-        if (!inMask && g.clip) {
-          shapes.push({ box: g.clip, idx: i, rgb: null, lum: null, alpha: 0, pattern: true, ocHidden: ocHidden(), annot });
+        // sh paints a gradient over the whole clip, and with no clip over
+        // the whole page. Unclipped, it is kept only when all its colours
+        // are dark enough for white text on it to show: white text on a
+        // near-white gradient is still white text.
+        if (!inMask && (g.clip || (!annot && page?.view && (shadingLightest(page, args?.[0]) ?? 1) < LIGHT))) {
+          shapes.push({ box: g.clip || [...page.view], idx: i, rgb: null, lum: null, alpha: 0, pattern: true, ocHidden: ocHidden(), annot });
         }
         break;
       case 'beginMarkedContent':
