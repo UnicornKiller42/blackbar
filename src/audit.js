@@ -2196,7 +2196,27 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       if ([0, 2, 4, 6].includes(run.mode % 8) && run.lum > LIGHT && run.alpha > 0 && !coloured) add('field', run);
       continue;
     }
-    if (run.annot || !clean(run.str)) continue;
+    if (run.annot) {
+      // A visible annotation's appearance is clipped to its /Rect (its /BBox
+      // mapped onto the page): words drawn wholly outside it never show. Not
+      // form fields, whose value can scroll, and not words the annotation
+      // keeps as its own comment, which a viewer shows in its pop-up.
+      const mode = run.mode % 8;
+      if (!run.annotRect || run.ocHidden || !clean(run.str) || mode === 3 || mode === 7 || !(run.alpha > 0 || run.strokeAlpha > 0)) continue;
+      const a = (p.annotations || []).find((x) => x.id === run.annot);
+      if (!a || a.subtype === 'Widget') continue;
+      const [x0, y0, x1, y1] = run.clip ? intersect(run.clip, run.annotRect) : run.annotRect;
+      const clip = [x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5];
+      const inRects = (b) => !run.clipRects || run.clipRects.some((r) => overlaps(b, [r[0] - 0.5, r[1] - 0.5, r[2] + 0.5, r[3] + 0.5]));
+      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !(overlaps(p.glyphs[i].box, clip) && inRects(p.glyphs[i].box)));
+      if (!cut.some((i) => !p.glyphs[i].space)) continue;
+      const own = annotText(a)?.text;
+      const words = textOf(cut.map((i) => p.glyphs[i]));
+      if (own && own.toLowerCase().includes(words.toLowerCase())) continue;
+      add('clipped', run, cut.map((i) => p.glyphs[i]));
+      continue;
+    }
+    if (!clean(run.str)) continue;
     const visibleGlyphs = run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space);
     if (!visibleGlyphs.length) continue;
     if (run.ocHidden) {

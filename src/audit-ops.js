@@ -528,8 +528,9 @@ function fontInfo(page, id, cache, opName) {
  *   appearances had more bands than their budget (or the file's), so the rest
  *   were not banded.
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv, gap? }
- *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, blend, size, ocHidden, annot, clip, glyphs:[i...] }
- *          (clip: bounding box of the active clipping path, or null)
+ *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, blend, size, ocHidden, annot, annotRect, clip, glyphs:[i...] }
+ *          (clip: bounding box of the active clipping path, or null;
+ *           annotRect: in an annotation's appearance, the /Rect it is clipped to)
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path, clip }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           shaped: filled through a non-rectangular clip that it spans;
@@ -616,6 +617,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   const groups = []; // group stack: true for a soft mask's own content
   let inMask = 0; // > 0 while walking a mask definition (never painted)
   let annot = null;
+  // The annotation's /Rect, which viewers clip its appearance to (its /BBox
+  // mapped onto the page), or null on the page itself.
+  let annotRect = null;
   let pendingClip = false; // clip / eoClip seen, waiting for its path
   const annotStack = [];
   let tm = IDENTITY;
@@ -662,6 +666,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       m: fi.vertical ? null : m,
       ocHidden: ocHidden(),
       annot,
+      annotRect,
       clip: g.clip,
       clipRects: g.clipRects ?? null,
       glyphs: [],
@@ -787,9 +792,13 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         restore();
         break;
       case 'beginAnnotation': {
-        annotStack.push({ g, stack: stack.splice(0), annot });
+        annotStack.push({ g, stack: stack.splice(0), annot, annotRect });
         g = fresh();
         annot = args?.[0] ?? 'annot';
+        const ar = args?.[1];
+        annotRect = Array.isArray(ar) && ar.length === 4 && ar.every(Number.isFinite)
+          ? [Math.min(ar[0], ar[2]), Math.min(ar[1], ar[3]), Math.max(ar[0], ar[2]), Math.max(ar[1], ar[3])]
+          : null;
         const t = args?.[2] || IDENTITY;
         const mtx = args?.[3] || IDENTITY;
         g.ctm = mul(mtx, mul(t, IDENTITY));
@@ -801,6 +810,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           g = s.g;
           stack.splice(0, stack.length, ...s.stack);
           annot = s.annot;
+          annotRect = s.annotRect;
         }
         break;
       }

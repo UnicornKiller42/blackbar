@@ -7,6 +7,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 ### Added
 - Text drawn at a font size of 0 (`0 Tf`) is reported as hidden text, "Text too small to read", and text drawn with a horizontal scaling of 0 (`0 Tz`) as "Text squeezed too narrow to read". Both draw nothing on the page, and before this blackbar did not read them at all.
 - Text outside the page reads the stored appearance of stamps, text boxes and other annotations that are flagged hidden or no-view, or sit in a layer that is switched off. Their words show on no page but stay in the file; appearance text that only repeats the annotation's own comment is not reported twice.
+- Words in the appearance of a visible stamp, text box or other annotation that are drawn wholly outside its box (`/BBox`) are reported as hidden text, "Text clipped out of view". Viewers clip an appearance to its box, so these words never show, and before this blackbar skipped annotation text in the Hidden text check. The words the annotation shows inside its box, form field values, and lines that repeat a text box's own comment raise nothing.
 
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
