@@ -2271,22 +2271,32 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       });
       return { glyphs, coloured };
     };
-    const light = fills && (run.lum > LIGHT || run.alpha === 0);
+    // What shows of the letters on white paper: their fill (modes 0, 2, 4,
+    // 6) and their outline (modes 1, 2, 5, 6), each blended at its opacity.
+    const strokes = mode === 1 || mode === 2 || mode === 5 || mode === 6;
+    const shows = (lum, alpha) => alpha > 0 && alpha * lum + (1 - alpha) <= LIGHT;
+    const fillShows = fills && shows(run.lum, run.alpha);
+    const strokeShows = strokes && !!run.strokeRgb && shows(luminance(run.strokeRgb), run.strokeAlpha);
+    const tone = fills ? run.lum : run.strokeRgb ? luminance(run.strokeRgb) : 1;
+    const alpha = fills ? run.alpha : run.strokeAlpha;
+    const light = !fillShows && !strokeShows;
+    // Light letters that would show on a dark backdrop (not faint ones).
+    const white = tone > LIGHT && alpha > 0;
     if (light && !onColour()) {
       // A white symbol on an icon-sized page (a check mark or a star drawn
       // white to be laid on a coloured badge) holds nothing to recover.
-      if (run.alpha > 0 && iconPage(p.view) && !/[\p{L}\p{N}]/u.test(run.str)) continue;
+      if (alpha > 0 && iconPage(p.view) && !/[\p{L}\p{N}]/u.test(run.str)) continue;
       // Part of the line on colour (the dark part of a photo, a dark box):
       // only the words off it are hidden.
-      const part = run.alpha > 0 ? bareWords() : null;
+      const part = white ? bareWords() : null;
       if (part?.coloured) {
         if (part.glyphs.length) add('white', run, part.glyphs);
-      } else add(run.alpha === 0 ? 'invisible' : 'white', run);
+      } else add(white ? 'white' : 'invisible', run);
       continue;
     }
     // On colour where the line's centre is, but words further along run off
     // it, onto white pixels or bare page.
-    if (light && run.alpha > 0 && !iconPage(p.view)) {
+    if (light && white && !iconPage(p.view)) {
       const part = bareWords();
       if (part.glyphs.length) {
         add('white', run, part.glyphs);
@@ -2308,7 +2318,9 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     if (run.clip) {
       const [a, b, c, d] = run.clip;
       const clip = [a - 0.5, b - 0.5, c + 0.5, d + 0.5];
-      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !overlaps(p.glyphs[i].box, clip));
+      // A clip made of several rectangles shows only what falls in one of them.
+      const inRects = (b) => !run.clipRects || run.clipRects.some((r) => overlaps(b, [r[0] - 0.5, r[1] - 0.5, r[2] + 0.5, r[3] + 0.5]));
+      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !(overlaps(p.glyphs[i].box, clip) && inRects(p.glyphs[i].box)));
       if (cut.some((i) => !p.glyphs[i].space) && !overflow(run)) add('clipped', run, cut.map((i) => p.glyphs[i]));
     }
     const outside = visibleGlyphs.filter((g) => !overlaps(g.box, p.view));
@@ -4028,6 +4040,18 @@ async function checkMetadata(doc, out) {
     const v = textValue(info[k]);
     if (v && looksPersonal(v)) fields.push([k, v]);
   }
+  // Keys of the Info dictionary outside the standard ones (Acrobat's Office
+  // add-in writes Company and SourceModified; other tools write Client,
+  // Manager, Department...). pdf.js hands them over as a Map (older
+  // versions: a plain object).
+  const custom = info.Custom instanceof Map ? [...info.Custom] : Object.entries(info.Custom || {});
+  for (const [k, raw] of custom) {
+    if (/^(?:SourceModified|PTEX\.Fullbanner|AAPL:\w+)$|Version$/i.test(k)) continue;
+    const v = textValue(raw);
+    // Tool versions ("21.0.0") and dates name no one.
+    if (/^v?\d+(?:[.\-_]\d+)*$/i.test(v?.trim() || '') || /^D:\d{4}/.test(v || '')) continue;
+    if (v && typeof raw !== 'number' && typeof raw !== 'boolean' && !PLACEHOLDER.test(v)) fields.push([k, v]);
+  }
   if (fields.length) {
     out.push({
       check: 'metadata',
@@ -4092,7 +4116,9 @@ async function checkAttachments(doc, pages, out) {
     });
   }
   for (const p of pages) {
-    for (const a of p.annotations) {
+    // Hidden ones too (flagged invisible or no-view): pdf.js leaves those
+    // out of p.annotations, but the file is still embedded.
+    for (const a of [...p.annotations, ...(p.unseenAnnots || [])]) {
       if (a.subtype !== 'FileAttachment') continue;
       const name = a.file?.filename || a.file?.rawFilename || 'unnamed file';
       const r = a.rect;

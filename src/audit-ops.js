@@ -603,6 +603,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       ocHidden: ocHidden(),
       annot,
       clip: g.clip,
+      clipRects: g.clipRects ?? null,
       glyphs: [],
     };
     const runIndex = runs.length;
@@ -876,7 +877,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         break;
       case 'clip':
       case 'eoClip':
-        pendingClip = true;
+        pendingClip = op;
         break;
       case 'constructPath': {
         const paintOp = name[args?.[0]];
@@ -884,6 +885,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         // is not clipped by its own path.
         const clipBefore = g.clip, shapedBefore = g.clipShaped;
         if (pendingClip) {
+          const clipOp = pendingClip;
           pendingClip = false;
           const mm = args?.[2];
           if (mm && mm.length === 4 && [...mm].every(Number.isFinite) && mm[0] <= mm[2] && mm[1] <= mm[3]) {
@@ -893,6 +895,14 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             g.clip = c ? [Math.max(c[0], b[0]), Math.max(c[1], b[1]), Math.min(c[2], b[2]), Math.min(c[3], b[3])] : b;
             const cr = rectsFromPath(Array.isArray(args[1]) ? args[1][0] : args[1], g.ctm);
             if (cr.length !== 1 || cr[0].some((v, k) => Math.abs(v - b[k]) > 0.5)) g.clipShaped = true;
+            // A clip that is only rectangles (no curves or slants), under no
+            // earlier clip: keep them, so text in the gaps between them can
+            // be told from text inside. W* with overlapping rectangles cuts
+            // holes, so only a nonzero clip is kept.
+            const own = cr.length > 1 && !cr.mixed && !cr.framed && clipOp === 'clip' ? cr : null;
+            const prev = c ? g.clipRects : null;
+            const cut = (list, box) => list.map((r) => [Math.max(r[0], box[0]), Math.max(r[1], box[1]), Math.min(r[2], box[2]), Math.min(r[3], box[3])]).filter((r) => r[0] < r[2] && r[1] < r[3]);
+            g.clipRects = own ? cut(own, g.clip) : prev ? cut(prev, g.clip) : null;
           }
         }
         // Inside an annotation's appearance every stroke is kept, with no
