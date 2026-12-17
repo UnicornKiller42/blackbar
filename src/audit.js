@@ -4136,6 +4136,103 @@ async function checkAttachments(doc, pages, out) {
   }
 }
 
+// Embedded files the attachment list leaves out: a file named only in an
+// /AF array (associated files, PDF 2.0 and PDF/A-3), or an embedded file
+// stream left in the file after its attachment was removed. Read from the
+// raw objects; a file already reported by name above is not reported again.
+const EMBED_SCAN_MAX = 200000; // objects looked at per document
+const EMBED_REPORT_MAX = 20; // files named one by one; the rest are counted
+const baseName = (s) => String(s).replace(/\\/g, '/').split('/').pop();
+
+async function checkUnlistedFiles(raw, out) {
+  const src = raw.src();
+  if (!/\/EF\b|\/EmbeddedFile(?![\w#.+-])|\/ObjStm\b/.test(src)) return;
+  const objs = await raw.objs();
+  const isStream = (n) => objs.get(n)?.stream != null;
+  // Filespecs: dicts with an /EF dict, at any depth of any object (inline
+  // in an /AF array or an annotation as well as on their own).
+  const specs = [];
+  const walk = (v, depth) => {
+    if (depth > 12 || specs.length > EMBED_SCAN_MAX) return;
+    if (Array.isArray(v)) for (const x of v) walk(x, depth + 1);
+    else if (v instanceof Map) {
+      const ef = deref(objs, v.get('EF'));
+      if (ef instanceof Map) specs.push({ spec: v, ef });
+      for (const [k, x] of v) if (k !== 'EF') walk(x, depth + 1);
+    }
+  };
+  const loose = [];
+  let seen = 0;
+  for (const [num, o] of objs) {
+    if (++seen > EMBED_SCAN_MAX) break;
+    if (o.stream != null && /\/Type\s*\/EmbeddedFile(?![\w#.+-])/.test(o.body)) loose.push(num);
+    if (o.body.includes('/EF')) walk(parseValue(o.body, 0)?.v, 0);
+  }
+  // One file per filespec, made of the streams its /EF points at; a stream
+  // no filespec names is a file of its own, without a name.
+  const claimed = new Set();
+  const files = [];
+  const named = (v) => (v?.str != null ? clean(decodeTextString(v.str)) : '');
+  for (const { spec, ef } of specs) {
+    const nums = [...ef.values()].map((r) => r?.ref).filter((n) => n != null && isStream(n) && !claimed.has(n));
+    if (!nums.length) continue;
+    for (const n of nums) claimed.add(n);
+    files.push(named(deref(objs, spec.get('UF'))) || named(deref(objs, spec.get('F'))) || null);
+  }
+  for (const n of loose) if (!claimed.has(n)) files.push(null);
+  if (!files.length) return;
+
+  const reported = out.filter((f) => f.check === 'attachments');
+  let unlisted;
+  if (encrypted(src)) {
+    // Names are stored encrypted: compare counts only.
+    const extra = files.length - reported.length;
+    unlisted = extra > 0 ? Array(extra).fill(null) : [];
+  } else {
+    const have = new Map();
+    for (const f of reported) {
+      const k = baseName(f.recovered);
+      have.set(k, (have.get(k) || 0) + 1);
+    }
+    unlisted = files.filter((name) => {
+      const k = name ? baseName(name) : null;
+      if (k && have.get(k) > 0) {
+        have.set(k, have.get(k) - 1);
+        return false;
+      }
+      return true;
+    });
+  }
+  const detail =
+    'This PDF holds an embedded file that the attachments panel of most viewers does not list. It is either linked as an associated file of the document or a page, or it was left behind when an attachment was removed. Its bytes are still in the PDF, and anyone can take them out with a PDF tool; nothing in it has been redacted or checked.';
+  const fix =
+    'If the file is not meant to go out, remove it and save as a new file with a tool that drops unused objects (in Acrobat: Remove hidden information, or Save as Other > Optimized PDF). Then check the new file.';
+  for (const name of unlisted.slice(0, EMBED_REPORT_MAX)) {
+    out.push({
+      check: 'attachments',
+      severity: 'warn',
+      page: null,
+      rect: null,
+      title: name ? `Embedded file not in the attachment list: ${name}` : 'Embedded file not in the attachment list: an unnamed embedded file',
+      detail,
+      fix,
+      recovered: name || 'an unnamed embedded file',
+    });
+  }
+  const more = unlisted.length - EMBED_REPORT_MAX;
+  if (more > 0) {
+    out.push({
+      check: 'attachments',
+      severity: 'warn',
+      page: null,
+      rect: null,
+      title: `${more} more embedded ${more === 1 ? 'file' : 'files'} not in the attachment list`,
+      detail,
+      fix,
+    });
+  }
+}
+
 // ---------------------------------------------------------------- check: text outside the page
 //
 // Strings a PDF keeps outside its page content: bookmark titles, comments,
@@ -5609,6 +5706,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       bytes: input,
     };
     await checkOutside(doc, pages, input, by, by.outside, rawFile);
+    await checkUnlistedFiles(rawFile, by.attachments).catch(() => null);
     const imageCtx = { doc, pages, raw: rawFile, ocConfig, current: new Map(), skipped: new Set(), pairs: 0, pixels: 0, t0: Date.now() };
     const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalText, imageCtx);
     await checkThumbnails(pdfjs, pages, rawFile, by.revisions).catch(() => null);
