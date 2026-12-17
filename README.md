@@ -29,7 +29,7 @@ You can pass a folder instead of a file. The exit code is 0 when nothing at or a
 
 ### In GitHub Actions
 
-Add the `UnicornKiller42/blackbar@main` step to a workflow to check PDFs on every push or pull request. The setup is in [GitHub Action](#github-action).
+Add the `UnicornKiller42/blackbar@v0.2.0` step to a workflow to check PDFs on every push or pull request. The setup is in [GitHub Action](#github-action). `@main` follows the latest code and may change, so pin a release tag such as `@v0.2.0`.
 
 ### Reading the result
 
@@ -133,7 +133,7 @@ Inside GitHub Actions (`GITHUB_ACTIONS=true`), each finding is also printed as a
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: UnicornKiller42/blackbar@main
+- uses: UnicornKiller42/blackbar@v0.2.0
   with:
     path: outgoing/
     fail-on: leak
@@ -158,7 +158,7 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: UnicornKiller42/blackbar@main
+      - uses: UnicornKiller42/blackbar@v0.2.0
         with:
           path: outgoing/
           sarif: blackbar.sarif
