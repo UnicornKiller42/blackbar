@@ -635,7 +635,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   };
 
   const showGlyphs = (arr, idx) => {
-    if (!Array.isArray(arr) || !g.font || g.size === 0) return;
+    // A font size of 0 draws nothing, but the text is still in the file:
+    // it is kept as a run of size 0, which Hidden text reports as too small.
+    if (!Array.isArray(arr) || !g.font) return;
     const fi = fontInfo(page, g.font, fonts, name);
     const size = g.size;
     const m = mul(tm, g.ctm);
@@ -654,6 +656,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       blend: g.blend,
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
       xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
+      hs: g.hs, // horizontal scaling (Tz / 100): 0 squashes every glyph to no width
       // text space to the page: a glyph's own box is m over [tx, yLo, tx + tw, yHi].
       // Not in vertical writing, where glyphs stack down the column.
       m: fi.vertical ? null : m,

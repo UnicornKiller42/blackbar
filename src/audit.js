@@ -2130,8 +2130,14 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   // span less than half their own widths, or under a quarter of the type size
   // all together. Glyphs with no known width are skipped.
   const squeezed = (run) => {
-    if (!run.xs) return [];
     const ids = run.glyphs.filter((i) => !p.glyphs[i].space && !underGlyphs.has(i));
+    // Horizontal scaling of 0 (0 Tz) gives every glyph no width at all, so
+    // the widths below can't be compared: a line of 3 or more letters drawn
+    // that way is squeezed whole.
+    if (run.hs === 0 && run.m && ids.filter((i) => LETTER_OR_DIGIT.test(p.glyphs[i].ch)).length >= 3) {
+      return run.glyphs.filter((i) => !underGlyphs.has(i)).map((i) => p.glyphs[i]);
+    }
+    if (!run.xs) return [];
     const K = 4;
     let first = -1, last = -1;
     const gs = ids.map((i) => p.glyphs[i]);
@@ -4306,6 +4312,11 @@ const OUTSIDE_SOURCES = {
     where: "a form field's stored appearance, which a reader may show or print",
     fix: 'Clear the form field and delete any hidden fields, or flatten the form after checking what it shows, then save as a new file.',
   },
+  hiddenAnnot: {
+    noun: 'hidden annotation appearance',
+    where: "the stored appearance of an annotation (such as a stamp or text box) flagged hidden or in a layer that is switched off, which any PDF tool can show again",
+    fix: "Delete the hidden annotation, or use Acrobat's Remove hidden information, then save as a new file.",
+  },
   alt: {
     noun: 'tag text entry',
     many: 'tag text entries',
@@ -4512,7 +4523,7 @@ async function rawText(src, bytes, pages, widgets, add, objs) {
     const data = num != null && (await stream(num));
     if (!data) continue;
     const drawn = clean(shownStrings(data).join(' '));
-    if (drawn && !w.vals.includes(drawn)) add('appearance', w.page, drawn, w.rect);
+    if (drawn && !w.vals.includes(drawn) && !(w.source && repeats(drawn, w.vals))) add(w.source ?? 'appearance', w.page, drawn, w.rect);
   }
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
   for (const { body } of objs.values()) {
@@ -4700,6 +4711,12 @@ const squashText = (keys) => keys.length > 0 && keys.every(squashMatch);
 const GLYPH_TEXT = /^(?:ff|fi|fl|ffi|ffl|ft|st|ct|ij|ae|oe|.)$/iu;
 const glyphText = (t) => GLYPH_TEXT.test(t) || (/\p{M}/u.test(t) && t.replace(/[^\p{L}]/gu, '').length <= 3 && !/\s/.test(t));
 const HIDDEN_ANNOT = 0x2 | 0x20; // Hidden, NoView
+// Appearance text whose every word is in the annotation's own comment text,
+// already read as a comment.
+const repeats = (drawn, said) => {
+  const words = new Set(said.join(' ').toLowerCase().split(/\s+/));
+  return drawn.toLowerCase().split(/\s+/).every((w) => words.has(w));
+};
 
 async function checkOutside(doc, pages, input, byChecks, out, raw) {
   // Words a reader sees: the page content and the appearances of
@@ -4824,7 +4841,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   // text) and link addresses. Redaction marks are left to Unapplied
   // redactions, and a popup only repeats its parent's text.
   const widgetIds = new Set();
-  const widgets = []; // hidden fields, whose appearance is read from the raw file
+  const widgets = []; // hidden fields and comments, whose appearance is read from the raw file
   for (const p of pages) {
     // pdf.js leaves out comments and links flagged hidden (other than form
     // fields), but their text is still in the file, so ask for those too.
@@ -4855,6 +4872,18 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
       } else if (a.subtype !== 'Redact' && a.subtype !== 'Popup') {
         add('comment', p.n, a.contentsObj?.str, rect);
         add('comment', p.n, a.richText?.str, rect);
+        // A stamp or text box that does not show (flagged hidden or no-view,
+        // or in a layer switched off) can hold words only in its stored
+        // appearance. One in a switched-off layer is drawn hidden; a flagged
+        // one is not drawn at all, so its appearance is read from the raw file.
+        const said = [a.contentsObj?.str, a.richText?.str].filter((v) => typeof v === 'string').map(clean);
+        const own = p.runs.filter((r) => r.annot === a.id);
+        const off = clean(own.filter((r) => r.ocHidden).map((r) => r.str).join(' '));
+        if (off && !own.some((r) => !r.ocHidden && clean(r.str)) && !repeats(off, said)) add('hiddenAnnot', p.n, off, rect);
+        const num = /^(\d+)R/.exec(a.id || '');
+        if (!own.length && num && (a.annotationFlags || 0) & HIDDEN_ANNOT) {
+          widgets.push({ num: +num[1], page: p.n, vals: said, rect, source: 'hiddenAnnot' });
+        }
       }
     }
   }
