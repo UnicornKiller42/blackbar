@@ -3783,6 +3783,150 @@ async function checkRevisions(pdfjs, bytes, doc, info, out, getFinalText, images
   return 1 + loaded;
 }
 
+// ---- page content no version draws
+//
+// A tool that rewrites a page without the redacted text can leave the old
+// content stream in the file: it writes a new stream for the page and never
+// drops the old one (pdf-lib and other writers that do not collect unused
+// objects). No page, and no earlier version, draws it any more, so no viewer
+// shows it, but its text is there for anyone who reads the file with a PDF
+// tool or a text editor. Objects are followed from every trailer and every
+// cross-reference stream, through every saved copy of each object, so
+// content an earlier version still draws is left to the comparison above.
+// A stream nothing reaches that reads as page content (text operators, no
+// image, font or other stream type) is compared by its words with the pages
+// as they show now and with the text of the content they draw, in its raw
+// bytes; words in neither are a leak.
+
+const UNUSED_SCAN = 200000; // objects followed per document
+const UNUSED_STREAMS = 200; // unused streams read per document
+const UNUSED_DRAWN = 5000; // drawn content streams read to compare against
+const UNUSED_REPORT = 20; // unused streams reported one by one
+const UNUSED_FIX =
+  'Save as a new file with a tool that drops unused objects (in Acrobat: Save as Other > Optimized PDF with "Discard unused objects" ticked, or Remove hidden information), then check the new file.';
+
+const refNums = (text, add) => {
+  for (const m of text.matchAll(/(?<![\d.])(\d+)\s+\d+\s+R(?![\w#])/g)) add(+m[1]);
+};
+
+// A stream dict that can be page content: no type, or a form XObject.
+const contentLike = (dict) =>
+  !/\/(?:Length[123]|Width|Height|N|FunctionType|ShadingType|PatternType)(?![\w#.+-])/.test(dict) &&
+  (!/\/Subtype(?![\w#.+-])/.test(dict) || /\/Subtype\s*\/Form(?![\w#.+-])/.test(dict)) &&
+  (!/\/Type(?![\w#.+-])/.test(dict) || /\/Type\s*\/XObject(?![\w#.+-])/.test(dict));
+
+// Strings a content stream shows, or null when it shows none.
+const shownText = (data) => (/\bBT\b/.test(data) && /\bET\b/.test(data) && /(?:Tj|TJ|'|")/.test(data) ? shownStrings(data) : null);
+
+async function checkUnusedContent(raw, getFinalText, out) {
+  const src = raw.src();
+  if (encrypted(src)) return;
+  const objs = await raw.objs();
+  if (objs.size > UNUSED_SCAN) return;
+  // Roots: every trailer dict and every cross-reference stream.
+  const reached = new Set();
+  const todo = [];
+  const add = (n) => {
+    if (!reached.has(n)) {
+      reached.add(n);
+      todo.push(n);
+    }
+  };
+  let roots = 0;
+  for (const m of src.matchAll(/\btrailer\s*<</g)) {
+    const d = balancedDict(src, m.index + m[0].length - 2);
+    if (d && /\/Root(?![\w#.+-])/.test(d)) {
+      roots++;
+      refNums(d, add);
+    }
+  }
+  for (const [num, o] of objs) {
+    if (o.stream != null && /\/Type\s*\/XRef(?![\w#.+-])/.test(o.body)) {
+      roots++;
+      add(num);
+    }
+  }
+  // A file pdf.js had to rebuild has nothing to follow from: unknown.
+  if (!roots) return;
+  while (todo.length) {
+    const o = objs.get(todo.pop());
+    if (!o) continue;
+    refNums(o.body, add);
+    for (const b of o.older || []) refNums(b, add);
+  }
+
+  const stream = async (num) => {
+    const o = objs.get(num);
+    const s = o?.stream != null ? await readStream(src, raw.bytes, o.stream, num).catch(() => null) : null;
+    return s ? latin1(s.data) : null;
+  };
+  const words = (strs) => strs.flatMap((t) => t.split(/\s+/)).filter(Boolean).map((w) => ({ w }));
+  let read = 0;
+  const found = [];
+  let finalWords = null;
+  for (const [num, o] of objs) {
+    if (o.stream == null || reached.has(num) || !contentLike(o.body)) continue;
+    if (++read > UNUSED_STREAMS) break;
+    const data = await stream(num);
+    const shown = data && shownText(data);
+    if (!shown?.length) continue;
+    // Text in a font with its own encoding (two-byte glyph ids, subsets
+    // numbered from 1) reads as control characters: not words to compare.
+    const all = shown.join('');
+    const printable = all.replace(/[^\x20-\x7e\xa0-\xffĀ-￿]/g, '').length;
+    if (!all.trim() || printable < 0.9 * all.length) continue;
+    const ws = words(shown);
+    if (!ws.length) continue;
+    finalWords ??= (await getFinalText()).flatMap((t) => (t ? t.split(' ') : [])).map((w) => ({ w }));
+    const removed = removedWords(ws, finalWords).filter((x) => wordKey(x.w).length);
+    if (removed.length) found.push({ num, removed });
+  }
+  if (!found.length) return;
+
+  // The same words in the raw strings of the content that is drawn (same
+  // fonts, same bytes) are not new: a page text extraction spells
+  // differently, or one that only reorders the old stream.
+  const drawn = [];
+  let n = 0;
+  for (const num of reached) {
+    const o = objs.get(num);
+    if (o?.stream == null || !contentLike(o.body)) continue;
+    if (++n > UNUSED_DRAWN) break;
+    const data = await stream(num);
+    const shown = data && shownText(data);
+    if (shown) drawn.push(...words(shown));
+  }
+  let reported = 0;
+  for (const { removed } of found) {
+    const left = drawn.length ? removedWords(removed, drawn) : removed;
+    if (!left.length) continue;
+    if (++reported > UNUSED_REPORT) continue;
+    const text = left.map((x) => x.w).join(' ');
+    out.push({
+      check: 'revisions',
+      severity: 'leak',
+      page: null,
+      rect: null,
+      title: 'Unused page content still has removed text',
+      detail: `The file keeps a piece of page content that no page draws, not even in an earlier saved version, and it holds ${plural(left.length, 'word')} that no page shows. The tool that removed them wrote the page anew but left the old content in the file, so no viewer shows it, but anyone can read it with a PDF tool or a text editor.`,
+      fix: UNUSED_FIX,
+      recovered: text.length > OUTSIDE_LEN ? `${text.slice(0, OUTSIDE_LEN)}…` : text,
+    });
+  }
+  const more = reported - UNUSED_REPORT;
+  if (more > 0) {
+    out.push({
+      check: 'revisions',
+      severity: 'leak',
+      page: null,
+      rect: null,
+      title: `${more} more unused ${more === 1 ? 'piece' : 'pieces'} of page content with removed text`,
+      detail: `Only the first ${UNUSED_REPORT} are listed one by one. Each is page content no page draws, holding words no page shows.`,
+      fix: UNUSED_FIX,
+    });
+  }
+}
+
 // ---- images changed between versions
 //
 // A scan redacted by painting black bars into its image and saved
@@ -4496,7 +4640,10 @@ async function rawObjects(src, bytes) {
         if (e >= 0) end = e;
       }
     }
-    objs.set(+m[1], { body, stream: kw ? m.index : null, at: m.index });
+    // An object written again later (an incremental save) keeps the dict
+    // texts of its earlier copies, for what earlier versions referenced.
+    const had = objs.get(+m[1]);
+    objs.set(+m[1], { body, stream: kw ? m.index : null, at: m.index, older: had ? [...(had.older || []), had.body] : null });
     if (kw && /\/Type\s*\/ObjStm\b/.test(body)) stms.push({ num: +m[1], at: m.index });
     heads.lastIndex = end + 6;
   }
@@ -4505,7 +4652,8 @@ async function rawObjects(src, bytes) {
     const list = await objectStream(ctx, num, { offset: at }).catch(() => null);
     for (const o of list || []) {
       const had = objs.get(o.num);
-      if (!had || had.at < at) objs.set(o.num, { body: o.body, stream: null, at });
+      if (!had || had.at < at) objs.set(o.num, { body: o.body, stream: null, at, older: had ? [...(had.older || []), had.body] : null });
+      else (had.older ??= []).push(o.body);
     }
   }
   return objs;
@@ -5828,7 +5976,10 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     await checkOutside(doc, pages, input, by, by.outside, rawFile, props);
     await checkUnlistedFiles(rawFile, by.attachments).catch(() => null);
     const imageCtx = { doc, pages, raw: rawFile, ocConfig, current: new Map(), skipped: new Set(), pairs: 0, pixels: 0, t0: Date.now() };
-    const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalText, imageCtx);
+    let finalTextRead = null;
+    const finalTextOnce = () => (finalTextRead ??= finalText());
+    const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalTextOnce, imageCtx);
+    await checkUnusedContent(rawFile, finalTextOnce, by.revisions).catch(() => null);
     await checkThumbnails(pdfjs, pages, rawFile, by.revisions).catch(() => null);
     tick();
 

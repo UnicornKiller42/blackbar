@@ -18,7 +18,7 @@ export const CHECK_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'ou
 const CHECK_INFO = {
   'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box.' },
   unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied.' },
-  revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, with their words and images, and page thumbnails drawn before it.' },
+  revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, with their words and images, old page content no page draws any more, and page thumbnails drawn before it.' },
   hidden: { name: 'Hidden text', about: 'White, tiny, clipped, off-page or hidden-layer text, white text on white pictures, and form field values drawn in white.' },
   outside: { name: 'Text outside the page', about: 'Bookmarks, comments, form fields, tags, links, page labels and named destinations that hold words no page shows.' },
   metadata: { name: 'Metadata', about: 'Author, title, comments and other document properties.' },
@@ -98,7 +98,7 @@ export function recoveredLabel(f) {
   if (f?.check === 'unapplied') {
     return /annotation over text/i.test(f.title || '') ? 'Text found under the annotation:' : 'Text found under the redaction mark:';
   }
-  if (f?.check === 'revisions') return 'Text found in the earlier version:';
+  if (f?.check === 'revisions') return /^Unused page content/.test(f.title || '') ? 'Text found in the unused content:' : 'Text found in the earlier version:';
   if (f?.check === 'hidden' && /\bform field\b/i.test(f.title || '')) return 'Text found in the form field:';
   return 'Text found in the file:';
 }
