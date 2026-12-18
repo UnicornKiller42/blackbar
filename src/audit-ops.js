@@ -561,7 +561,7 @@ function fontInfo(page, id, cache, opName) {
 }
 
 /**
- * @returns {{ glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut }}
+ * @returns {{ glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut, marked }}
  *   strokesCut / annotsCut: the page's own strokes / its annotation
  *   appearances had more bands than their budget (or the file's), so the rest
  *   were not banded.
@@ -591,6 +591,9 @@ function fontInfo(page, id, cache, opName) {
  *           path: for a solid fill, { data, ctm, evenOdd, clip }: the
  *           outline (see flattenPath), its fill rule and the clip's box, so
  *           checkUnderBox can test whether it covers a glyph; else null.)
+ *   marked: { n, mcid, from, to } per marked-content sequence (BMC or BDC)
+ *          of the page's own content, in order: mcid from a BDC dict, or
+ *          null; from / to: the operator indexes of its BMC/BDC and EMC.
  *   stroke: { box, bands, idx, rgb, lum, opaque, alpha, blend, ocHidden, annot }
  *          (a stroked path with a solid, undashed colour: bands are the
  *           axis-aligned boxes its straight segments paint, each
@@ -652,6 +655,19 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   let g = fresh();
   const stack = [];
   const oc = []; // marked-content stack: true if hidden
+  // Marked-content sequences of the page's own content streams (not inside
+  // a form, an annotation or a mask), numbered in the order their BMC or
+  // BDC comes, with the operator span each covers. Text outside the page
+  // matches them with the BDC dicts it reads from the raw content streams.
+  const marked = [];
+  const markOpen = []; // per open sequence: its entry in marked, or null
+  let formDepth = 0;
+  const markBegin = (i, mcid) => {
+    const top = !annot && !formDepth && !inMask;
+    const m = top ? { n: marked.length, mcid: Number.isInteger(mcid) ? mcid : null, from: i, to: Infinity } : null;
+    if (m) marked.push(m);
+    markOpen.push(m);
+  };
   const groups = []; // group stack: true for a soft mask's own content
   let inMask = 0; // > 0 while walking a mask definition (never painted)
   let annot = null;
@@ -793,6 +809,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         g.ctm = mul(args, g.ctm);
         break;
       case 'paintFormXObjectBegin': {
+        formDepth++;
         save();
         if (args?.[0]) g.ctm = mul(args[0], g.ctm);
         // The form's /BBox clips everything it draws.
@@ -814,6 +831,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         break;
       }
       case 'paintFormXObjectEnd':
+        if (formDepth > 0) formDepth--;
         restore();
         break;
       case 'beginGroup': {
@@ -940,6 +958,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         break;
       case 'beginMarkedContent':
         oc.push(false);
+        markBegin(i, null);
         break;
       case 'beginMarkedContentProps': {
         let hidden = false;
@@ -951,11 +970,15 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           }
         }
         oc.push(hidden);
+        markBegin(i, args?.[0] === 'OC' ? null : args?.[1]);
         break;
       }
-      case 'endMarkedContent':
+      case 'endMarkedContent': {
         oc.pop();
+        const m = markOpen.pop();
+        if (m) m.to = i;
         break;
+      }
       case 'beginText':
         tm = IDENTITY;
         tx = ty = lx = ly = 0;
@@ -1189,5 +1212,5 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         }
     }
   }
-  return { glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut };
+  return { glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut, marked };
 }

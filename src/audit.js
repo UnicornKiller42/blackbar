@@ -2498,6 +2498,17 @@ function partOfDrawing(p, r) {
   );
 }
 
+// The text runs on the same line as a box and of a similar height: the
+// text a redaction bar sits in.
+function lineRunsOf(textRuns, [, y0, , y1]) {
+  const h = y1 - y0;
+  return textRuns.filter((run) => {
+    const ov = Math.min(run.box[3], y1) - Math.max(run.box[1], y0);
+    const rh = run.box[3] - run.box[1];
+    return ov > 0.5 * Math.min(rh, h) && h >= 0.5 * rh && h <= 2.5 * rh;
+  });
+}
+
 function checkWidths(p, out, pageMedianOf) {
   let pageMedian = null;
   const dark = p.rects.filter((r) => r.opaque && !r.ocHidden && !r.annot && !r.shaped && r.lum < DARK);
@@ -2521,11 +2532,7 @@ function checkWidths(p, out, pageMedianOf) {
     empty++;
     // Text on the same line, of a similar height.
     textRuns ??= p.runs.filter((run) => !(run.ocHidden || run.annot || run.size < 2 || !clean(run.str)));
-    const lineRuns = textRuns.filter((run) => {
-      const ov = Math.min(run.box[3], y1) - Math.max(run.box[1], y0);
-      const rh = run.box[3] - run.box[1];
-      return ov > 0.5 * Math.min(rh, h) && h >= 0.5 * rh && h <= 2.5 * rh;
-    });
+    const lineRuns = lineRunsOf(textRuns, r.box);
     if (!lineRuns.length) continue;
     const widths = lineRuns.flatMap((run) => run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space).map((g) => g.adv));
     const m = widths.length >= 3 ? median(widths) : (pageMedian ??= pageMedianOf());
@@ -4710,6 +4717,58 @@ function tagStrings(text) {
   return out;
 }
 
+// The marked-content sequences of a content stream, in the order of their
+// BMC or BDC, as pdf.js numbers them (see walkOperatorList): how many there
+// are, and the tag text in the dict written inline before each BDC, by
+// sequence number. Strings, comments and inline image data are skipped.
+export function markedTags(data) {
+  const tags = new Map();
+  let count = 0;
+  let dict = null; // the last dict operand, if nothing came after it
+  for (let i = 0; i < data.length; i++) {
+    const c = data[i];
+    if (c === '%') {
+      while (i < data.length && data[i] !== '\n' && data[i] !== '\r') i++;
+    } else if (c === '(') {
+      const s = readPdfString(data, i);
+      if (!s) break;
+      i = s.end - 1;
+      dict = null;
+    } else if (c === '<' && data[i + 1] === '<') {
+      dict = balancedDict(data, i);
+      if (!dict) break;
+      i += dict.length - 1;
+    } else if (c === '<') {
+      const end = data.indexOf('>', i);
+      if (end < 0) break;
+      i = end;
+      dict = null;
+    } else if (c === '/') {
+      while (i + 1 < data.length && !/[\s/<>[\]()%{}]/.test(data[i + 1])) i++;
+    } else if (/[A-Za-z'"]/.test(c)) {
+      let j = i;
+      while (j + 1 < data.length && /[A-Za-z0-9*'"]/.test(data[j + 1])) j++;
+      const op = data.slice(i, j + 1);
+      i = j;
+      if (op === 'BMC') count++;
+      else if (op === 'BDC') {
+        const found = dict ? tagStrings(dict) : [];
+        if (found.length) tags.set(count, found);
+        count++;
+      } else if (op === 'ID') {
+        // Inline image data runs to an EI on its own.
+        const m = /\sEI(?=[\s%/[<(]|$)/g;
+        m.lastIndex = i + 2;
+        const e = m.exec(data);
+        if (!e) break;
+        i = e.index + 2;
+      }
+      dict = null;
+    } else if (!/\s/.test(c) && !/[\d.+-]/.test(c)) dict = null;
+  }
+  return { count, tags };
+}
+
 // Every object in the file, read straight from the bytes: number -> its
 // dict text (stream data left out) and, for a stream, its offset. The last
 // copy of a number wins, as in the newest revision. Objects inside object
@@ -4781,6 +4840,46 @@ function shownStrings(data) {
   return out;
 }
 
+// The marked-content sequences of a page that draw a black box over a line
+// of text: every fill in them is a solid dark box, and one of those sits on
+// a line of text and about as tall as it, as a redaction bar does (not a
+// letter, a rule or a page background). Tag text on such a sequence most
+// likely spells out what the box covers. Their numbers and MCIDs.
+function coverSequences(p) {
+  const out = { seqs: new Set(), mcids: new Set() };
+  if (!p.marked?.length) return out;
+  const textRuns = p.runs.filter((run) => !(run.ocHidden || run.annot || run.size < 2 || !run.box || !clean(run.str)));
+  const covers = [];
+  const others = [];
+  for (const r of p.rects) {
+    if (r.annot || r.ocHidden) continue;
+    if (!(r.opaque && !r.shaped && r.lum < DARK)) others.push(r.idx);
+    else if (coverage(p.view, r.box) < 0.9 && lineRunsOf(textRuns, r.box).length && !partOfDrawing(p, r)) covers.push(r.idx);
+  }
+  if (!covers.length) return out;
+  for (const x of [...p.shapes, ...p.images]) if (!x.annot && !x.ocHidden) others.push(x.idx);
+  others.sort((a, b) => a - b);
+  // Whether any other fill falls between operators from and to.
+  const otherIn = (from, to) => {
+    let lo = 0, hi = others.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (others[mid] <= from) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < others.length && others[lo] < to;
+  };
+  for (const m of p.marked) {
+    if (!covers.some((i) => i > m.from && i < m.to) || otherIn(m.from, m.to)) continue;
+    out.seqs.add(m.n);
+    if (m.mcid != null) out.mcids.add(m.mcid);
+  }
+  return out;
+}
+
+// Words a tool writes as the tag text of a box in place of what it covers.
+const COVER_LABEL = /^(?:redacted|redaction|redact|withheld|removed|deleted|exempt|exemption|confidential|privileged|classified|censored|sealed|blank|black|box|bar|rectangle|text|name|names|b\d|x+|_+|[-–—]+)$/u;
+
 // Tag text from the raw objects (structure elements, marked-content
 // property lists) and from the marked-content dicts written inline in each
 // page's content streams, plus the stored appearance text of hidden form
@@ -4793,6 +4892,39 @@ async function rawText(src, bytes, pages, widgets, add, objs) {
     if (o?.stream == null) return null;
     const s = await readStream(src, bytes, o.stream, num).catch(() => null);
     return s ? latin1(s.data) : null;
+  };
+  const contentsOf = (p) => {
+    const body = p.ref && objs.get(p.ref.num)?.body;
+    const c = body && /\/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(body);
+    return c ? [...c[1].matchAll(/(\d+)\s+\d+\s+R/g)].map((r) => +r[1]) : [];
+  };
+  // Tag text on a marked-content sequence that draws a black box, by page:
+  // written in the BDC dict, or in a structure element that names the
+  // sequence by its MCID. The sequences pdf.js saw and those read here are
+  // matched by number only when both count the same.
+  const covered = new Set();
+  const coverMcids = new Map();
+  for (const p of pages) {
+    const { seqs, mcids } = coverSequences(p);
+    if (!seqs.size) continue;
+    if (mcids.size && p.ref) coverMcids.set(p.ref.num, mcids);
+    let all = '';
+    for (const num of contentsOf(p)) all += ((await stream(num)) ?? '') + '\n';
+    const { count, tags } = markedTags(all);
+    if (count !== p.marked.length) continue;
+    for (const n of seqs) for (const t of tags.get(n) || []) covered.add(`${p.n}\0${clean(t)}`);
+  }
+  const onCover = (page, t) => covered.has(`${page}\0${clean(t)}`);
+  // The MCIDs a structure element names directly in /K: a number, numbers
+  // in an array, or marked-content references.
+  const mcidsOf = (body) => {
+    const out = [];
+    const k = /\/K(?![\w#.+-])\s*(\[[^\]]*\]|<<[^]*?>>|\d+(?![\d.])(?!\s+\d+\s+R))/.exec(body);
+    if (!k) return out;
+    const v = k[1].replace(/\d+\s+\d+\s+R\b/g, ' ');
+    if (v.startsWith('<<') || v.includes('/MCID')) for (const m of v.matchAll(/\/MCID\s+(\d+)/g)) out.push(+m[1]);
+    else for (const m of v.matchAll(/\d+/g)) out.push(+m[0]);
+    return out;
   };
   for (const w of widgets) {
     // /AP direct or by reference, with /D or /R before /N, and /N a stream
@@ -4821,7 +4953,9 @@ async function rawText(src, bytes, pages, widgets, add, objs) {
     const found = tagStrings(body);
     if (!found.length) continue;
     const pg = /\/Pg\s+(\d+)\s+\d+\s+R/.exec(body);
-    for (const t of found) if (!add('alt', pg ? pageOf.get(+pg[1]) ?? null : null, t)) return;
+    const mcids = pg && coverMcids.get(+pg[1]);
+    const onBox = !!mcids && mcidsOf(body).some((m) => mcids.has(m));
+    for (const t of found) if (!add('alt', pg ? pageOf.get(+pg[1]) ?? null : null, t, null, null, onBox)) return;
   }
   // Each form XObject is read once, for the first page that draws it.
   const formsSeen = new Set();
@@ -4852,13 +4986,13 @@ async function rawText(src, bytes, pages, widgets, add, objs) {
   };
   for (const p of pages) {
     const body = p.ref && objs.get(p.ref.num)?.body;
-    const c = body && /\/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(body);
-    if (!c) continue;
+    const nums = contentsOf(p);
+    if (!nums.length) continue;
     let all = '';
-    for (const r of c[1].matchAll(/(\d+)\s+\d+\s+R/g)) {
-      const data = await stream(+r[1]);
+    for (const num of nums) {
+      const data = await stream(num);
       if (!data) continue;
-      for (const t of tagStrings(data)) if (!add('alt', p.n, t)) return;
+      for (const t of tagStrings(data)) if (!add('alt', p.n, t, null, null, onCover(p.n, t))) return;
       all += data + '\n';
     }
     if (!(await forms(all, pageResources(objs, body), p.n, 0))) return;
@@ -5093,7 +5227,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // page is a number, null, or a function that finds it (only called for
   // the strings that are reported). Returns false once enough strings have
   // been looked at.
-  const add = (source, page, value, rect = null, label = null) => {
+  // onBox: tag text on marked content that draws a black box (see
+  // coverSequences); its words that no page shows are taken for the
+  // covered ones.
+  const add = (source, page, value, rect = null, label = null, onBox = false) => {
     if (looked >= OUTSIDE_SCAN) return false;
     const text = typeof value === 'string' ? clean(value) : '';
     if (!text) return true;
@@ -5106,6 +5243,14 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     const keys = keysOf(source === 'uri' ? linkWords(text) : text);
     if (!keys.length) return true;
     const leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
+    let covers = false;
+    if (onBox && !leak.length) {
+      const words = [...new Set(keys.filter((k) => !COVER_LABEL.test(k) && !isShown(k)))];
+      if (words.length) {
+        leak.push(...words);
+        covers = true;
+      }
+    }
     // Named destinations are anchors, mostly named by the tool after a
     // heading or a hash (Doxygen's a00171_ga8f4d...), and no reader shows
     // them as text: only a name that repeats a hidden word is reported.
@@ -5115,7 +5260,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
-    items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, label, rect, leak, miss: keys.filter((k) => !shownKey(k)) });
+    items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, label, rect, leak, covers, miss: keys.filter((k) => !shownKey(k)) });
     return true;
   };
   const pageIndex = async (dest) => {
@@ -5278,8 +5423,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       severity: 'leak',
       page: it.page ?? null,
       rect: it.rect,
-      title: `${cap(src.noun)} repeats hidden text${onPage(it.page)}`,
-      detail: `This ${src.noun} holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that blackbar found hidden under a box or redaction mark. It is kept outside the page content, in ${src.where}, so the box does not hide it.`,
+      title: it.covers ? `Tag text on a black box spells out covered words${onPage(it.page)}` : `${cap(src.noun)} repeats hidden text${onPage(it.page)}`,
+      detail: it.covers
+        ? `This ${src.noun} belongs to the marked content that draws a black box over a line of text, and holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that no page shows, so it most likely spells out what the box covers. It is kept in ${src.where}, so the box does not hide it.`
+        : `This ${src.noun} holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that blackbar found hidden under a box or redaction mark. It is kept outside the page content, in ${src.where}, so the box does not hide it.`,
       fix: src.fix,
       recovered: it.label ? `${it.label}: ${cut(it.text)}` : cut(it.text),
     });

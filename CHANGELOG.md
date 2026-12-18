@@ -17,6 +17,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 - Streams read straight from the file's bytes are now decoded behind LZW, RunLength, ASCII85 and ASCIIHex as well as Flate, in any order. ReportLab writes page content as ASCII85 over Flate by default, and older Acrobat versions and scanner software write LZW, so before this a leftover page stream from such a file kept its removed name unread under "Unused page content still has removed text", and actual or alternate text written in such a page's content was never read under Text outside the page. Image codecs (DCT, CCITT, JBIG2, JPX) and streams that do not decode are still skipped without a finding.
 
+- Tag text (actual, alternate or expansion text) on the marked content that draws a black box over a line of text is a leak under Text outside the page, "Tag text on a black box spells out covered words", when it holds words no page shows. A tool that paints the box in place of a name can keep the name as the box's actual text, which screen readers read aloud and copying pastes, and before this, with no glyphs left under the box, it was only a warning. The text is matched written in the BDC dict or in a structure element that names the sequence by its MCID. Labels such as "Redacted" or "Withheld", tag text on marked content that also draws other shapes (a chart) or a box that is not on a line of text, and tag text elsewhere on the page stay a warning as before.
+
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 
