@@ -2012,7 +2012,12 @@ function checkUnapplied(p, out) {
       );
       continue;
     }
-    if (!COVER_TYPES.has(a.subtype)) continue;
+    // A form field (a button or text box) whose own appearance paints a
+    // dark fill over most of its /Rect is a cover too, as a black Square is.
+    // Only by its drawn fill, never by colour alone: a field's /MK colours
+    // are not always what a reader draws.
+    const field = a.subtype === 'Widget';
+    if (!COVER_TYPES.has(a.subtype) && !field) continue;
     const col = annotationColour(a);
     // The annotation's own /CA (and /ca for fills) applies to everything its
     // appearance paints: a 30% yellow Square is a see-through highlight box.
@@ -2022,6 +2027,7 @@ function checkUnapplied(p, out) {
     const fillsDark = (r) => fillSeen && r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5;
     const darkFill = p.rects.find(fillsDark) || p.shapes.find(fillsDark);
     const drawnDark = !!darkFill;
+    if (field && !drawnDark) continue;
     // A Square, Circle or Polygon whose appearance paints an opaque fill of
     // any tone over the text hides it, as a filled box of that tone on the
     // page does (a white box with a black frame).
@@ -2081,16 +2087,20 @@ function checkUnapplied(p, out) {
         list = list.slice(first, last + 1);
       }
     }
-    const kind = a.subtype === 'Square' ? 'square' : a.subtype === 'Highlight' ? 'highlight' : a.subtype === 'Ink' ? 'ink drawing' : a.subtype.toLowerCase();
+    const kind = field ? 'form field' : a.subtype === 'Square' ? 'square' : a.subtype === 'Highlight' ? 'highlight' : a.subtype === 'Ink' ? 'ink drawing' : a.subtype.toLowerCase();
     out.push({
       check: 'unapplied',
       severity: 'leak',
       page: p.n,
       rect: round2(rect),
       ...marks,
-      title: `${drawnFill || bandLum != null ? colourWord(drawnFill ? drawnFill.lum : bandLum).replace(/^./, (c) => c.toUpperCase()) : 'Black'} ${kind} annotation over text on page ${p.n}`,
-      detail: `An annotation sits on top of the page, but the ${plural(list.filter((g) => !g.space).length, 'character')} underneath are untouched. Anyone can hide or delete the annotation, or copy the text through it.`,
-      fix: "Delete the annotation and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file.",
+      title: `${drawnFill || bandLum != null ? colourWord(drawnFill ? drawnFill.lum : bandLum).replace(/^./, (c) => c.toUpperCase()) : 'Black'} ${kind}${field ? '' : ' annotation'} over text on page ${p.n}`,
+      detail: field
+        ? `A form field with a dark background sits on top of the page, but the ${plural(list.filter((g) => !g.space).length, 'character')} underneath are untouched. Anyone can delete the field, open the file in a viewer that does not draw form fields, or copy the text through it.`
+        : `An annotation sits on top of the page, but the ${plural(list.filter((g) => !g.space).length, 'character')} underneath are untouched. Anyone can hide or delete the annotation, or copy the text through it.`,
+      fix: field
+        ? "Delete the form field and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file."
+        : "Delete the annotation and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file.",
       recovered: textOf(list),
     });
   }

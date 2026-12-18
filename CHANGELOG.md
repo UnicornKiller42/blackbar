@@ -5,6 +5,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 ## [Unreleased]
 
 ### Added
+- A form field (a button or text box) whose own appearance paints a dark fill over most of its box is reported under Unapplied redactions when it sits over text, "Black form field over text". Before this blackbar skipped form fields as covers, so a black button laid over a name passed as clean. Only the fill the appearance draws counts, never the field's colour settings alone.
 - Text drawn at a font size of 0 (`0 Tf`) is reported as hidden text, "Text too small to read", and text drawn with a horizontal scaling of 0 (`0 Tz`) as "Text squeezed too narrow to read". Both draw nothing on the page, and before this blackbar did not read them at all.
 - Text outside the page reads the stored appearance of stamps, text boxes and other annotations that are flagged hidden or no-view, or sit in a layer that is switched off. Their words show on no page but stay in the file; appearance text that only repeats the annotation's own comment is not reported twice.
 - A thick line drawn as an annotation over text (a Line or PolyLine, as Acrobat's line tools and Preview's line shape save them) is reported under Unapplied redactions, "Black line annotation over text". Only the characters at least 80% under the line's band count, measured from its own appearance when it has one, so thin strikethroughs, arrows and see-through marker lines raise nothing. Before this blackbar skipped line annotations altogether, and a black line drawn through a name passed.
