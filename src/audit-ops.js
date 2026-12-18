@@ -626,8 +626,10 @@ function fontInfo(page, id, cache, opName) {
  *   appearances had more bands than their budget (or the file's), so the rest
  *   were not banded.
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv, gap? }
- *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, blend, size, ocHidden, annot, annotRect, clip, glyphs:[i...] }
- *          (clip: bounding box of the active clipping path, or null;
+ *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, blend, isolated, size, ocHidden, annot, annotRect, clip, glyphs:[i...] }
+ *          (isolated: drawn inside an isolated transparency group, so its
+ *           blend mode does not mix it with the page;
+ *           clip: bounding box of the active clipping path, or null;
  *           annotRect: in an annotation's appearance, the /Rect it is clipped to)
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path, clip }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
@@ -705,6 +707,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     alpha: 1,
     smask: false,
     blend: null, // blend mode other than Normal ('multiply', 'screen'...)
+    isolated: false, // inside an isolated transparency group: blends with nothing under it
     font: null,
     size: 0,
     cs: 0,
@@ -784,6 +787,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       strokeRgb: g.strokeOk ? g.strokeRgb : null,
       strokeAlpha: g.strokeOk && !g.smask ? g.strokeAlpha : 0,
       blend: g.blend,
+      isolated: g.isolated,
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
       xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
       hs: g.hs, // horizontal scaling (Tz / 100): 0 squashes every glyph to no width
@@ -913,6 +917,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         groups.push(isMask);
         if (isMask) inMask++;
         save();
+        if (args?.[0]?.isolated) g.isolated = true;
         break;
       }
       case 'endGroup':

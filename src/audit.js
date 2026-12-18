@@ -1026,6 +1026,26 @@ function imageBox(im, view) {
 
 // Blend modes under which a black box still paints black over the text.
 const BLACK_STAYS = new Set(['multiply', 'darken', 'color-burn', 'hard-light', 'luminosity']);
+// The tone a colour of luminance lum leaves on white paper when painted
+// with a blend mode (pdf.js's canvas name, null for Normal). Screen, Lighten,
+// Color dodge, Color burn, Overlay and Soft light keep white paper white
+// whatever the colour, as Hue, Saturation and Color do (they keep the
+// paper's lightness); Hard light shows only the dark half of the range, and
+// Difference and Exclusion turn the colour into its opposite.
+function onPaper(lum, blend) {
+  switch (blend) {
+    case 'screen': case 'lighten': case 'color-dodge': case 'color-burn': case 'overlay': case 'soft-light':
+    case 'hue': case 'saturation': case 'color':
+      return 1;
+    case 'hard-light':
+      return Math.min(1, 2 * lum);
+    case 'difference': case 'exclusion':
+      return 1 - lum;
+    default:
+      return lum;
+  }
+}
+
 // A box with a blend mode is a highlight: the text shows through it (a
 // yellow Multiply box), unless the box is black and the mode keeps it black.
 const blendShows = (r) => !!r.blend && !(r.lum < DARK && BLACK_STAYS.has(r.blend));
@@ -2367,8 +2387,11 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     };
     // What shows of the letters on white paper: their fill (modes 0, 2, 4,
     // 6) and their outline (modes 1, 2, 5, 6), each blended at its opacity.
+    // A blend mode changes what shows: black in Screen leaves white paper
+    // white, white in Difference prints black (onPaper).
     const strokes = mode === 1 || mode === 2 || mode === 5 || mode === 6;
-    const shows = (lum, alpha) => alpha > 0 && alpha * lum + (1 - alpha) <= LIGHT;
+    const blend = run.isolated ? null : run.blend;
+    const shows = (lum, alpha) => alpha > 0 && alpha * onPaper(lum, blend) + (1 - alpha) <= LIGHT;
     const fillShows = fills && shows(run.lum, run.alpha);
     const strokeShows = strokes && !!run.strokeRgb && shows(luminance(run.strokeRgb), run.strokeAlpha);
     const tone = fills ? run.lum : run.strokeRgb ? luminance(run.strokeRgb) : 1;
