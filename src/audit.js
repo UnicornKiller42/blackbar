@@ -5778,42 +5778,47 @@ function asciiHex(d) {
   return out;
 }
 
-// Read one thumbnail: { w, h, lum } for raw and Flate pixels, { jpeg } for
-// DCT data that pdf.js decodes later, or { why } saying why it can't be read.
-// A stream's data with its filters undone: ASCII85 and ASCIIHex, then
-// Flate with an optional PNG predictor. A DCT stream comes back still
-// encoded, with { dct: true }. { why, filter } for anything else.
+// A stream's data with its filters undone: the chain readStream reads
+// (Flate, LZW, RunLength, ASCII85, ASCIIHex, in any order), with a PNG
+// predictor after a Flate or LZW. DCT may come last and is left encoded,
+// with { dct: true }. { why, filter } for anything else.
 async function streamDecoded(objs, dict, data) {
   let filters = entry(objs, dict, 'Filter') ?? [];
   let parms = entry(objs, dict, 'DecodeParms') ?? entry(objs, dict, 'DP') ?? null;
   if (!Array.isArray(filters)) filters = [filters];
-  if (Array.isArray(parms)) parms = deref(objs, parms[filters.length - 1]);
-  const ABBR = { Fl: 'FlateDecode', DCT: 'DCTDecode', A85: 'ASCII85Decode', AHx: 'ASCIIHexDecode' };
+  const ABBR = { ...STREAM_FILTERS, DCT: 'DCTDecode' };
   filters = filters.map((f) => nameOf(deref(objs, f))).map((f) => ABBR[f] || f);
-  // Text encodings in front of the real one (Illustrator writes ASCII85).
-  while (filters[0] === 'ASCII85Decode' || filters[0] === 'ASCIIHexDecode') {
-    data = (filters.shift() === 'ASCII85Decode' ? ascii85 : asciiHex)(data);
-    if (!data) return { why: 'unreadable' };
-  }
-  if (filters.length > 1 || (filters[0] && filters[0] !== 'FlateDecode' && filters[0] !== 'DCTDecode')) {
+  // One parameter dictionary per filter; a lone one goes with the last.
+  const parmsOf = (i) => deref(objs, Array.isArray(parms) ? parms[i] : i === filters.length - 1 ? parms : null);
+  const known = new Set(Object.values(STREAM_FILTERS));
+  if (filters.some((f, i) => !known.has(f) && !(f === 'DCTDecode' && i === filters.length - 1))) {
     return { why: 'filter', filter: filters.filter(Boolean).join(', ') || 'an unknown filter' };
   }
-  if (filters[0] === 'DCTDecode') return { data, dct: true };
-  if (filters[0] === 'FlateDecode') {
-    data = await inflate(data);
+  for (const [i, f] of filters.entries()) {
+    if (f === 'DCTDecode') return { data, dct: true };
+    const p = parmsOf(i);
+    if (f === 'FlateDecode') data = await inflate(data);
+    else if (f === 'LZWDecode') data = lzwDecode(data, entry(objs, p, 'EarlyChange') === 0 ? 0 : 1);
+    else if (f === 'RunLengthDecode') data = runLengthDecode(data);
+    else if (f === 'ASCII85Decode') data = ascii85(data);
+    else data = asciiHex(data);
     if (!data) return { why: 'unreadable' };
-    const pred = entry(objs, parms, 'Predictor') ?? 1;
+    if (f !== 'FlateDecode' && f !== 'LZWDecode') continue;
+    const pred = entry(objs, p, 'Predictor') ?? 1;
     if (pred >= 10) {
-      const colors = entry(objs, parms, 'Colors') ?? 1;
-      const pbpc = entry(objs, parms, 'BitsPerComponent') ?? 8;
-      const cols = entry(objs, parms, 'Columns') ?? 1;
+      const colors = entry(objs, p, 'Colors') ?? 1;
+      const pbpc = entry(objs, p, 'BitsPerComponent') ?? 8;
+      const cols = entry(objs, p, 'Columns') ?? 1;
       data = unpredict(data, Math.ceil((colors * pbpc * cols) / 8), Math.max(1, Math.ceil((colors * pbpc) / 8)));
       if (!data) return { why: 'unreadable' };
-    } else if (pred !== 1) return { why: 'filter', filter: `FlateDecode with predictor ${pred}` };
+    } else if (pred !== 1) return { why: 'filter', filter: `${f} with predictor ${pred}` };
   }
   return { data };
 }
 
+// Read one thumbnail: { w, h, lum } for raw and decoded pixels, { jpeg }
+// for DCT data that pdf.js decodes later, or { why } saying why it can't be
+// read.
 async function readThumb(objs, src, bytes, num) {
   const dict = objDict(objs, num);
   if (!(dict instanceof Map) || dict.stream == null) return { why: 'unreadable' };

@@ -19,6 +19,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 - Tag text (actual, alternate or expansion text) on the marked content that draws a black box over a line of text is a leak under Text outside the page, "Tag text on a black box spells out covered words", when it holds words no page shows. A tool that paints the box in place of a name can keep the name as the box's actual text, which screen readers read aloud and copying pastes, and before this, with no glyphs left under the box, it was only a warning. The text is matched written in the BDC dict or in a structure element that names the sequence by its MCID. Labels such as "Redacted" or "Withheld", tag text on marked content that also draws other shapes (a chart) or a box that is not on a line of text, and tag text elsewhere on the page stay a warning as before.
 
+- Page thumbnails stored with LZW or RunLength, alone or behind ASCII85 or ASCIIHex, in any chain with Flate, and with a PNG predictor after LZW as well as after Flate, are now decoded and compared with the page. Older Acrobat versions and scanner software write thumbnails with LZW, and before this such a thumbnail drawn before the boxes went on only gave the warning "Page thumbnail stored in the file" instead of the leak "Page thumbnail shows the page before redaction". An indexed palette stored with these filters is read too. A thumbnail that matches the redacted page raises nothing, and one whose data does not decode stays a warning.
+
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 
