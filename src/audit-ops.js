@@ -76,6 +76,24 @@ function shadingLightest(page, id) {
   return max >= 0 ? max : null;
 }
 
+// The luminance of the lightest colour of an axial gradient that paints the
+// whole plane (both ends extended, no /BBox of its own), so whatever it
+// fills is painted everywhere: a gradient fill of a box, or sh through a
+// rectangular clip. null for any other shading, or when its colours cannot
+// be read: a radial or mesh gradient, or one not extended, can leave parts
+// of the box unpainted.
+function gradientLightest(page, id) {
+  let ir;
+  try {
+    ir = typeof id === 'string' && page?.objs?.has(id) ? page.objs.get(id) : null;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(ir) || ir[0] !== 'RadialAxial' || ir[1] !== 'axial' || ir[2] != null) return null;
+  // pdf.js adds a "transparent" stop at an end that is not extended.
+  return ir[3]?.every((stop) => stop?.[1] !== 'transparent') ? shadingLightest(page, id) : null;
+}
+
 function parseColor(args) {
   const a = args?.[0];
   if (typeof a === 'string' && /^#[0-9a-f]{6}$/i.test(a)) {
@@ -575,6 +593,9 @@ function fontInfo(page, id, cache, opName) {
  *           shapeBox: then the clip's bounding box, else null;
  *           masked: solid and fully opaque, but drawn under a soft mask;
  *           pattern: filled with a pattern or gradient;
+ *           shadeLum: filled with an axial gradient that paints all of
+ *           the box, the luminance of its lightest colour, else null;
+ *           fillAlpha: the fill opacity, 0 under a soft mask;
  *           blend: blend mode name when not Normal, else null;
  *           path: the whole outline, as for shapes, when the same path also
  *           had subpaths that are not rectangles, else null;
@@ -587,6 +608,8 @@ function fontInfo(page, id, cache, opName) {
  *   shape: { box, idx, rgb, lum, alpha, pattern, opaque, masked, blend, ocHidden, annot, path, clip }
  *          (bounding box of a fill that is not a rectangle: rounded boxes,
  *           circles, polygons, and gradient fills (sh) of the clip.
+ *           shadeLum / fillAlpha: as for rects, for sh through a
+ *           rectangular clip.
  *           opaque / masked / blend: as for rects.
  *           path: for a solid fill, { data, ctm, evenOdd, clip }: the
  *           outline (see flattenPath), its fill rule and the clip's box, so
@@ -630,6 +653,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     rgb: [0, 0, 0],
     fillOk: true, // solid colour (not a pattern / transparent)
     pattern: false, // pattern or gradient fill
+    shade: null, // with a gradient fill, its shading's id in page.objs
     alpha: 1,
     smask: false,
     blend: null, // blend mode other than Normal ('multiply', 'screen'...)
@@ -898,6 +922,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           g.rgb = c;
           g.fillOk = true;
           g.pattern = false;
+          g.shade = null;
         }
         break;
       }
@@ -907,9 +932,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           g.rgb = c;
           g.fillOk = true;
           g.pattern = false;
+          g.shade = null;
         } else {
           g.fillOk = false; // pattern or shading fill
           g.pattern = true;
+          g.shade = args?.[0] === 'Shading' && typeof args[1] === 'string' ? args[1] : null;
         }
         break;
       }
@@ -946,6 +973,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       case 'setFillTransparent':
         g.fillOk = false;
         g.pattern = false;
+        g.shade = null;
         break;
       case 'shadingFill':
         // sh paints a gradient over the whole clip, and with no clip over
@@ -953,7 +981,21 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         // are dark enough for white text on it to show: white text on a
         // near-white gradient is still white text.
         if (!inMask && (g.clip || (!annot && page?.view && (shadingLightest(page, args?.[0]) ?? 1) < LIGHT))) {
-          shapes.push({ box: g.clip || [...page.view], idx: i, rgb: null, lum: null, alpha: 0, pattern: true, ocHidden: ocHidden(), annot });
+          shapes.push({
+            box: g.clip || [...page.view],
+            idx: i,
+            rgb: null,
+            lum: null,
+            alpha: 0,
+            pattern: true,
+            // Through a rectangular clip, an axial gradient paints the whole
+            // clip: the luminance of its lightest colour, see gradientLightest.
+            shadeLum: g.clip && !g.clipShaped && !annot ? gradientLightest(page, args?.[0]) : null,
+            fillAlpha: g.smask ? 0 : g.alpha,
+            blend: g.blend,
+            ocHidden: ocHidden(),
+            annot,
+          });
         }
         break;
       case 'beginMarkedContent':
@@ -1170,6 +1212,10 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             alpha: g.fillOk && !g.smask ? g.alpha : 0,
             masked: g.smask && g.fillOk && g.alpha >= 0.99,
             pattern: g.pattern && !g.smask,
+            // A box filled with an axial gradient that paints all of it: the
+            // luminance of its lightest colour, see gradientLightest.
+            shadeLum: g.shade && !shaped && !annot ? gradientLightest(page, g.shade) : null,
+            fillAlpha: g.smask ? 0 : g.alpha,
             blend: g.blend,
             ocHidden: ocHidden(),
             annot,

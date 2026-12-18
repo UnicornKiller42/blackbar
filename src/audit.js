@@ -1280,6 +1280,19 @@ function checkUnderBox(p, out) {
       rects.push({ ...s, stroke: true });
     }
   }
+  // A box filled with a dark gradient (Office and Skia write gradient
+  // shape fills as shading patterns, cairo as sh through a clip) hides what
+  // is under it like a box of its lightest colour. Only an axial gradient
+  // that paints the whole box (see gradientLightest), fully opaque, with
+  // every colour dark: a light or mid-tone gradient is a banner or a
+  // button, left out as before.
+  for (const r of [...p.rects, ...p.shapes]) {
+    if (typeof r.shadeLum !== 'number' || !(r.shadeLum < DARK) || !(r.fillAlpha >= 0.99) || r.ocHidden || r.annot || blendShows(r)) continue;
+    const box = r.clip ? intersect(r.box, r.clip) : r.box;
+    if (!(box[2] > box[0] && box[3] > box[1])) continue;
+    const L = r.shadeLum;
+    rects.push({ ...r, box, rgb: [L, L, L], lum: L, opaque: true, alpha: 1, gradient: true, path: null });
+  }
   // A scan with black bars in it is checked bar by bar (checkScan).
   for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
   if (!rects.length) return new Set();
@@ -1348,7 +1361,7 @@ function checkUnderBox(p, out) {
         // black counts. On a stroke only glyphs a band hides (bandCovers above).
         // Not when a lighter paint lies between the cover and the text.
         const onTop =
-          !after && r.opaque && !r.image && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view) && !between(g, run, r);
+          !after && r.opaque && !r.image && !r.gradient && (!r.shape || r.lum < DARK) && sameColourOnTop(run, r, p.view) && !between(g, run, r);
         if (!after && !onTop) continue;
         // More than half of the glyph inside the outline itself.
         if (r.path) {
@@ -1443,10 +1456,16 @@ function checkUnderBox(p, out) {
       page: p.n,
       rect: round2(r.box),
         ...marks,
-      title: thin ? `Text under a see-through ${what} on page ${p.n}` : `Text under a ${colourWord(r.lum)} ${what} on page ${p.n}`,
+      title: thin
+        ? `Text under a see-through ${what} on page ${p.n}`
+        : r.gradient
+          ? `Text under a dark gradient ${what} on page ${p.n}`
+          : `Text under a ${colourWord(r.lum)} ${what} on page ${p.n}`,
       detail: thin
         ? `The ${what} is see-through (${Math.round(r.alpha * 100)}% opaque), so the ${plural(chars, 'character')} under it can be read on the page, and the text is still in the file. Anyone can select it, copy it or search for it.`
-        : `The ${what} hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`,
+        : r.gradient
+          ? `The ${what} is filled with a dark gradient instead of a flat colour. It hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`
+          : `The ${what} hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`,
       fix: thin ? `Make the ${what} fully opaque, and ${FIX_REMOVE.charAt(0).toLowerCase()}${FIX_REMOVE.slice(1)}` : FIX_REMOVE,
       recovered,
     });
