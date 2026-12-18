@@ -1715,9 +1715,15 @@ function imageFinding(p, r, chars, recovered) {
 
 // ---------------------------------------------------------------- check: unapplied redactions
 
-const COVER_TYPES = new Set(['Square', 'Circle', 'Polygon', 'Ink', 'Highlight', 'FreeText', 'Stamp']);
+const COVER_TYPES = new Set(['Square', 'Circle', 'Polygon', 'Ink', 'Highlight', 'FreeText', 'Stamp', 'Line', 'PolyLine']);
 // Types whose /C is the outline colour; their fill colour is /IC.
 const OUTLINED = new Set(['Square', 'Circle', 'Polygon']);
+// Straight lines drawn as annotations (Acrobat's line and connected-lines
+// tools, Preview's line shape). They paint only their stroke, so like an
+// outline they hide just the glyphs under a band thick enough (bandHides),
+// never the whole /Rect by colour alone: a thin arrow pointing at a word
+// is not a cover, a 14 pt black line drawn through a name is.
+const LINES = new Set(['Line', 'PolyLine']);
 
 function annotationColour(a) {
   const c = a.color;
@@ -1861,11 +1867,13 @@ function segDist(x, y, x0, y0, x1, y1) {
 }
 
 // The glyphs under the outline of a Square, Circle or Polygon with no dark
-// fill that its stroke band hides, or null when the border is not near black,
-// is dashed, or is too thin to hide a glyph. The band of a Square or Circle
-// lies inside its /Rect, as wide as the border (inkWidth: pdf.js resets a
-// width over half the /Rect to 1, rawWidth keeps the real one); a Polygon's
-// is centred on its edges. A glyph counts when at least BAND_SHARE of a
+// fill, or under a Line or PolyLine, that its stroke band hides, or null
+// when the border is not near black, is dashed, or is too thin to hide a
+// glyph. The band of a Square or Circle lies inside its /Rect, as wide as
+// the border (inkWidth: pdf.js resets a width over half the /Rect to 1,
+// rawWidth keeps the real one); a Polygon's is centred on its edges, and so
+// is a line's (/L for a Line, /Vertices for a PolyLine), which stops square
+// at its two open ends (butt caps, the PDF default). A glyph counts when at least BAND_SHARE of a
 // 5 x 5 grid of points over its box falls in the band, so a thin frame
 // around a word and a word inside a thick frame stay readable.
 // When the annotation has an appearance stream of its own that strokes,
@@ -1905,12 +1913,20 @@ function bandHides(a, rect, glyphs, drawn = []) {
   if (a.borderStyle?.style === DASHED) return null;
   const w = inkWidth(a);
   let inBand;
-  if (a.subtype === 'Polygon') {
-    const v = Array.from(a.vertices || []);
-    if (v.length < 6) return null;
+  if (a.subtype === 'Polygon' || LINES.has(a.subtype)) {
+    const closed = a.subtype === 'Polygon';
+    const v = Array.from((a.subtype === 'Line' ? a.lineCoordinates : a.vertices) || []);
+    if (v.length < (closed ? 6 : 4) || v.some((n) => !Number.isFinite(n))) return null;
+    const last = closed ? v.length : v.length - 2;
     inBand = (x, y) => {
-      for (let i = 0; i < v.length; i += 2) {
+      for (let i = 0; i < last; i += 2) {
         const j = (i + 2) % v.length;
+        if (!closed) {
+          // Butt caps: past either open end of the line nothing is painted.
+          const dx = v[j] - v[i], dy = v[j + 1] - v[i + 1];
+          const t = (x - v[i]) * dx + (y - v[i + 1]) * dy;
+          if ((i === 0 && t < 0) || (j === v.length - 2 && t > dx * dx + dy * dy)) continue;
+        }
         if (segDist(x, y, v[i], v[i + 1], v[j], v[j + 1]) <= w / 2) return true;
       }
       return false;
@@ -2004,10 +2020,12 @@ function checkUnapplied(p, out) {
     // Its own /CA applies here too: a black Ink pen at 30% is see-through.
     const colourSeen = a.subtype === 'Ink' ? strokeSeen : fillSeen;
     const dark =
-      drawnDark || !!drawnFill || (!OUTLINED.has(a.subtype) && colourSeen && col && luminance(col) < DARK && Math.max(...col) < 0.35);
-    // An outline with no dark fill still hides what lies under a stroke band
-    // thick enough: only the glyphs under the band count.
-    const band = !dark && OUTLINED.has(a.subtype);
+      drawnDark ||
+      !!drawnFill ||
+      (!OUTLINED.has(a.subtype) && !LINES.has(a.subtype) && colourSeen && col && luminance(col) < DARK && Math.max(...col) < 0.35);
+    // An outline with no dark fill, or a line, still hides what lies under a
+    // stroke band thick enough: only the glyphs under the band count.
+    const band = !dark && (OUTLINED.has(a.subtype) || LINES.has(a.subtype));
     if (!dark && !band) continue;
     let marks = {};
     let list = glyphsUnder(p, [rect]);
