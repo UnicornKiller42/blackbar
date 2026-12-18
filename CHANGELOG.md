@@ -26,6 +26,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 - A box filled with a dark gradient over text is reported under Text under boxes, "Text under a dark gradient box". Word, Chrome and cairo write a gradient shape fill as a shading pattern, or as `sh` through a clip the size of the box, and before this blackbar treated every gradient fill as no cover, so a near-black gradient box over a name passed. It counts when the gradient is axial and extended at both ends (so it paints the whole box), fully opaque, and its lightest colour is dark. Light and mid-tone gradients, radial and unextended gradients, gradient fills of shapes other than rectangles, and text drawn on top of a gradient banner raise nothing.
 
+- A box filled with a dark tiling pattern over text is reported under Text under boxes, "Text under a dark pattern box". A pattern fill (`/Pattern cs /P0 scn` before the box) whose tile paints black hides a name like a black fill, and before this blackbar treated every tiling pattern as no cover, so such a box passed. It counts when the tile fills its whole cell with flat colour, the tiles leave no gaps, and every colour in the tile is dark, for coloured patterns and for uncoloured ones painted in a dark colour. Hatching, dots, tiles with a light colour, and tiles that draw text, images, strokes or transparency raise nothing.
+
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 

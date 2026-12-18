@@ -94,6 +94,48 @@ function gradientLightest(page, id) {
   return ir[3]?.every((stop) => stop?.[1] !== 'transparent') ? shadingLightest(page, id) : null;
 }
 
+// The luminance of the lightest colour a tiling pattern paints, when every
+// tile paints all of its cell, so whatever the pattern fills is painted
+// everywhere: setFillColorN's args as pdf.js passes them, ['TilingPattern',
+// colour, cell operator list, matrix, bbox, xStep, yStep, paintType, ...].
+// The cell may only set fill colours and fill paths, and one of its fills
+// must be a rectangle over the whole bbox, with steps no larger than the
+// bbox, so the tiles leave no gaps. An uncoloured pattern (PaintType 2)
+// paints in the colour given with scn. null for anything else: a cell with
+// text, images, strokes, transforms or transparency, or with gaps.
+function tilingLightest(args, name) {
+  if (args?.[0] !== 'TilingPattern') return null;
+  const [, colour, list, , bbox, xStep, yStep, paintType] = args;
+  const fns = list?.fnArray, all = list?.argsArray;
+  if (!fns?.length || !Array.isArray(all) || !bbox || bbox.length !== 4 || ![...bbox, xStep, yStep].every(Number.isFinite)) return null;
+  const [bx0, by0, bx1, by1] = [Math.min(bbox[0], bbox[2]), Math.min(bbox[1], bbox[3]), Math.max(bbox[0], bbox[2]), Math.max(bbox[1], bbox[3])];
+  if (!(Math.abs(xStep) > 0 && Math.abs(yStep) > 0 && Math.abs(xStep) <= bx1 - bx0 + 0.01 && Math.abs(yStep) <= by1 - by0 + 0.01)) return null;
+  const fixed = paintType === 2 ? parseColor([colour]) : null;
+  if (paintType === 2 && !fixed) return null;
+  let rgb = fixed; // a coloured cell must set its colour before it fills
+  let max = -1;
+  let whole = false;
+  for (let k = 0; k < fns.length; k++) {
+    const op = name[fns[k]];
+    const a = all[k];
+    if (op === 'save' || op === 'restore') continue;
+    if (/^setFill(RGB|Gray|CMYK)?Color(N)?$/.test(op)) {
+      const c = parseColor(a);
+      if (!c) return null;
+      if (!fixed) rgb = c;
+      continue;
+    }
+    if (op !== 'constructPath') return null;
+    const paintOp = name[a?.[0]];
+    if (paintOp === 'endPath') continue;
+    if ((paintOp !== 'fill' && paintOp !== 'eoFill') || !rgb) return null;
+    max = Math.max(max, luminance(rgb));
+    const found = rectsFromPath(Array.isArray(a[1]) ? a[1][0] : a[1], IDENTITY, paintOp === 'eoFill');
+    if (!found.mixed && !found.framed && found.some((b) => b[0] <= bx0 + 0.01 && b[1] <= by0 + 0.01 && b[2] >= bx1 - 0.01 && b[3] >= by1 - 0.01)) whole = true;
+  }
+  return whole && max >= 0 ? max : null;
+}
+
 function parseColor(args) {
   const a = args?.[0];
   if (typeof a === 'string' && /^#[0-9a-f]{6}$/i.test(a)) {
@@ -593,8 +635,9 @@ function fontInfo(page, id, cache, opName) {
  *           shapeBox: then the clip's bounding box, else null;
  *           masked: solid and fully opaque, but drawn under a soft mask;
  *           pattern: filled with a pattern or gradient;
- *           shadeLum: filled with an axial gradient that paints all of
- *           the box, the luminance of its lightest colour, else null;
+ *           shadeLum: filled with an axial gradient or a tiling pattern
+ *           that paints all of the box, the luminance of its lightest
+ *           colour, else null; tiled: it is a tiling pattern;
  *           fillAlpha: the fill opacity, 0 under a soft mask;
  *           blend: blend mode name when not Normal, else null;
  *           path: the whole outline, as for shapes, when the same path also
@@ -654,6 +697,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     fillOk: true, // solid colour (not a pattern / transparent)
     pattern: false, // pattern or gradient fill
     shade: null, // with a gradient fill, its shading's id in page.objs
+    tile: null, // with a tiling pattern fill that paints everywhere, its lightest luminance
     alpha: 1,
     smask: false,
     blend: null, // blend mode other than Normal ('multiply', 'screen'...)
@@ -923,6 +967,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           g.fillOk = true;
           g.pattern = false;
           g.shade = null;
+          g.tile = null;
         }
         break;
       }
@@ -933,10 +978,12 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           g.fillOk = true;
           g.pattern = false;
           g.shade = null;
+          g.tile = null;
         } else {
           g.fillOk = false; // pattern or shading fill
           g.pattern = true;
           g.shade = args?.[0] === 'Shading' && typeof args[1] === 'string' ? args[1] : null;
+          g.tile = tilingLightest(args, name);
         }
         break;
       }
@@ -974,6 +1021,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         g.fillOk = false;
         g.pattern = false;
         g.shade = null;
+        g.tile = null;
         break;
       case 'shadingFill':
         // sh paints a gradient over the whole clip, and with no clip over
@@ -1214,7 +1262,10 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             pattern: g.pattern && !g.smask,
             // A box filled with an axial gradient that paints all of it: the
             // luminance of its lightest colour, see gradientLightest.
-            shadeLum: g.shade && !shaped && !annot ? gradientLightest(page, g.shade) : null,
+            // A tiling pattern whose tiles paint all of the box: the same,
+            // see tilingLightest.
+            shadeLum: shaped || annot ? null : g.shade ? gradientLightest(page, g.shade) : g.tile,
+            tiled: g.tile != null && !g.shade,
             fillAlpha: g.smask ? 0 : g.alpha,
             blend: g.blend,
             ocHidden: ocHidden(),

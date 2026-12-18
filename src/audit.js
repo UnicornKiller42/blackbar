@@ -1285,7 +1285,9 @@ function checkUnderBox(p, out) {
   // is under it like a box of its lightest colour. Only an axial gradient
   // that paints the whole box (see gradientLightest), fully opaque, with
   // every colour dark: a light or mid-tone gradient is a banner or a
-  // button, left out as before.
+  // button, left out as before. A box filled with a tiling pattern whose
+  // tiles paint every point of it (see tilingLightest) in dark colours is
+  // the same: a black pattern fill hides a name like a black fill.
   for (const r of [...p.rects, ...p.shapes]) {
     if (typeof r.shadeLum !== 'number' || !(r.shadeLum < DARK) || !(r.fillAlpha >= 0.99) || r.ocHidden || r.annot || blendShows(r)) continue;
     const box = r.clip ? intersect(r.box, r.clip) : r.box;
@@ -1459,12 +1461,12 @@ function checkUnderBox(p, out) {
       title: thin
         ? `Text under a see-through ${what} on page ${p.n}`
         : r.gradient
-          ? `Text under a dark gradient ${what} on page ${p.n}`
+          ? `Text under a dark ${r.tiled ? 'pattern' : 'gradient'} ${what} on page ${p.n}`
           : `Text under a ${colourWord(r.lum)} ${what} on page ${p.n}`,
       detail: thin
         ? `The ${what} is see-through (${Math.round(r.alpha * 100)}% opaque), so the ${plural(chars, 'character')} under it can be read on the page, and the text is still in the file. Anyone can select it, copy it or search for it.`
         : r.gradient
-          ? `The ${what} is filled with a dark gradient instead of a flat colour. It hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`
+          ? `The ${what} is filled with a dark ${r.tiled ? 'repeating pattern' : 'gradient'} instead of a flat colour. It hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`
           : `The ${what} hides ${plural(chars, 'character')}, but the text is still in the file underneath it. Anyone can select it, copy it or search for it.`,
       fix: thin ? `Make the ${what} fully opaque, and ${FIX_REMOVE.charAt(0).toLowerCase()}${FIX_REMOVE.slice(1)}` : FIX_REMOVE,
       recovered,
