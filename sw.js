@@ -3,7 +3,7 @@
 // through here; sample PDFs are cached like any other app file.
 // Bump CACHE_VERSION whenever a precached file changes.
 
-const CACHE_VERSION = 'v73';
+const CACHE_VERSION = 'v74';
 const CACHE_NAME = `blackbar-${CACHE_VERSION}`;
 
 const PRECACHE = [

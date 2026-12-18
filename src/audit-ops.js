@@ -666,7 +666,10 @@ function fontInfo(page, id, cache, opName) {
  *           { box, thick, horizontal }, or { box, thick, quad, clip } for a
  *           slanted one, at least MIN_BAND thick; box is
  *           their union. opaque: stroke opacity 1, no soft mask, no shaped
- *           clip. See strokeBands.)
+ *           clip. See strokeBands. stacked: a block of thin lines laid
+ *           edge to edge, with one band { box, thick, horizontal, parts,
+ *           cells } whose parts are its lines' boxes; idx is its first
+ *           line's. See stackThin.)
  */
 // Scripts whose glyphs a TJ shift only moves apart between words. Indic,
 // Arabic and other shaped scripts are positioned with shifts inside words.
@@ -681,6 +684,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   const images = [];
   const shapes = [];
   const strokes = [];
+  const thin = []; // thin dark stroke bands, for stackThin
   // Bands of thick strokes kept per page. Each is indexed on its own, so a
   // long scribble costs only the glyphs near it; past this the rest of the
   // page's strokes are not banded and strokesCut says so. docBands is shared
@@ -1206,6 +1210,28 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
               annot,
             });
           }
+          // A thin stroke of the page's own content in a dark, solid,
+          // opaque colour: its level and upright bands are kept aside, so
+          // many thin lines laid edge to edge (stackThin) count as one block.
+          const thinOk = !annot && !bands.length && g.strokeOk && !g.dashed && g.strokeAlpha >= 0.99 && !g.smask && !shapedBefore;
+          if (thinOk && thin.length < MAX_THIN_BANDS && luminance(g.strokeRgb) < STACK_DARK && !ocHidden()) {
+            for (let b of strokeBands(sd, g.ctm, {
+              width: g.lineWidth,
+              cap: g.lineCap,
+              join: g.lineJoin,
+              closeLast: paintOp.startsWith('close'),
+              maxBands: MAX_THIN_BANDS - thin.length,
+              miterLimit: g.miterLimit,
+            })) {
+              if (b.quad || !(b.thick > 0) || b.thick >= MIN_BAND) continue;
+              if (clipBefore) {
+                const box = [Math.max(b.box[0], clipBefore[0]), Math.max(b.box[1], clipBefore[1]), Math.min(b.box[2], clipBefore[2]), Math.min(b.box[3], clipBefore[3])];
+                if (!(box[2] > box[0] && box[3] > box[1])) continue;
+                b = { ...b, box };
+              }
+              thin.push({ box: b.box, horizontal: b.horizontal, idx: i, rgb: g.strokeRgb, blend: g.blend });
+            }
+          }
         }
         if (!FILL_OPS.has(paintOp) || inMask) break;
         const data = Array.isArray(args[1]) ? args[1][0] : args[1];
@@ -1309,5 +1335,123 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         }
     }
   }
+  for (const s of stackThin(thin)) strokes.push(s);
   return { glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut, marked };
+}
+
+// The boxes of a block's lines by grid cell (STACK_CELL points square, keyed
+// by stackCell), so a point is tested only against the lines near it.
+export const STACK_CELL = 8;
+export const stackCell = (x, y) => `${Math.floor(x / STACK_CELL)},${Math.floor(y / STACK_CELL)}`;
+function partCells(parts) {
+  const cells = new Map();
+  for (const { box } of parts) {
+    for (let i = Math.floor(box[0] / STACK_CELL); i <= Math.floor(box[2] / STACK_CELL); i++) {
+      for (let j = Math.floor(box[1] / STACK_CELL); j <= Math.floor(box[3] / STACK_CELL); j++) {
+        const key = `${i},${j}`;
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push(box);
+      }
+    }
+  }
+  return cells;
+}
+
+// Thin lines laid edge to edge: a box drawn as 16 black 1 pt lines one under
+// the other, each too thin to hide a letter on its own (MIN_BAND), paints a
+// solid block as a thick stroke does. stackThin joins the thin bands kept by
+// walkOperatorList (same colour, same blend, same direction) that touch or
+// overlap across the line, with a gap of at most STACK_GAP, and run side by
+// side along it, into one band per block. Only blocks of at least two lines
+// that together reach MIN_BAND are returned, as strokes the under-box check
+// tests like a thick line: each with one band whose parts are its lines, so a
+// glyph counts only where the lines themselves lie. Table rules, underlines,
+// double underlines and hatching with gaps between the lines stay apart and
+// stay thin.
+const MAX_THIN_BANDS = 20000;
+const STACK_GAP = 0.1;
+const STACK_DARK = 0.2;
+function stackThin(list) {
+  const out = [];
+  const groups = new Map();
+  for (const b of list) {
+    const key = `${b.rgb.join(',')}|${b.blend || ''}|${b.horizontal ? 'h' : 'v'}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(b);
+  }
+  for (let bands of groups.values()) {
+    if (bands.length < 2) continue;
+    const h = bands[0].horizontal;
+    // Across the line (a, a1) and along it (s, s1).
+    const a = (b) => (h ? b.box[1] : b.box[0]), a1 = (b) => (h ? b.box[3] : b.box[2]);
+    const s = (b) => (h ? b.box[0] : b.box[1]), s1 = (b) => (h ? b.box[2] : b.box[3]);
+    // Lines that touch are joined (union-find), found through a grid of
+    // cells CELL points square, so a page of many short dashes stays quick.
+    // Longer than a sheet of paper, or far off the page: not a cover, and
+    // not worth a row of cells.
+    bands = bands.filter((b) => b.box.every((v) => Math.abs(v) < 1e5) && s1(b) - s(b) <= 5000);
+    const up = bands.map((_, k) => k);
+    const root = (k) => (up[k] === k ? k : (up[k] = root(up[k])));
+    const cells = new Map();
+    const CELL = STACK_CELL;
+    bands.forEach((b, k) => {
+      const keys = [];
+      for (let i = Math.floor((a(b) - STACK_GAP) / CELL); i <= Math.floor((a1(b) + STACK_GAP) / CELL); i++)
+        for (let j = Math.floor(s(b) / CELL); j <= Math.floor(s1(b) / CELL); j++) keys.push(`${i},${j}`);
+      const seen = new Set();
+      for (const key of keys) {
+        for (const o of cells.get(key) || []) {
+          if (seen.has(o)) continue;
+          seen.add(o);
+          const c = bands[o];
+          // Touching across the line, side by side along it: they share
+          // at least half of the shorter.
+          if (a(b) > a1(c) + STACK_GAP || a(c) > a1(b) + STACK_GAP) continue;
+          if (Math.min(s1(c), s1(b)) - Math.max(s(c), s(b)) < 0.5 * Math.min(s1(c) - s(c), s1(b) - s(b))) continue;
+          up[root(o)] = root(k);
+        }
+      }
+      for (const key of keys) {
+        if (!cells.has(key)) cells.set(key, []);
+        cells.get(key).push(k);
+      }
+    });
+    const comps = new Map();
+    bands.forEach((b, k) => {
+      const r = root(k);
+      if (!comps.has(r)) comps.set(r, []);
+      comps.get(r).push(b);
+    });
+    const done = [];
+    for (const parts of comps.values()) {
+      if (parts.length < 2) continue;
+      done.push({
+        a: Math.min(...parts.map(a)),
+        a1: Math.max(...parts.map(a1)),
+        s: Math.min(...parts.map(s)),
+        s1: Math.max(...parts.map(s1)),
+        parts,
+      });
+    }
+    for (const st of done) {
+      if (st.parts.length < 2 || st.a1 - st.a < MIN_BAND) continue;
+      const box = h ? [st.s, st.a, st.s1, st.a1] : [st.a, st.s, st.a1, st.s1];
+      const first = st.parts[0];
+      const idx = Math.min(...st.parts.map((p) => p.idx));
+      out.push({
+        box,
+        bands: [{ box, thick: st.a1 - st.a, horizontal: h, parts: st.parts.map((p) => p.box), cells: partCells(st.parts) }],
+        idx,
+        rgb: first.rgb,
+        lum: luminance(first.rgb),
+        opaque: true,
+        alpha: 1,
+        blend: first.blend,
+        ocHidden: false,
+        annot: null,
+        stacked: true,
+      });
+    }
+  }
+  return out;
 }

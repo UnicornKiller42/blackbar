@@ -6,7 +6,7 @@
 // See the contract in the README for the Report shape.
 
 import './audit-polyfills.js';
-import { walkOperatorList, luminance, flattenPath, insidePolys, MAX_DOC_BANDS, LIGHT } from './audit-ops.js';
+import { walkOperatorList, luminance, flattenPath, insidePolys, MAX_DOC_BANDS, LIGHT, stackCell } from './audit-ops.js';
 
 export const CHECKS = [
   ['under-box', 'Text under boxes'],
@@ -1081,6 +1081,12 @@ function bandCovers(g, run, bands) {
     const oy = Math.min(gy1, b.box[3]) - Math.max(gy0, b.box[1]);
     if (ox <= 0 || oy <= 0) continue;
     near.push(b);
+    // A block of thin lines (see stackThin): only where its lines lie.
+    if (b.parts) {
+      const hit = unionCovers(g, run, [b]);
+      if (hit) return hit;
+      continue;
+    }
     if (b.quad) {
       if (slantCovers(g, run, [b])) return [b];
       continue;
@@ -1094,7 +1100,7 @@ function bandCovers(g, run, bands) {
 }
 
 const inBand = (b, x, y) =>
-  b.quad ? (!b.clip || contains(b.clip, x, y)) && insidePolys([b.quad], false, x, y) : contains(b.box, x, y);
+  b.parts ? !!b.cells.get(stackCell(x, y))?.some((q) => contains(q, x, y)) : b.quad ? (!b.clip || contains(b.clip, x, y)) && insidePolys([b.quad], false, x, y) : contains(b.box, x, y);
 
 // The SAMPLES x SAMPLES grid over glyph g: in the glyph's own direction
 // (run.m) when known, else over its box.
@@ -1415,7 +1421,7 @@ function checkUnderBox(p, out) {
       out.push(imageFinding(p, r, chars, recovered));
       continue;
     }
-    const what = r.stroke ? 'line' : r.shape ? 'shape' : 'box';
+    const what = r.stacked ? 'block of lines' : r.stroke ? 'line' : r.shape ? 'shape' : 'box';
     // A stroked path's box spans the whole path (all of a thick frame), so
     // the viewer outlines only the bands that hide the text.
     const bands = r.stroke ? [...new Set(list.flatMap((g) => hitBand.get(g) || []))] : [];
@@ -1474,7 +1480,7 @@ function checkUnderBox(p, out) {
   }
   for (const [r, list] of textOnTop) {
     if (list.every((g) => g.space)) continue;
-    const what = r.stroke ? 'line' : r.shape ? 'shape' : 'box';
+    const what = r.stacked ? 'block of lines' : r.stroke ? 'line' : r.shape ? 'shape' : 'box';
     const bands = r.stroke ? [...new Set(list.flatMap((g) => hitBand.get(g) || []))] : [];
     const black = r.lum < DARK && isGrey(r.rgb);
     const white = r.lum > LIGHT && isGrey(r.rgb);
@@ -5921,7 +5927,8 @@ function thumbItems(p) {
   }
   for (const s of p.strokes) {
     if (s.ocHidden || !(s.alpha > 0)) continue;
-    for (const b of s.bands.length ? s.bands : [s]) items.push({ idx: s.idx, box: b.box, lum: s.opaque ? s.lum : NaN });
+    // A block of thin lines (s.stacked) paints only its lines.
+    for (const b of s.bands.length ? s.bands.flatMap((b) => b.parts?.map((box) => ({ box })) || [b]) : [s]) items.push({ idx: s.idx, box: b.box, lum: s.opaque ? s.lum : NaN });
   }
   for (const im of p.images) {
     if (im.ocHidden) continue;
