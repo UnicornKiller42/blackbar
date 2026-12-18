@@ -94,10 +94,15 @@ test('comments and rich-text comments are read; popups are not counted twice', a
       ],
     }),
   );
-  const f = of(r);
+  const f = of(r).filter((x) => x.severity === 'warn');
   assert.equal(f.length, 1);
   assert.equal(f[0].title, '2 comments on page 1 with words not printed on any page');
   assert.deepEqual(f[0].recovered.split('\n'), ['Call Dana Whitlock first', 'Ask Brandt']);
+  // The redaction mark's note is not a comment: see redact-note.test.js.
+  assert.deepEqual(
+    of(r).filter((x) => x.severity === 'leak').map((x) => [x.title, x.recovered]),
+    [['Redaction mark note spells out what it covers on page 1', 'Redaction reason Kestrel']],
+  );
 });
 
 test('comments and links flagged hidden are read too', async () => {

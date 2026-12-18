@@ -4627,6 +4627,14 @@ const OUTSIDE_SOURCES = {
     where: 'the document properties or the XMP metadata, which any PDF reader shows under File > Properties',
     fix: "Clear the property in File > Properties, or use Acrobat's Remove hidden information, then save as a new file.",
   },
+  redact: {
+    noun: 'redaction mark note',
+    where: "the note of a redaction mark, which the comments list of any PDF reader shows whether or not the mark was applied",
+    fix: 'Delete the redaction mark, or clear its note, after applying it (in Acrobat: Redact > Apply), then save as a new file.',
+    coverTitle: 'Redaction mark note spells out what it covers',
+    coverDetail: (words, n) =>
+      `This redaction mark carries a note with ${n === 1 ? 'a word' : 'words'} (${words}) that no page shows, so it most likely names what the mark covers or removed. A tool can copy the marked text into the mark's note. The note stays in the file, in the comments list of any PDF reader, whether or not the mark was applied.`,
+  },
   dest: {
     noun: 'named destination',
     where: 'the list of named destinations, which some readers show and any PDF tool can read',
@@ -4878,6 +4886,9 @@ function coverSequences(p) {
 }
 
 // Words a tool writes as the tag text of a box in place of what it covers.
+// Words a redaction mark's note uses to give the reason, not the content:
+// "Redacted per FOIA (b)(6)", "Privacy: personal data".
+const REDACT_REASON = /^(?:per|under|see|and|or|of|the|by|for|to|foia|privacy|private|personal|data|information|info|pii|phi|gdpr|dsgvo|art|article|section|sec|exemption|exemptions|reason|code|law|act|rule|note|mark|marked|area|content|contents|overlay|redactions|sensitive|internal)$/u;
 const COVER_LABEL = /^(?:redacted|redaction|redact|withheld|removed|deleted|exempt|exemption|confidential|privileged|classified|censored|sealed|blank|black|box|bar|rectangle|text|name|names|b\d|x+|_+|[-–—]+)$/u;
 
 // Tag text from the raw objects (structure elements, marked-content
@@ -5230,7 +5241,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // onBox: tag text on marked content that draws a black box (see
   // coverSequences); its words that no page shows are taken for the
   // covered ones.
-  const add = (source, page, value, rect = null, label = null, onBox = false) => {
+  const add = (source, page, value, rect = null, label = null, onBox = false, under = null) => {
     if (looked >= OUTSIDE_SCAN) return false;
     const text = typeof value === 'string' ? clean(value) : '';
     if (!text) return true;
@@ -5240,12 +5251,14 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     if (seen.has(key) || (!lazy && reported.has(`${page}\0${text}`))) return true;
     seen.add(key);
     if (source === 'alt' && glyphText(fold(text))) return true;
-    const keys = keysOf(source === 'uri' ? linkWords(text) : text);
+    // A redaction mark's note is read without the words found under the
+    // mark, which Unapplied redactions reports already.
+    const keys = keysOf(source === 'uri' ? linkWords(text) : text).filter((k) => !under?.includes(k));
     if (!keys.length) return true;
     const leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
     let covers = false;
     if (onBox && !leak.length) {
-      const words = [...new Set(keys.filter((k) => !COVER_LABEL.test(k) && !isShown(k)))];
+      const words = [...new Set(keys.filter((k) => !COVER_LABEL.test(k) && !(source === 'redact' && REDACT_REASON.test(k)) && !isShown(k)))];
       if (words.length) {
         leak.push(...words);
         covers = true;
@@ -5256,7 +5269,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // them as text: only a name that repeats a hidden word is reported.
     // Document properties are listed under Metadata already: here only
     // one that repeats a hidden word is reported.
-    if (!leak.length && (source === 'dest' || source === 'meta')) return true;
+    // A redaction mark's note with no other words than the reason
+    // ("Redacted per FOIA") is reported only when it repeats a hidden word.
+    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
@@ -5276,8 +5291,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   };
 
   // Annotations: comments, form fields (value, default value, appearance
-  // text) and link addresses. Redaction marks are left to Unapplied
-  // redactions, and a popup only repeats its parent's text.
+  // text) and link addresses. A popup only repeats its parent's text.
+  // A redaction mark's note is read here; what lies under the mark is left
+  // to Unapplied redactions.
   const widgetIds = new Set();
   const widgets = []; // hidden fields and comments, whose appearance is read from the raw file
   for (const p of pages) {
@@ -5307,6 +5323,15 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         if (!drawn && num && (a.annotationFlags || 0) & HIDDEN_ANNOT) widgets.push({ num: +num[1], page: p.n, vals: said, rect });
       } else if (a.subtype === 'Link') {
         add('uri', p.n, a.unsafeUrl || a.url, rect);
+      } else if (a.subtype === 'Redact') {
+        // Some tools copy the marked text into the mark's note (/Contents),
+        // and a tool that applies a mark and keeps it (PDFKit) keeps the
+        // note: words in it that no page shows are taken for the covered
+        // ones, as tag text on a black box is.
+        const f = byChecks.unapplied.find((x) => x.page === p.n && x.severity === 'leak' && /^Redaction marked/.test(x.title) && String(x.rect) === String(rect));
+        const under = f && typeof f.recovered === 'string' ? keysOf(f.recovered) : null;
+        add('redact', p.n, a.contentsObj?.str, rect, null, true, under);
+        add('redact', p.n, a.richText?.str, rect, null, true, under);
       } else if (a.subtype !== 'Redact' && a.subtype !== 'Popup') {
         add('comment', p.n, a.contentsObj?.str, rect);
         add('comment', p.n, a.richText?.str, rect);
@@ -5423,8 +5448,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       severity: 'leak',
       page: it.page ?? null,
       rect: it.rect,
-      title: it.covers ? `Tag text on a black box spells out covered words${onPage(it.page)}` : `${cap(src.noun)} repeats hidden text${onPage(it.page)}`,
-      detail: it.covers
+      title: it.covers ? `${src.coverTitle || 'Tag text on a black box spells out covered words'}${onPage(it.page)}` : `${cap(src.noun)} repeats hidden text${onPage(it.page)}`,
+      detail: it.covers && src.coverDetail
+        ? src.coverDetail(words, it.leak.length)
+        : it.covers
         ? `This ${src.noun} belongs to the marked content that draws a black box over a line of text, and holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that no page shows, so it most likely spells out what the box covers. It is kept in ${src.where}, so the box does not hide it.`
         : `This ${src.noun} holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that blackbar found hidden under a box or redaction mark. It is kept outside the page content, in ${src.where}, so the box does not hide it.`,
       fix: src.fix,

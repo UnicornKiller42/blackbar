@@ -21,6 +21,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 - Page thumbnails stored with LZW or RunLength, alone or behind ASCII85 or ASCIIHex, in any chain with Flate, and with a PNG predictor after LZW as well as after Flate, are now decoded and compared with the page. Older Acrobat versions and scanner software write thumbnails with LZW, and before this such a thumbnail drawn before the boxes went on only gave the warning "Page thumbnail stored in the file" instead of the leak "Page thumbnail shows the page before redaction". An indexed palette stored with these filters is read too. A thumbnail that matches the redacted page raises nothing, and one whose data does not decode stays a warning.
 
+- The note of a redaction mark (its `/Contents`) is read under Text outside the page, and one with words no page shows is a leak, "Redaction mark note spells out what it covers". A tool can copy the marked text into the mark's note, and a mark applied and kept, as PDFKit does, keeps its note in the comments list, so before this a mark whose text was removed from the page only gave "Redaction mark over no text" while its note still named the person. Notes that only give a reason ("Redacted per FOIA (b)(6)", "Privacy: personal information") and words still under an unapplied mark, which Unapplied redactions reports already, raise nothing new.
+
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 
