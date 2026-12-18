@@ -10,6 +10,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - A thick line drawn as an annotation over text (a Line or PolyLine, as Acrobat's line tools and Preview's line shape save them) is reported under Unapplied redactions, "Black line annotation over text". Only the characters at least 80% under the line's band count, measured from its own appearance when it has one, so thin strikethroughs, arrows and see-through marker lines raise nothing. Before this blackbar skipped line annotations altogether, and a black line drawn through a name passed.
 - Words in the appearance of a visible stamp, text box or other annotation that are drawn wholly outside its box (`/BBox`) are reported as hidden text, "Text clipped out of view". Viewers clip an appearance to its box, so these words never show, and before this blackbar skipped annotation text in the Hidden text check. The words the annotation shows inside its box, form field values, and lines that repeat a text box's own comment raise nothing.
 
+- Document properties and XMP fields (title, author, subject, keywords, custom properties such as Client) that repeat a word hidden under a box or reported as hidden text are a leak under Text outside the page, "Document property repeats hidden text". Before this they only gave the general metadata warning, which almost every file has, so a title naming the person blacked out on the page was easy to miss. A property whose words also show in the open raises nothing new.
+
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 

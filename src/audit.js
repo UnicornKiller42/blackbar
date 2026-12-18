@@ -4106,7 +4106,9 @@ function textValue(v) {
   return String(v).trim();
 }
 
-async function checkMetadata(doc, out) {
+// props, when given, receives every [label, value] reported, for Text
+// outside the page to compare with hidden words.
+async function checkMetadata(doc, out, props = null) {
   let meta;
   try {
     meta = await doc.getMetadata();
@@ -4135,6 +4137,7 @@ async function checkMetadata(doc, out) {
     if (/^v?\d+(?:[.\-_]\d+)*$/i.test(v?.trim() || '') || /^D:\d{4}/.test(v || '')) continue;
     if (v && typeof raw !== 'number' && typeof raw !== 'boolean' && !PLACEHOLDER.test(v)) fields.push([k, v]);
   }
+  props?.push(...fields);
   if (fields.length) {
     out.push({
       check: 'metadata',
@@ -4159,6 +4162,7 @@ async function checkMetadata(doc, out) {
       if (appField && !looksPersonal(v)) continue;
       xf.push([label, v]);
     }
+    props?.push(...xf);
     if (xf.length) {
       out.push({
         check: 'metadata',
@@ -4370,6 +4374,11 @@ const OUTSIDE_SOURCES = {
     noun: 'page label',
     where: 'the page number box of any PDF reader',
     fix: 'Change the page labels back to plain numbers (in Acrobat: Page thumbnails > Page labels), then save as a new file.',
+  },
+  meta: {
+    noun: 'document property',
+    where: 'the document properties or the XMP metadata, which any PDF reader shows under File > Properties',
+    fix: "Clear the property in File > Properties, or use Acrobat's Remove hidden information, then save as a new file.",
   },
   dest: {
     noun: 'named destination',
@@ -4756,7 +4765,7 @@ const repeats = (drawn, said) => {
   return drawn.toLowerCase().split(/\s+/).every((w) => words.has(w));
 };
 
-async function checkOutside(doc, pages, input, byChecks, out, raw) {
+async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // Words a reader sees: the page content and the appearances of
   // annotations that are not hidden. Text under boxes is in here too; it is
   // told apart below by how often it occurs.
@@ -4840,7 +4849,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   // page is a number, null, or a function that finds it (only called for
   // the strings that are reported). Returns false once enough strings have
   // been looked at.
-  const add = (source, page, value, rect = null) => {
+  const add = (source, page, value, rect = null, label = null) => {
     if (looked >= OUTSIDE_SCAN) return false;
     const text = typeof value === 'string' ? clean(value) : '';
     if (!text) return true;
@@ -4856,11 +4865,13 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
     // Named destinations are anchors, mostly named by the tool after a
     // heading or a hash (Doxygen's a00171_ga8f4d...), and no reader shows
     // them as text: only a name that repeats a hidden word is reported.
-    if (!leak.length && source === 'dest') return true;
+    // Document properties are listed under Metadata already: here only
+    // one that repeats a hidden word is reported.
+    if (!leak.length && (source === 'dest' || source === 'meta')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
-    items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, rect, leak, miss: keys.filter((k) => !shownKey(k)) });
+    items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, label, rect, leak, miss: keys.filter((k) => !shownKey(k)) });
     return true;
   };
   const pageIndex = async (dest) => {
@@ -4972,6 +4983,8 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
   } catch {
     // no destinations
   }
+  // Document properties and XMP fields (Title, Author, a Client property...).
+  for (const [k, v] of props) if (!add('meta', null, v, null, k)) break;
   // Hidden fields' appearances and tag text, read from the raw file. Not
   // in an encrypted file, whose strings are stored encrypted.
   const src = raw.src();
@@ -5024,7 +5037,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw) {
       title: `${cap(src.noun)} repeats hidden text${onPage(it.page)}`,
       detail: `This ${src.noun} holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that blackbar found hidden under a box or redaction mark. It is kept outside the page content, in ${src.where}, so the box does not hide it.`,
       fix: src.fix,
-      recovered: cut(it.text),
+      recovered: it.label ? `${it.label}: ${cut(it.text)}` : cut(it.text),
     });
   }
   const warns = kept.filter((x) => !x.leak.length);
@@ -5801,7 +5814,8 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       slimPage(pages[k]);
     }
     for (const list of widthsOut) by.widths.push(...list);
-    const info = await checkMetadata(doc, by.metadata);
+    const props = [];
+    const info = await checkMetadata(doc, by.metadata, props);
     await checkAttachments(doc, pages, by.attachments);
     // The file's text and its objects read straight from the bytes, shared
     // by the checks that need them and read at most once.
@@ -5811,7 +5825,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       objs: () => (objsRead ??= rawObjects(rawFile.src(), input)),
       bytes: input,
     };
-    await checkOutside(doc, pages, input, by, by.outside, rawFile);
+    await checkOutside(doc, pages, input, by, by.outside, rawFile, props);
     await checkUnlistedFiles(rawFile, by.attachments).catch(() => null);
     const imageCtx = { doc, pages, raw: rawFile, ocConfig, current: new Map(), skipped: new Set(), pairs: 0, pixels: 0, t0: Date.now() };
     const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalText, imageCtx);
