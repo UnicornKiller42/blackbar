@@ -15,6 +15,8 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 
 - Text inside a rectangular hole cut out of a clipping path is reported as hidden text, "Text clipped out of view". A clip of the whole page with the box of a name taken out of it (`W*` over the two rectangles, or `W` with the inner one drawn the other way round) hides the name like a black box but leaves no box to find, and before this only text outside the clip's bounding box, here the whole page, counted. Every hole of the clip is read; text that only straddles the hole's edge, text inside separate rectangles of an even-odd clip, and holes with curved edges raise nothing.
 
+- Streams read straight from the file's bytes are now decoded behind LZW, RunLength, ASCII85 and ASCIIHex as well as Flate, in any order. ReportLab writes page content as ASCII85 over Flate by default, and older Acrobat versions and scanner software write LZW, so before this a leftover page stream from such a file kept its removed name unread under "Unused page content still has removed text", and actual or alternate text written in such a page's content was never read under Text outside the page. Image codecs (DCT, CCITT, JBIG2, JPX) and streams that do not decode are still skipped without a finding.
+
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 

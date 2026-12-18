@@ -2735,22 +2735,118 @@ function streamBytes(src, bytes, at, num) {
   return { dict, data: bytes.subarray(start, end) };
 }
 
-// Dictionary and decoded data of the stream object at `at`. Only
-// FlateDecode (or no filter) with an optional PNG predictor.
+// LZW data decoded the way PDF writes it: codes of 9 to 12 bits, most
+// significant bit first, 256 clears the table and 257 ends the data. With
+// EarlyChange 1 (the default) the code grows one entry early. null if a
+// code is out of range.
+function lzwDecode(d, early = 1) {
+  const out = byteSink();
+  let table, width, prev;
+  const reset = () => {
+    table = [];
+    for (let i = 0; i < 256; i++) table.push(Uint8Array.of(i));
+    table.push(null, null);
+    width = 9;
+    prev = null;
+  };
+  reset();
+  let acc = 0, bits = 0;
+  for (let i = 0; ; ) {
+    while (bits < width) {
+      if (i >= d.length) return out.done();
+      acc = ((acc << 8) | d[i++]) & 0xffffff;
+      bits += 8;
+    }
+    const code = (acc >>> (bits - width)) & ((1 << width) - 1);
+    bits -= width;
+    if (code === 256) {
+      reset();
+      continue;
+    }
+    if (code === 257) return out.done();
+    let item;
+    if (code < table.length && table[code]) item = table[code];
+    else if (code === table.length && prev) {
+      item = new Uint8Array(prev.length + 1);
+      item.set(prev);
+      item[prev.length] = prev[0];
+    } else return null;
+    out.put(item);
+    if (prev && table.length < 4096) {
+      const next = new Uint8Array(prev.length + 1);
+      next.set(prev);
+      next[prev.length] = item[0];
+      table.push(next);
+    }
+    prev = item;
+    if (table.length + early >= 1 << width && width < 12) width++;
+  }
+}
+
+// RunLength data decoded: a length byte n, then n + 1 bytes to copy (n <
+// 128) or one byte to repeat 257 - n times (n > 128); 128 ends the data.
+function runLengthDecode(d) {
+  const out = byteSink();
+  for (let i = 0; i < d.length; ) {
+    const n = d[i++];
+    if (n === 128) break;
+    if (n < 128) {
+      if (i + n + 1 > d.length) return null;
+      out.put(d.subarray(i, i + n + 1));
+      i += n + 1;
+    } else {
+      if (i >= d.length) return null;
+      out.put(new Uint8Array(257 - n).fill(d[i++]));
+    }
+  }
+  return out.done();
+}
+
+// A growing byte buffer.
+function byteSink() {
+  let buf = new Uint8Array(1024);
+  let len = 0;
+  return {
+    put(b) {
+      if (len + b.length > buf.length) {
+        const more = new Uint8Array(Math.max(buf.length * 2, len + b.length));
+        more.set(buf.subarray(0, len));
+        buf = more;
+      }
+      buf.set(b, len);
+      len += b.length;
+    },
+    done: () => buf.slice(0, len),
+  };
+}
+
+// Dictionary and decoded data of the stream object at `at`: no filter, or
+// any chain of FlateDecode, LZWDecode, RunLengthDecode, ASCII85Decode and
+// ASCIIHexDecode (ReportLab writes ASCII85 over Flate, older tools LZW),
+// with an optional PNG predictor after the last Flate or LZW. null for
+// image codecs (DCT, CCITT, JBIG2, JPX), Crypt and anything unknown.
+const STREAM_FILTERS = { Fl: 'FlateDecode', LZW: 'LZWDecode', RL: 'RunLengthDecode', A85: 'ASCII85Decode', AHx: 'ASCIIHexDecode' };
 async function readStream(src, bytes, at, num) {
   const s = streamBytes(src, bytes, at, num);
   if (!s) return null;
   const { dict } = s;
   let { data } = s;
-  const filter = /\/Filter\s*(\/\w+|\[[^\]]*\])/.exec(dict);
-  if (filter) {
-    if (!/^(\/FlateDecode|\[\s*\/FlateDecode\s*\])$/.test(filter[1])) return null;
-    data = await inflate(data);
+  const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(dict);
+  const names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[m[1]] || m[1]) : [];
+  if (filter && !names.length) return null;
+  const early = /\/EarlyChange\s+0(?![\d.])/.test(dict) ? 0 : 1;
+  for (const f of names) {
+    if (f === 'FlateDecode') data = await inflate(data);
+    else if (f === 'LZWDecode') data = lzwDecode(data, early);
+    else if (f === 'RunLengthDecode') data = runLengthDecode(data);
+    else if (f === 'ASCII85Decode') data = ascii85(data);
+    else if (f === 'ASCIIHexDecode') data = asciiHex(data);
+    else return null;
     if (!data) return null;
   }
   const pred = /\/Predictor\s+(\d+)/.exec(dict);
   if (pred && +pred[1] > 1) {
-    if (!filter || +pred[1] < 10) return null;
+    if (!/^(?:Flate|LZW)Decode$/.test(names.at(-1) ?? '') || +pred[1] < 10) return null;
     const colors = /\/Colors\s+(\d+)/.exec(dict);
     const bpc = /\/BitsPerComponent\s+(\d+)/.exec(dict);
     if ((colors && +colors[1] !== 1) || (bpc && +bpc[1] !== 8)) return null;
