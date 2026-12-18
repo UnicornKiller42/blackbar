@@ -162,6 +162,7 @@ function rectsFromPath(data, ctm, evenOdd = false) {
   }
   flush();
   out.mixed = skipped && out.length > 0;
+  out.winds = winds;
   if (out.length < 2) return out;
   const inside = (b, a) => b !== a && b[0] >= a[0] && b[1] >= a[1] && b[2] <= a[2] && b[3] <= a[3];
   const holes = new Set();
@@ -198,7 +199,44 @@ function rectsFromPath(data, ctm, evenOdd = false) {
   });
   result.framed = true; // a hairline frame may leave no strips: still not a filled shape
   result.mixed = out.mixed;
+  result.raw = out;
   return result;
+}
+
+// The area a clip made only of rectangles lets through, as boxes, from the
+// rectangles rectsFromPath found (before holes were cut) and their winding:
+// even-odd shows a point inside an odd number of them, nonzero one where
+// their windings do not cancel. So a page-sized clip with the box of a name
+// cut out of it (W* with two rectangles, or W with the inner one drawn the
+// other way round) shows everything but that box, and any number of holes
+// is handled. null when a subpath is not a rectangle or there are too many.
+function clipRegion(raw, evenOdd) {
+  if (!raw || raw.length < 2 || raw.length > 16 || raw.mixed || !raw.winds) return null;
+  const uniq = (v) => [...new Set(v)].sort((a, b) => a - b);
+  const xs = uniq(raw.flatMap((r) => [r[0], r[2]]));
+  const ys = uniq(raw.flatMap((r) => [r[1], r[3]]));
+  const region = [];
+  for (let j = 0; j + 1 < ys.length; j++) {
+    const cy = (ys[j] + ys[j + 1]) / 2;
+    let start = -1;
+    for (let i = 0; i < xs.length; i++) {
+      let shown = false;
+      if (i + 1 < xs.length) {
+        const cx = (xs[i] + xs[i + 1]) / 2;
+        let wind = 0, count = 0;
+        raw.forEach((r, k) => {
+          if (cx > r[0] && cx < r[2] && cy > r[1] && cy < r[3]) { wind += raw.winds[k]; count++; }
+        });
+        shown = evenOdd ? count % 2 === 1 : wind !== 0;
+      }
+      if (shown && start < 0) start = i;
+      if (!shown && start >= 0) {
+        region.push([xs[start], ys[j], xs[i], ys[j + 1]]);
+        start = -1;
+      }
+    }
+  }
+  return region;
 }
 
 // The bands a stroke of the straight segments of DrawOPS path data paints,
@@ -995,11 +1033,12 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             g.clip = c ? [Math.max(c[0], b[0]), Math.max(c[1], b[1]), Math.min(c[2], b[2]), Math.min(c[3], b[3])] : b;
             const cr = rectsFromPath(Array.isArray(args[1]) ? args[1][0] : args[1], g.ctm);
             if (cr.length !== 1 || cr[0].some((v, k) => Math.abs(v - b[k]) > 0.5)) g.clipShaped = true;
-            // A clip that is only rectangles (no curves or slants), under no
-            // earlier clip: keep them, so text in the gaps between them can
-            // be told from text inside. W* with overlapping rectangles cuts
-            // holes, so only a nonzero clip is kept.
-            const own = cr.length > 1 && !cr.mixed && !cr.framed && clipOp === 'clip' ? cr : null;
+            // A clip that is only rectangles (no curves or slants): keep the
+            // area it shows, so text in the gaps between them, or in a hole
+            // cut out of them (W* over nested rectangles, or W with the
+            // inner one wound the other way), can be told from text inside.
+            const holed = cr.framed || clipOp === 'eoClip';
+            const own = cr.length > 1 && !cr.mixed && !holed ? cr : holed ? clipRegion(cr.raw || cr, clipOp === 'eoClip') : null;
             const prev = c ? g.clipRects : null;
             const cut = (list, box) => list.map((r) => [Math.max(r[0], box[0]), Math.max(r[1], box[1]), Math.min(r[2], box[2]), Math.min(r[3], box[3])]).filter((r) => r[0] < r[2] && r[1] < r[3]);
             g.clipRects = own ? cut(own, g.clip) : prev ? cut(prev, g.clip) : null;

@@ -230,7 +230,7 @@
     <li><strong>Tiny text</strong>, smaller than 2 points (or set at a font size of 0), which looks like a dot or nothing at all.</li>
     <li><strong>Text outside the page</strong>, often left behind when a page was cropped. Cropping only changes what is shown.</li>
     <li><strong>Text in a hidden layer.</strong> PDFs can have layers that are switched off; their content is still in the file.</li>
-    <li><strong>Clipped text</strong>, drawn outside a clipping path so nothing of it shows. The bounding box of a form XObject clips what the form draws, and a clip made of several rectangles shows nothing in the gaps between them.</li>
+    <li><strong>Clipped text</strong>, drawn outside a clipping path so nothing of it shows. The bounding box of a form XObject clips what the form draws, a clip made of several rectangles shows nothing in the gaps between them, and a rectangular hole cut out of a clip (an even-odd clip of the page with the box of a name inside it, or a nonzero one with the inner rectangle wound the other way) shows nothing inside the hole.</li>
     <li><strong>Hidden form field values</strong>, typed into a field but drawn in white on a white field, so the field looks empty.</li>
   </ul>
   <figure class="diagram">

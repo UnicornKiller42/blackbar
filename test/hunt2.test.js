@@ -71,9 +71,11 @@ test('text inside the second rectangle of a W n clip is not reported', async () 
   assert.equal(statuses(r).hidden, 'pass');
 });
 
-test('the same rectangles with W* (even-odd) are not reported', async () => {
+test('the same rectangles with W* (even-odd) clip the gap out too, since they do not overlap', async () => {
   const r = await run(onePage(`${VISIBLE}q 0 700 612 92 re 0 0 612 50 re W* n\n${text(72, 400, 12, SECRET)}Q\n`));
-  assert.equal(clipped(r).length, 0);
+  const found = clipped(r);
+  assert.equal(found.length, 1);
+  assert.equal(found[0].recovered, SECRET);
 });
 
 // ---------------------------------------------------------------- metadata
