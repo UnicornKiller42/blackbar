@@ -4700,6 +4700,11 @@ const OUTSIDE_SOURCES = {
     where: "the form's data, which any PDF reader can show or export",
     fix: 'Clear the form field, or flatten the form after checking what it shows, then save as a new file.',
   },
+  fieldName: {
+    noun: 'form field name',
+    where: "a form field's name (its /T), which any PDF tool shows and the form's exported data carries",
+    fix: 'Rename the form field (in Acrobat: Prepare Form, then the field\'s Properties > General), or flatten the form, then save as a new file.',
+  },
   tooltip: {
     noun: 'form field tooltip',
     where: "a form field's tooltip (its /TU), which readers show when you point at the field and screen readers read aloud as its name",
@@ -5021,6 +5026,52 @@ const COVER_LABEL = /^(?:redacted|redaction|redact|withheld|removed|deleted|exem
 // fields (pdf.js does not draw those). The page is known from a structure
 // element's /Pg, from the content stream the dict sits in, or from the
 // field's page.
+const FIELD_MAX = 5000; // form field objects read per document
+const FIELD_DEPTH = 32; // levels of /Kids followed
+
+// Text and choice fields with no widget on any page, read from the raw
+// file: a field written with no /Subtype and no /Kids (a value with
+// nowhere to show) pdf.js leaves out of getFieldObjects. The field tree
+// under /AcroForm /Fields is walked from the catalog; a field is skipped
+// when it or a widget under it is on a page, or when read already
+// (fieldsRead: object numbers). Its value (/V) and default value (/DV)
+// go to add() as field values.
+function rawFields(objs, pages, fieldsRead, add) {
+  let form = null;
+  for (const [num, o] of objs) {
+    if (!/\/Type\s*\/Catalog\b/.test(o.body) || !/\/AcroForm\b/.test(o.body)) continue;
+    form = entry(objs, objDict(objs, num), 'AcroForm');
+    if (form instanceof Map) break;
+  }
+  const top = entry(objs, form, 'Fields');
+  if (!Array.isArray(top)) return;
+  const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
+  const strings = (v) => (v?.str != null ? [v.str] : Array.isArray(v) ? v.filter((x) => x?.str != null).map((x) => x.str) : []);
+  const seen = new Set();
+  let left = FIELD_MAX;
+  // Returns true when the field or a widget under it is on a page (or was
+  // read already), so its parents are skipped too.
+  const walk = (ref, ft, depth) => {
+    const num = ref?.ref;
+    if (num == null || seen.has(num) || depth > FIELD_DEPTH || left-- <= 0) return true;
+    seen.add(num);
+    const d = objDict(objs, num);
+    if (!(d instanceof Map)) return true;
+    const type = nameOf(entry(objs, d, 'FT')) ?? ft;
+    const kids = entry(objs, d, 'Kids');
+    let shown = fieldsRead.has(num);
+    if (Array.isArray(kids)) for (const k of kids) if (walk(k, type, depth + 1)) shown = true;
+    if (shown || (type !== 'Tx' && type !== 'Ch')) return shown;
+    const page = pageOf.get(d.get('P')?.ref) ?? null;
+    for (const key of ['V', 'DV']) {
+      const vals = strings(entry(objs, d, key)).map(decodeTextString);
+      if (vals.length && !add('field', page, vals.join(' '))) return true;
+    }
+    return false;
+  };
+  for (const f of top) walk(f, null, 0);
+}
+
 async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
   const stream = async (num) => {
     const o = objs.get(num);
@@ -5412,9 +5463,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // ("Redacted per FOIA") is reported only when it repeats a hidden word.
     // A form field's tooltip mostly tells how to fill the field in ("Enter
     // the date of birth"), in words no page shows: only one that repeats a
-    // hidden word is reported. So is a document script, or one a page,
+    // hidden word is reported, and so is a field's name ("txtDOB"). So is a document script, or one a page,
     // field or link runs, whose code is full of names no page shows.
-    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact' || source === 'tooltip' || source === 'script' || source === 'action')) return true;
+    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact' || source === 'tooltip' || source === 'fieldName' || source === 'script' || source === 'action')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
@@ -5443,6 +5494,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // A script's name and code from what pdf.js gives: a Map or an object of
   // lists of code.
   const scripts = (js) => [...(js instanceof Map ? js : Object.entries(js || {}))].flatMap(([name, list]) => [list].flat().map((code) => [name, code]));
+  // A field's name with its words apart: "applicant.QuinnArbor" gives
+  // "applicant QuinnArbor" to keysOf, which splits at the dot, and the
+  // camel case is split here.
+  const fieldWords = (name) => (typeof name === 'string' ? name.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2') : null);
   for (const p of pages) {
     // Scripts the page runs when it opens or closes (its /AA). Code is
     // full of words no page shows, so only one that repeats a hidden word
@@ -5472,6 +5527,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // the field and screen readers read as its name: a tool that turns
         // a page into a form can fill it from the label or value next to it.
         add('tooltip', p.n, a.alternativeText, rect);
+        // The field's full name (its /T, and its parents'), which a tool
+        // that turns a page into a form can make from the value next to it.
+        add('fieldName', p.n, fieldWords(a.fieldName), rect);
         // Scripts the field runs (its /A and /AA): a form tool can write the
         // field's value into a keystroke, format or calculate script.
         for (const [name, code] of scripts(a.actions)) add('action', p.n, code, rect, name);
@@ -5518,12 +5576,19 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       }
     }
   }
-  // Form fields with no widget on any page.
+  // Form fields with no widget on any page: a field whose widget was taken
+  // off the page (out of /Annots) but is still listed in /AcroForm /Fields.
+  // pdf.js gives fields as a Map of name -> list. A field with no widget
+  // at all (no /Subtype) pdf.js leaves out; those are read from the raw
+  // file below. fieldsRead: object numbers of the fields read either way.
+  const fieldsRead = new Set([...widgetIds].map((id) => /^(\d+)R/.exec(id || '')?.[1]).filter(Boolean).map(Number));
   try {
-    const fields = (await doc.getFieldObjects()) || {};
-    for (const list of Object.values(fields)) {
+    const fields = await doc.getFieldObjects();
+    for (const list of fields instanceof Map ? fields.values() : Object.values(fields || {})) {
       for (const f of list || []) {
         if (widgetIds.has(f.id) || !['text', 'combobox', 'listbox'].includes(f.type)) continue;
+        const num = /^(\d+)R/.exec(f.id || '');
+        if (num) fieldsRead.add(+num[1]);
         const page = Number.isInteger(f.page) && f.page >= 0 ? f.page + 1 : null;
         for (const v of [f.value, f.defaultValue]) add('field', page, Array.isArray(v) ? v.join(' ') : v);
       }
@@ -5585,6 +5650,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   const src = raw.src();
   if (!encrypted(src)) {
     await (async () => rawText(src, input, pages, widgets, add, await raw.objs(), links))().catch(() => null);
+    await (async () => rawFields(await raw.objs(), pages, fieldsRead, add))().catch(() => null);
   }
 
   // A heading drawn as a picture or as outlines has no text on the page,
