@@ -34,6 +34,9 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 ### Changed
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 
+### Fixed
+- A stamp, shape, ink drawing, highlight or form field in a layer that is switched off (`/OC`, directly or through an OCMD) is no longer reported as a black annotation over text under Unapplied redactions. Viewers do not draw it, so the text under it shows, and before this blackbar judged it by its appearance alone and called the visible text covered. The same annotation in a layer that is on is reported as before, and a redaction mark in a switched-off layer is still a mark that was never applied.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

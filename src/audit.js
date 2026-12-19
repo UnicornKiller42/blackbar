@@ -2080,6 +2080,12 @@ function checkUnapplied(p, out) {
     // are not always what a reader draws.
     const field = a.subtype === 'Widget';
     if (!COVER_TYPES.has(a.subtype) && !field) continue;
+    // An annotation in a layer that is switched off (/OC) is not drawn, so it
+    // hides nothing: the text under it shows. pdf.js wraps its appearance in
+    // the layer, so everything it draws is marked hidden.
+    const own = (x) => x.annot === a.id;
+    const drawnParts = [p.rects, p.shapes, p.strokes || [], p.images, p.runs].flatMap((l) => l.filter(own));
+    if (drawnParts.length && drawnParts.every((x) => x.ocHidden)) continue;
     const col = annotationColour(a);
     // The annotation's own /CA (and /ca for fills) applies to everything its
     // appearance paints: a 30% yellow Square is a see-through highlight box.
