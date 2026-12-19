@@ -1796,7 +1796,9 @@ function imageFinding(p, r, chars, recovered) {
 
 // ---------------------------------------------------------------- check: unapplied redactions
 
-const COVER_TYPES = new Set(['Square', 'Circle', 'Polygon', 'Ink', 'Highlight', 'FreeText', 'Stamp', 'Line', 'PolyLine']);
+// A Watermark annotation is drawn like a stamp, from its own appearance, and
+// a black one hides the text under it just as well.
+const COVER_TYPES = new Set(['Square', 'Circle', 'Polygon', 'Ink', 'Highlight', 'FreeText', 'Stamp', 'Watermark', 'Line', 'PolyLine']);
 // Types whose /C is the outline colour; their fill colour is /IC.
 const OUTLINED = new Set(['Square', 'Circle', 'Polygon']);
 // Straight lines drawn as annotations (Acrobat's line and connected-lines
@@ -2095,7 +2097,9 @@ function checkUnapplied(p, out) {
     const fillsDark = (r) => fillSeen && r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5;
     const darkFill = p.rects.find(fillsDark) || p.shapes.find(fillsDark);
     const drawnDark = !!darkFill;
-    if (field && !drawnDark) continue;
+    // A watermark counts only by the dark fill it draws too: its /C, when it
+    // has one, says nothing about the grey "DRAFT" its appearance prints.
+    if ((field || a.subtype === 'Watermark') && !drawnDark) continue;
     // A Square, Circle or Polygon whose appearance paints an opaque fill of
     // any tone over the text hides it, as a filled box of that tone on the
     // page does (a white box with a black frame).
