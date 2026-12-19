@@ -4756,42 +4756,83 @@ const FORM_LABEL_NAME = /^(?:price|day|street|field|fields|sign|place|town|young
 // anwesend", "Signed Quinn Arbor:") is not taken for a label. After an
 // earlier label's value, the word before the colon counts ("Name: Quinn
 // Arbor Date: 2020" gives "name" and "date"). A colon between digits
-// ("10:30") or before "//" is not a label's. A word in capitals at the start
-// of a run with no other label, followed by a sentence ("ARBOR: I was
-// there"), is a speaker in a transcript, not a label; before a name, a
-// value or a single word ("WITNESS: Quinn Arbor", "PRICE: 40", "DIAGNOSIS:
-// flu") it is a label.
+// ("10:30") or before "//" is not a label's. A single word in capitals at
+// the start of the run or of a line, or after the end of a sentence, and
+// followed by a sentence ("ARBOR: I was there. VEXLEY: You were not."), is
+// a speaker in a transcript, not a label; before a name, a value or a
+// single word ("WITNESS: Quinn Arbor", "PRICE: 40", "DIAGNOSIS: flu") it is
+// a label. In a label of two or three words, a word after the first in
+// capitals ("PATIENT QUINN ARBOR:") or starting with one ("Patient
+// O'Brien:") may be a name, so it counts only if it is a form label word or
+// a short word such as "of" ("DATE OF BIRTH:").
 const WORD_RUN = /[^\p{L}\p{M}\p{N}'’-]+/u;
 const wordsOf = (s) => s.split(WORD_RUN).filter(Boolean);
 const isWordChar = (c) => /[\p{L}\p{M}\p{N}'’-]/u.test(c);
-// Text after a colon that reads as a sentence someone said: two words or
-// more, one of them in lower case ("I was there"), rather than a name
-// ("Quinn Arbor"), a number or a single word.
-const sentence = (s) => {
-  const ws = wordsOf(s);
-  return ws.length >= 2 && ws.some((w) => /^\p{Ll}/u.test(w));
-};
 const allCaps = (w) => /\p{Lu}.*\p{Lu}/u.test(w) && w === w.toUpperCase();
+const LABEL_JOIN = /^(?:of|the|and|or|for|to|in|on|at|by|de|du|des|del|la|le|der|die|das|den|von|vom|zu|zum|zur|im|am)$/u;
+const isFormLabel = (w) => keysOf(w).some((k) => FORM_LABEL.test(k));
+// The text before a colon with its spaces trimmed off the end, if it ends
+// in a word or in an abbreviation's dot ("Tel.:", "Nr.:"); otherwise null.
+const labelEnd = (seg) => {
+  const end = seg.trimEnd();
+  const word = end.endsWith('.') ? end.slice(0, -1) : end;
+  return word && isWordChar(word[word.length - 1]) ? word : null;
+};
+// The end of a sentence before a speaker: a full stop, question or
+// exclamation mark or ellipsis, or a dash where speech breaks off after a
+// word ("I was--", "I was—", but not a dash that stands for an empty value,
+// "ALLERGIES: — REMARKS:"), with any closing quotes or brackets after it, in
+// English, German („…“, »…«) or French (« … », with spaces inside) style.
+const SENTENCE_END = /(?:[.!?…]|(?<=[\p{L}\p{M}\p{N}]\s*)(?:—|--))(?:\s*["'”’“‘»«›‹)\]])*$/u;
+// A title before a name ("Mr. ARBOR:", "Dr. Vexley:", "Frau Arbor:"): the
+// word after it is a name, not a label.
+const HONORIFIC = /(?:^|[^\p{L}\p{M}\p{N}'’-])(?:mr|mrs|ms|miss|mx|dr|prof|sir|dame|rev|herr|frau|hr|fr|mme|mlle)\.?$/iu;
+// The same abbreviations where they are not a title: after a number ("40
+// Fr." francs, "2 Hr", "Form 12 Rev."), Friday after another weekday ("Mo –
+// Fr", "Mo bis Fr") and Drive in a street address ("12 Oak Dr.").
+const NOT_TITLE = /(?:\d\S*\s*\p{L}+|(?:^|[^\p{L}\p{M}\p{N}])(?:mo|di|mi|do|sa|so)\.?\s*(?:[-–—,&]|bis|und|u\.)?\s*fr|\d\S*(?:\s+[\p{L}\p{M}'’-]+\.?){1,3}\s+dr)\.?$/iu;
+// Only the end of the text is looked at, so a long run of digits takes
+// linear time.
+const isTitle = (s) => HONORIFIC.test(s) && !NOT_TITLE.test(s.slice(-80));
 function labelWords(s) {
   const out = [];
   const segs = s.split(/(?<!\d):(?!\/\/)|(?<=\d):(?!\/\/|\d)/);
+  // Whether the text after colon i reads as a sentence, leaving out the
+  // word before the next colon (the next label or speaker).
+  // A sentence someone said is two or more words, one of them in lower case
+  // ("I was there"), rather than a name ("Quinn Arbor"), a number or a
+  // single word. Words are taken between spaces here, so an address
+  // ("quinn@arbor.com", "www.arbor.com") is one word, not a sentence.
+  const said = (i) => {
+    const ws = segs[i + 1].split(/\s+/u).filter((t) => wordsOf(t).length);
+    if (i + 1 < segs.length - 1 && labelEnd(segs[i + 1])) ws.pop();
+    return ws.length >= 2 && ws.some((t) => /^\p{Ll}/u.test(wordsOf(t)[0]));
+  };
   for (let i = 0; i < segs.length - 1; i++) {
     const cut = Math.max(segs[i].lastIndexOf(','), segs[i].lastIndexOf(';'), segs[i].search(/[\n\r][^\n\r]*$/));
-    const seg = segs[i].slice(cut + 1);
-    const end = seg.trimEnd();
-    if (!end || !isWordChar(end[end.length - 1])) continue;
+    const end = labelEnd(segs[i].slice(cut + 1));
+    if (!end) continue;
+    const seg = end;
     const keys = keysOf(seg);
+    const ws = wordsOf(seg);
+    const last = ws[ws.length - 1];
     if (!(i === 0 || cut >= 0)) {
-      for (const k of keys.slice(-1)) out.push(k, ...partsOf(k));
+      // After an earlier label's value: a speaker after the end of a sentence.
+      const before = end.slice(0, end.length - last.length).trimEnd();
+      if (allCaps(last) && SENTENCE_END.test(before) && said(i)) continue;
+      if (isTitle(before)) continue;
+      // Only the label word itself: a label with no word of its own ("A:"
+      // in "Q: Did you see Arbor? A: Yes") does not take the word before it.
+      for (const k of keysOf(last)) out.push(k, ...partsOf(k));
       continue;
     }
-    const ws = wordsOf(seg);
-    if (ws.length === 1 && i === 0 && cut < 0 && segs.length === 2 && allCaps(ws[0]) && sentence(segs[1])) continue;
+    const lineStart = cut < 0 || segs[i][cut] === '\n' || segs[i][cut] === '\r';
+    if (ws.length === 1 && lineStart && allCaps(ws[0]) && said(i)) continue;
     const label =
       ws.length === 1 ||
       (ws.length <= 3 &&
-        ws.some((w) => keysOf(w).some((k) => FORM_LABEL.test(k))) &&
-        ws.slice(1).every((w) => keysOf(w).some((k) => FORM_LABEL.test(k)) || !/^\p{Lu}\p{Ll}/u.test(w)));
+        ws.some(isFormLabel) &&
+        ws.slice(1).every((w) => isFormLabel(w) || !/^\p{Lu}/u.test(w) || LABEL_JOIN.test(w.toLowerCase())));
     if (label) for (const k of keys) out.push(k, ...partsOf(k));
   }
   return out;
