@@ -2088,6 +2088,8 @@ function checkUnapplied(p, out) {
     const own = (x) => x.annot === a.id;
     const drawnParts = [p.rects, p.shapes, p.strokes || [], p.images, p.runs].flatMap((l) => l.filter(own));
     if (drawnParts.length && drawnParts.every((x) => x.ocHidden)) continue;
+    // One that draws nothing is told by its raw /OC (see annotLayer).
+    if (!drawnParts.length && a.rawOcHidden) continue;
     const col = annotationColour(a);
     // The annotation's own /CA (and /ca for fills) applies to everything its
     // appearance paints: a 30% yellow Square is a see-through highlight box.
@@ -3431,6 +3433,48 @@ async function annotOpacity(p, rawIndex) {
   }
 }
 
+// A shape, stamp or text box that draws nothing (a stamp or text box with
+// no stored appearance, which pdf.js does not make one for) leaves no
+// marked content to tell its layer by, so its /OC is read from the raw
+// objects and tested against the layer settings: a layer group, or an OCMD
+// over groups with its /P policy (one with a /VE expression is left as
+// shown). An annotation written inline in /Annots is found there by its
+// subtype and /Rect. Sets a.rawOcHidden for one in a layer switched off.
+async function annotLayer(p, rawFile, ocConfig) {
+  if (!ocConfig || !p.ref) return;
+  const drew = new Set([p.rects, p.shapes, p.strokes || [], p.images, p.runs].flatMap((l) => l.map((x) => x.annot)));
+  const list = p.annotations.filter((a) => COVER_TYPES.has(a.subtype) && a.rect && !drew.has(a.id));
+  if (!list.length) return;
+  const objs = await rawFile.objs();
+  const annots = entry(objs, objDict(objs, p.ref.num), 'Annots');
+  const inline = Array.isArray(annots) ? annots.filter((x) => x instanceof Map) : [];
+  const same = (r, s) => Array.isArray(r) && r.length === 4 && normRect(r).every((v, i) => Math.abs(v - s[i]) < 0.01);
+  const ids = (v) => (Array.isArray(v) ? v : [v]).filter((x) => x?.ref != null).map((x) => `${x.ref}R`);
+  for (const a of list) {
+    const num = /^(\d+)R\d*$/.exec(a.id || '');
+    const rect = normRect(a.rect);
+    const d = num ? objDict(objs, +num[1]) : inline.find((x) => nameOf(x.get('Subtype')) === a.subtype && same(entry(objs, x, 'Rect'), rect));
+    if (!(d instanceof Map) || d.get('OC')?.ref == null) continue;
+    const oc = entry(objs, d, 'OC');
+    if (!(oc instanceof Map)) continue;
+    let info = { type: 'OCG', id: `${d.get('OC').ref}R` };
+    if (nameOf(oc.get('Type')) === 'OCMD') {
+      if (oc.has('VE')) continue;
+      // /OCGs is one group or an array of them, the array maybe by reference.
+      const g = oc.get('OCGs');
+      const arr = entry(objs, oc, 'OCGs');
+      const groups = ids(Array.isArray(arr) ? arr : g);
+      if (!groups.length) continue;
+      info = { type: 'OCMD', ids: groups, policy: nameOf(oc.get('P')), expression: null };
+    }
+    try {
+      if (!ocConfig.isVisible(info)) a.rawOcHidden = true;
+    } catch {
+      // shown
+    }
+  }
+}
+
 // The top level of the first dictionary in body, with nested dicts left out
 // (/MK, /BS and the like) and strings blanked, so a << or >> inside a
 // literal string (with its escapes and balanced parentheses) or a hex string
@@ -4684,6 +4728,30 @@ async function checkUnlistedFiles(raw, out) {
 const OUTSIDE_MAX = 200; // strings reported per document
 const OUTSIDE_SCAN = 5000; // strings looked at per document
 const OUTSIDE_LEN = 300; // characters kept per string
+// Sources reported only when they repeat a hidden word: a form field's
+// tooltip and name, and the scripts a document, page, field or link runs.
+// They are looked at within a budget of their own, so a form with
+// thousands of fields does not use up the OUTSIDE_SCAN strings that
+// bookmarks, links and the rest are read within.
+const LEAK_ONLY = new Set(['tooltip', 'fieldName', 'script', 'action']);
+// Words a form uses for its labels ("Name", "Date of birth", "Total
+// amount"): a tooltip, field name or script holds them because the form
+// asks for that, not because it repeats what the box hides, so they do not
+// count as a repeated hidden word for the sources above.
+const FORM_LABEL = /^(?:name|names|first|last|middle|full|given|family|surname|maiden|initial|initials|title|date|dob|birth|born|day|month|year|age|sex|gender|address|street|city|town|state|county|province|region|zip|zipcode|postcode|postal|code|country|nationality|phone|telephone|tel|mobile|cell|fax|email|mail|number|num|total|subtotal|amount|sum|price|cost|tax|fee|balance|signature|sign|signed|place|company|employer|occupation|job|position|department|account|reference|ref|field|text|value|enter|type|please|here|your|yes|vorname|nachname|geburtsdatum|geburtsort|datum|adresse|anschrift|strasse|straße|ort|plz|telefon|unterschrift|betrag|summe|nummer)$/u;
+// The string literals of a script ("..." or '...'): what a form tool
+// writes into one (a field value, a message). The code around them is
+// full of words a page may use for other things ("new Date()", "total").
+const scriptStrings = (code) => [...code.matchAll(/(["'])((?:\\.|(?!\1).)*?)\1/g)].map((m) => m[2]).join(' ');
+// The description of a link that only spells out the address it opens
+// ("https://www.example.org/" or "www.example.org" on a link to it).
+const sameAddress = (a, b) => {
+  const plain = (u) => clean(u).toLowerCase().replace(/^[a-z][\w+.-]*:\/\//, '').replace(/\/+$/, '');
+  return typeof a === 'string' && typeof b === 'string' && plain(a) !== '' && plain(a) === plain(b);
+};
+// A description that is an address itself: one word with a scheme
+// ("https://", "mailto:") or starting "www.".
+const LOOKS_LIKE_ADDRESS = /^(?:[a-z][\w+.-]*:\/\/|mailto:|www\.)\S*$/i;
 const OUTSIDE_SOURCES = {
   outline: {
     noun: 'bookmark title',
@@ -5147,7 +5215,7 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
     } catch {
       code = null;
     }
-    if (code && !add('action', l.page, code, l.rect, 'Link')) return;
+    if (code && !add('action', l.page, code, l.rect, 'Link')) break;
   }
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
   for (const { body } of objs.values()) {
@@ -5260,10 +5328,10 @@ const MADE_NAME = /^(?:_(?:Toc|Ref|Hlk|GoBack|bookmark)\w*|(?:page|section|subse
 
 // The part of a link address that can name someone: all of a mailto
 // address, and the path, query and fragment of a web address. Scheme and
-// host name ("https://example.com") are left out, since most links point at
-// a public site.
+// host name ("https://example.com", or "www.example.com" written without a
+// scheme) are left out, since most links point at a public site.
 const linkWords = (u) => {
-  const m = /^[a-z][\w+.-]*:\/\/[^/?#]*(.*)$/i.exec(u);
+  const m = /^(?:[a-z][\w+.-]*:\/\/|www\.)[^/?#]*(.*)$/i.exec(u);
   return m ? m[1] : u.replace(/^mailto:/i, '');
 };
 // Text folded for comparing: NFKC (ligatures, Kangxi radicals, Arabic
@@ -5425,6 +5493,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   let items = [];
   const seen = new Set();
   let looked = 0;
+  let lookedLeakOnly = 0; // strings of the LEAK_ONLY sources looked at
   // page is a number, null, or a function that finds it (only called for
   // the strings that are reported). Returns false once enough strings have
   // been looked at.
@@ -5432,20 +5501,25 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // coverSequences); its words that no page shows are taken for the
   // covered ones.
   const add = (source, page, value, rect = null, label = null, onBox = false, under = null) => {
-    if (looked >= OUTSIDE_SCAN) return false;
+    const leakOnly = LEAK_ONLY.has(source);
+    if ((leakOnly ? lookedLeakOnly : looked) >= OUTSIDE_SCAN) return false;
     const text = typeof value === 'string' ? clean(value) : '';
     if (!text) return true;
-    looked++;
     const lazy = typeof page === 'function';
     const key = `${source}\0${lazy ? '' : page}\0${text}`;
     if (seen.has(key) || (!lazy && reported.has(`${page}\0${text}`))) return true;
     seen.add(key);
+    if (leakOnly) lookedLeakOnly++;
+    else looked++;
     if (source === 'alt' && glyphText(fold(text))) return true;
     // A redaction mark's note is read without the words found under the
-    // mark, which Unapplied redactions reports already.
-    const keys = keysOf(source === 'uri' ? linkWords(text) : text).filter((k) => !under?.includes(k));
+    // mark, which Unapplied redactions reports already. A script is read by
+    // its string literals only.
+    const words = source === 'uri' ? linkWords(text) : source === 'script' || source === 'action' ? scriptStrings(text) : text;
+    const keys = keysOf(words).filter((k) => !under?.includes(k));
     if (!keys.length) return true;
-    const leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
+    let leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
+    if (leakOnly) leak = leak.filter((k) => !FORM_LABEL.test(k));
     let covers = false;
     if (onBox && !leak.length) {
       const words = [...new Set(keys.filter((k) => !COVER_LABEL.test(k) && !(source === 'redact' && REDACT_REASON.test(k)) && !isShown(k)))];
@@ -5464,7 +5538,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // A form field's tooltip mostly tells how to fill the field in ("Enter
     // the date of birth"), in words no page shows: only one that repeats a
     // hidden word is reported, and so is a field's name ("txtDOB"). So is a document script, or one a page,
-    // field or link runs, whose code is full of names no page shows.
+    // field or link runs, whose code is full of names no page shows; only
+    // its string literals are read. For these, a word a form uses as a
+    // label ("Name", "Date") does not count as repeating a hidden one.
     if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact' || source === 'tooltip' || source === 'fieldName' || source === 'script' || source === 'action')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
@@ -5542,11 +5618,15 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         const num = /^(\d+)R/.exec(a.id || '');
         if (!drawn && num && (a.annotationFlags || 0) & HIDDEN_ANNOT) widgets.push({ num: +num[1], page: p.n, vals: said, rect });
       } else if (a.subtype === 'Link') {
-        add('uri', p.n, a.unsafeUrl || a.url, rect);
+        const url = a.unsafeUrl || a.url;
+        add('uri', p.n, url, rect);
         // A link's description (/Contents), which PDF/UA asks for and
         // screen readers read out: a tool can fill it from the link's text
-        // before that text was redacted.
-        add('linkText', p.n, a.contentsObj?.str, rect);
+        // before that text was redacted. One that only repeats the address
+        // the link opens is skipped, and one that is an address itself is
+        // read as a link address (only the part after the site name).
+        const desc = a.contentsObj?.str;
+        if (typeof desc === 'string' && !sameAddress(desc, url)) add(LOOKS_LIKE_ADDRESS.test(clean(desc)) ? 'uri' : 'linkText', p.n, desc, rect);
         const num = /^(\d+)R/.exec(a.id || '');
         if (num) links.push({ num: +num[1], page: p.n, rect });
       } else if (a.subtype === 'Redact') {
@@ -5684,6 +5764,17 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   const left = items.length - kept.length;
   for (const it of kept) if (it.find) it.page = await it.find();
   const cut = (s) => (s.length > OUTSIDE_LEN ? `${s.slice(0, OUTSIDE_LEN - 1)}…` : s);
+  // A long text cut to the part around the first hidden word it repeats,
+  // so the excerpt shows the word (a script often names it far in).
+  const around = (s, words) => {
+    if (s.length <= OUTSIDE_LEN) return s;
+    const low = s.toLowerCase();
+    const at = Math.min(...words.map((w) => low.indexOf(w)).filter((i) => i >= 0));
+    if (!Number.isFinite(at) || at < OUTSIDE_LEN - 60) return cut(s);
+    const from = Math.max(0, Math.min(at - 100, s.length - (OUTSIDE_LEN - 2)));
+    const part = s.slice(from, from + OUTSIDE_LEN - 2);
+    return `…${part}${from + part.length < s.length ? '…' : ''}`;
+  };
   const cap = (s) => s[0].toUpperCase() + s.slice(1);
   const onPage = (n) => (n != null ? ` on page ${n}` : '');
 
@@ -5702,7 +5793,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         ? `This ${src.noun} belongs to the marked content that draws a black box over a line of text, and holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that no page shows, so it most likely spells out what the box covers. It is kept in ${src.where}, so the box does not hide it.`
         : `This ${src.noun} holds ${it.leak.length === 1 ? 'a word' : 'words'} (${words}) that blackbar found hidden under a box or redaction mark. It is kept outside the page content, in ${src.where}, so the box does not hide it.`,
       fix: src.fix,
-      recovered: it.label ? `${it.label}: ${cut(it.text)}` : cut(it.text),
+      recovered: it.label ? `${it.label}: ${around(it.text, it.leak)}` : around(it.text, it.leak),
     });
   }
   const warns = kept.filter((x) => !x.leak.length);
@@ -6379,6 +6470,15 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       ocConfig = null;
     }
 
+    // The file's text and its objects read straight from the bytes, shared
+    // by the checks that need them and read at most once.
+    let srcText, objsRead;
+    const rawFile = {
+      src: () => (srcText ??= latin1(input)),
+      objs: () => (objsRead ??= rawObjects(rawFile.src(), input)),
+      bytes: input,
+    };
+
     const pages = [];
     // Text per page of the current version (its words joined by spaces),
     // only needed (and only read) when the file has earlier versions to
@@ -6436,6 +6536,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       const p = pages[k];
       if (p.glyphs.some((g) => !g.space && g.box[0] >= p.view[2])) p.shownWhole = await shownWhole(await rawIndex(), p).catch(() => null);
       await annotOpacity(p, rawIndex).catch(() => null);
+      await annotLayer(p, rawFile, ocConfig).catch(() => null);
       const under = checkUnderBox(p, by['under-box']);
       checkScan(p, by['under-box'], under);
       checkAnnotText(p, by['under-box']);
@@ -6488,14 +6589,6 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     const props = [];
     const info = await checkMetadata(doc, by.metadata, props);
     await checkAttachments(doc, pages, by.attachments);
-    // The file's text and its objects read straight from the bytes, shared
-    // by the checks that need them and read at most once.
-    let srcText, objsRead;
-    const rawFile = {
-      src: () => (srcText ??= latin1(input)),
-      objs: () => (objsRead ??= rawObjects(rawFile.src(), input)),
-      bytes: input,
-    };
     await checkOutside(doc, pages, input, by, by.outside, rawFile, props);
     await checkUnlistedFiles(rawFile, by.attachments).catch(() => null);
     const imageCtx = { doc, pages, raw: rawFile, ocConfig, current: new Map(), skipped: new Set(), pairs: 0, pixels: 0, t0: Date.now() };
