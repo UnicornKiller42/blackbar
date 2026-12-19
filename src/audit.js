@@ -4674,10 +4674,10 @@ async function checkUnlistedFiles(raw, out) {
 // ---------------------------------------------------------------- check: text outside the page
 //
 // Strings a PDF keeps outside its page content: bookmark titles, comments,
-// form field values, tag text (/Alt, /ActualText, /E), link addresses, page
-// labels and named destinations. Each one is compared with the words the
-// pages show. A string whose words all appear on the pages adds nothing and
-// is skipped. One that shares a word with text found hidden under a box or
+// form field values, tag text (/Alt, /ActualText, /E), link addresses and
+// descriptions, page labels and named destinations. Each one is compared
+// with the words the pages show. A string whose words all appear on the
+// pages adds nothing and is skipped. One that shares a word with text found hidden under a box or
 // redaction mark (and shown nowhere else) is a leak; the rest are warnings,
 // grouped into one finding per kind of source.
 
@@ -4700,6 +4700,11 @@ const OUTSIDE_SOURCES = {
     where: "the form's data, which any PDF reader can show or export",
     fix: 'Clear the form field, or flatten the form after checking what it shows, then save as a new file.',
   },
+  tooltip: {
+    noun: 'form field tooltip',
+    where: "a form field's tooltip (its /TU), which readers show when you point at the field and screen readers read aloud as its name",
+    fix: "Edit or clear the field's tooltip (in Acrobat: the field's Properties > General), or flatten the form, then save as a new file.",
+  },
   appearance: {
     noun: 'form field appearance',
     where: "a form field's stored appearance, which a reader may show or print",
@@ -4720,6 +4725,11 @@ const OUTSIDE_SOURCES = {
     noun: 'link address',
     where: 'a link or bookmark, which any PDF reader shows when you point at it',
     fix: 'Edit or remove the link, then save as a new file.',
+  },
+  linkText: {
+    noun: 'link description',
+    where: "a link's description (its /Contents), which screen readers read aloud and some readers show when you point at the link",
+    fix: "Edit or clear the link's description, or remove the link, then save as a new file.",
   },
   label: {
     noun: 'page label',
@@ -5375,7 +5385,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // one that repeats a hidden word is reported.
     // A redaction mark's note with no other words than the reason
     // ("Redacted per FOIA") is reported only when it repeats a hidden word.
-    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact')) return true;
+    // A form field's tooltip mostly tells how to fill the field in ("Enter
+    // the date of birth"), in words no page shows: only one that repeats a
+    // hidden word is reported.
+    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact' || source === 'tooltip')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
@@ -5417,6 +5430,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       const rect = a.rect ? round2(normRect(a.rect)) : null;
       if (a.subtype === 'Widget') {
         widgetIds.add(a.id);
+        // The field's tooltip (/TU), which readers show when you point at
+        // the field and screen readers read as its name: a tool that turns
+        // a page into a form can fill it from the label or value next to it.
+        add('tooltip', p.n, a.alternativeText, rect);
         if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') continue;
         const vals = [a.fieldValue, a.defaultFieldValue].map((v) => (Array.isArray(v) ? v.join(' ') : v));
         for (const v of vals) add('field', p.n, v, rect);
@@ -5427,6 +5444,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         if (!drawn && num && (a.annotationFlags || 0) & HIDDEN_ANNOT) widgets.push({ num: +num[1], page: p.n, vals: said, rect });
       } else if (a.subtype === 'Link') {
         add('uri', p.n, a.unsafeUrl || a.url, rect);
+        // A link's description (/Contents), which PDF/UA asks for and
+        // screen readers read out: a tool can fill it from the link's text
+        // before that text was redacted.
+        add('linkText', p.n, a.contentsObj?.str, rect);
       } else if (a.subtype === 'Redact') {
         // Some tools copy the marked text into the mark's note (/Contents),
         // and a tool that applies a mark and keeps it (PDFKit) keeps the
