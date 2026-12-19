@@ -5393,7 +5393,7 @@ const richWords = (s) =>
     .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|nbsp));/gi, (m, d, h, n) =>
       n ? ENTITIES[n.toLowerCase()] : String.fromCodePoint(Math.min(parseInt(d ?? h, d ? 10 : 16), 0x10ffff)),
     );
-async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, fieldWords) {
+async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, fieldWords, scripts = scriptCache()) {
   const cat = rootCatalog(src, objs);
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
   const stream = async (num) => {
@@ -5420,6 +5420,11 @@ async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, field
   // it is being walked.
   const lists = new Map();
   let left = FIELD_MAX;
+  // The code of each script stream, decoded once (see actionCode), and the
+  // codes already given to add() by page: many fields can run one shared
+  // script, which was inflated, decoded and cleaned again for each.
+  const scriptsAdded = new Map();
+  const scriptStreams = new Map(); // page -> object numbers of script streams read
   const walk = async (ref, ft, depth) => {
     const num = ref?.ref;
     if (num != null && seen.has(num)) return seen.get(num) ?? 0;
@@ -5457,7 +5462,21 @@ async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, field
       add('fieldName', page, fieldWords(await own('T')));
       const aa = entry(objs, d, 'AA');
       const acts = [['Action', d.get('A')], ...(aa instanceof Map ? [...aa].map(([k, v]) => [FIELD_ACTIONS[k] ?? k, v]) : [])];
-      for (const [label, act] of acts) for (const code of await actionCode(objs, act, stream)) add('action', page, code, null, label);
+      // A script stream already read on this page is skipped by its
+      // object number, before it is decoded: once the cache is full, it
+      // would otherwise be inflated again for every action naming it.
+      const nums = scriptStreams.get(page) ?? scriptStreams.set(page, new Set()).get(page);
+      const skip = (n) => nums.has(n) || (nums.add(n), false);
+      for (const [label, act] of acts) {
+        for (const code of await actionCode(objs, act, stream, false, scripts, skip)) {
+          // The same code on the same page was looked at already (add()
+          // would skip it, but only after cleaning all of it again).
+          const done = scriptsAdded.get(page) ?? scriptsAdded.set(page, new Set()).get(page);
+          if (done.has(code)) continue;
+          done.add(code);
+          add('action', page, code, null, label);
+        }
+      }
     }
     const rich = type === 'Tx' ? await own('RV') : null;
     if (rich) {
@@ -5492,13 +5511,32 @@ async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, field
 }
 
 const ACTION_MAX = 64; // actions read in one /Next chain
+const SCRIPT_CACHE_CHARS = 1 << 24; // decoded script code kept per audit
+
+// Script stream object number -> its decoded code, for one audit. Holds at
+// most SCRIPT_CACHE_CHARS characters; streams past that are decoded each
+// time they are read, as before.
+function scriptCache() {
+  const codes = new Map();
+  let size = 0;
+  return {
+    get: (num) => codes.get(num),
+    set: (num, code) => {
+      if (size + code.length > SCRIPT_CACHE_CHARS) return;
+      size += code.length;
+      codes.set(num, code);
+    },
+  };
+}
 
 // The JavaScript an action runs, and the actions its /Next names after it
 // (one, or an array, written inline or by reference), read from the raw
 // objects: code written as a string or a stream (read with stream()). Up
 // to ACTION_MAX actions, each once. afterFirst: leave out the code of the
-// first action, which pdf.js gives already (the /OpenAction's).
-async function actionCode(objs, act, stream, afterFirst = false) {
+// first action, which pdf.js gives already (the /OpenAction's). cache: a
+// scriptCache() that keeps the code of each stream once decoded. skip:
+// called with a script stream's object number; true leaves it out unread.
+async function actionCode(objs, act, stream, afterFirst = false, cache = null, skip = null) {
   const out = [];
   const todo = [act];
   const seen = new Set();
@@ -5512,8 +5550,15 @@ async function actionCode(objs, act, stream, afterFirst = false) {
     if (!(a instanceof Map)) continue;
     if (nameOf(a.get('S')) === 'JavaScript' && !(afterFirst && i === 0)) {
       const js = deref(objs, a.get('JS'));
-      const raw = js?.str ?? (js?.num != null ? await stream(js.num) : null);
-      if (raw != null) out.push(decodeTextString(raw));
+      if (js?.str == null && js?.num != null && skip?.(js.num)) {
+        // left out
+      } else if (js?.str == null && js?.num != null && cache?.get(js.num) != null) {
+        out.push(cache.get(js.num));
+      } else {
+        const raw = js?.str ?? (js?.num != null ? await stream(js.num) : null);
+        if (raw != null) out.push(decodeTextString(raw));
+        if (raw != null && js?.str == null) cache?.set(js.num, out[out.length - 1]);
+      }
     }
     let next = a.get('Next');
     if (next?.ref != null) {
@@ -5525,7 +5570,7 @@ async function actionCode(objs, act, stream, afterFirst = false) {
   return out;
 }
 
-async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
+async function rawText(src, bytes, pages, widgets, add, objs, links = [], scripts = scriptCache()) {
   const stream = async (num) => {
     const o = objs.get(num);
     if (o?.stream == null) return null;
@@ -5589,11 +5634,16 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
   }
   // A link's JavaScript actions (/A with /S /JavaScript, and the actions
   // its /Next names after it), which pdf.js does not give: the code is a
-  // string or a stream.
+  // string or a stream. A script stream already read on the link's page is
+  // skipped by its object number (its code was given to add() for that
+  // page already), and each stream is decoded once (see rawFields).
+  const linkStreams = new Map(); // page -> object numbers of script streams read
   links: for (const l of links) {
     let codes = [];
+    const nums = linkStreams.get(l.page) ?? linkStreams.set(l.page, new Set()).get(l.page);
+    const skip = (n) => nums.has(n) || (nums.add(n), false);
     try {
-      codes = await actionCode(objs, objDict(objs, l.num)?.get?.('A'), stream);
+      codes = await actionCode(objs, objDict(objs, l.num)?.get?.('A'), stream, false, scripts, skip);
     } catch {
       codes = [];
     }
@@ -5603,7 +5653,9 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
   // pdf.js gives only the first (with its NUL characters taken out, so the
   // raw code would not match it and would be reported twice).
   try {
-    for (const code of await actionCode(objs, rootCatalog(src, objs)?.get('OpenAction'), stream, true)) add('script', null, code, null, 'OpenAction');
+    const nums = new Set();
+    const skip = (n) => nums.has(n) || (nums.add(n), false);
+    for (const code of await actionCode(objs, rootCatalog(src, objs)?.get('OpenAction'), stream, true, scripts, skip)) add('script', null, code, null, 'OpenAction');
   } catch {
     // no open action
   }
@@ -6133,8 +6185,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // in an encrypted file, whose strings are stored encrypted.
   const src = raw.src();
   if (!encrypted(src)) {
-    await (async () => rawText(src, input, pages, widgets, add, await raw.objs(), links))().catch(() => null);
-    await (async () => rawFields(src, input, await raw.objs(), pages, fieldsRead, widgetPages, add, fieldWords))().catch(() => null);
+    const scripts = scriptCache(); // decoded script streams, shared by links, the open action and fields
+    await (async () => rawText(src, input, pages, widgets, add, await raw.objs(), links, scripts))().catch(() => null);
+    await (async () => rawFields(src, input, await raw.objs(), pages, fieldsRead, widgetPages, add, fieldWords, scripts))().catch(() => null);
   }
 
   // A heading drawn as a picture or as outlines has no text on the page,
