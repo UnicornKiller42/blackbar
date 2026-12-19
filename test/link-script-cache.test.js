@@ -48,10 +48,15 @@ test("a 300 KB script named by 63 actions in the open action's /Next is read onc
     assert.equal(leaks(r, DOCUMENT).length, 1, `${nexts} actions`);
     return performance.now() - t0;
   };
+  // The first audit in a process also loads and compiles pdf.js and the
+  // checker, so it is left out of the reference run.
+  await timed(1);
   const one = await timed(1);
   const many = await timed(63);
-  // About 2.6 s more for 63 actions than for one before, about none now.
-  assert.ok(many - one < 400, `1 action: ${one.toFixed(0)} ms, 63 actions: ${many.toFixed(0)} ms`);
+  // Before, 63 actions took about 3.3 s against about 0.1 s for one (some
+  // 40 times as long); now they take about as long as one. The limit grows
+  // with the reference run, so a busy machine slows both alike.
+  assert.ok(many < 3 * one + 100, `1 action: ${one.toFixed(0)} ms, 63 actions: ${many.toFixed(0)} ms`);
 });
 
 test("a shared script's leak is reported once for its links and once for the open action", async () => {

@@ -42,9 +42,12 @@ function cacheFilled(fillChars, fields, actions, kb) {
 test('a shared script is read once per page even when the script cache is full', async () => {
   // A blank script of nearly 16M characters fills the cache, so the shared
   // one no longer fits; it was then inflated and decoded again for each of
-  // the 1000 actions that name it (about 4 s more than for one action).
+  // the 1000 actions that name it. With a 600 KB script that took about 10 s
+  // more than for one action; now it takes about 0.3 s more. Decoding the
+  // blank script makes each audit take over 2 s, so the limit also grows
+  // with the reference run when a busy machine slows both.
   const timed = async (fields, actions) => {
-    const bytes = cacheFilled((1 << 24) - 50_000, fields, actions, 200);
+    const bytes = cacheFilled((1 << 24) - 50_000, fields, actions, 600);
     const t0 = performance.now();
     const r = await audit(bytes, { pdfjs });
     assert.equal(actionLeaks(r).length, 1, `${fields} x ${actions}`);
@@ -52,5 +55,5 @@ test('a shared script is read once per page even when the script cache is full',
   };
   const one = await timed(1, 1);
   const many = await timed(40, 25);
-  assert.ok(many - one < 1500, `1 action: ${one.toFixed(0)} ms, 1000 actions: ${many.toFixed(0)} ms`);
+  assert.ok(many - one < Math.max(1500, 0.6 * one), `1 action: ${one.toFixed(0)} ms, 1000 actions: ${many.toFixed(0)} ms`);
 });
