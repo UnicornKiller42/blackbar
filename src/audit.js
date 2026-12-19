@@ -4890,7 +4890,8 @@ function scriptCode(code, braceRegex = true) {
     const c = code[i];
     if (c === '"' || c === "'" || c === '`') {
       let j = i + 1;
-      while (j < n && code[j] !== c && (c === '`' || (code[j] !== '\n' && code[j] !== '\r'))) j += code[j] === '\\' ? 2 : 1;
+      // A backslash skips the character after it, both of a \r\n line break.
+      while (j < n && code[j] !== c && (c === '`' || (code[j] !== '\n' && code[j] !== '\r'))) j += code[j] !== '\\' ? 1 : code[j + 1] === '\r' && code[j + 2] === '\n' ? 3 : 2;
       if (j < n && code[j] === c) out += code.slice(i, j + 1);
       else {
         const body = code.slice(i, Math.min(j, n));
@@ -4942,8 +4943,28 @@ const FIELD_LOOKUP = /\b(getField(?:Object)?)\s*\(\s*(?:"(?:\\.|[^"\\\n])*"|'(?:
 // A slash after } may start a regular expression (a statement after a
 // block) or divide (an object or function before it): where the code has
 // one, the strings read both ways are kept, so neither reading hides one.
-const literals = (code) =>
-  [...code.replace(FIELD_LOOKUP, '$1()').matchAll(/"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\])*)`/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+// A literal is read as written and with its escapes read ("\x41rbor",
+// "\u0041rbor", "\101rbor"), and literals joined with + ("Qu" + "inn") are
+// read joined too. A backslash at the end of a line continues the string.
+const LITERAL = /"((?:\\[^]|[^"\\])*)"|'((?:\\[^]|[^'\\])*)'|`((?:\\[^]|[^`\\])*)`/g;
+const LITERAL_RUN = new RegExp(`(?:${LITERAL.source})(?:\\s*\\+\\s*(?:${LITERAL.source}))*`, 'g');
+const JS_ESCAPES = { n: '\n', r: '\n', t: '\t', b: ' ', f: ' ', v: ' ' };
+const unescapeJs = (s) =>
+  s.replace(/\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|([0-3][0-7]{0,2}|[4-7][0-7]?)|(\r\n|[\n\r\u2028\u2029])|([^]))/g, (m, x, ub, u, oct, nl, c) => {
+    if (x != null || ub != null || u != null) return String.fromCodePoint(Math.min(parseInt(x ?? ub ?? u, 16), 0x10ffff));
+    if (oct != null) return String.fromCharCode(parseInt(oct, 8));
+    return nl != null ? '' : JS_ESCAPES[c] ?? c;
+  });
+const literals = (code) => {
+  const out = [];
+  for (const [run] of code.replace(FIELD_LOOKUP, '$1()').matchAll(LITERAL_RUN)) {
+    const parts = [...run.matchAll(LITERAL)].map((m) => m[1] ?? m[2] ?? m[3]);
+    const read = parts.map(unescapeJs);
+    parts.forEach((p, i) => out.push(p === read[i] ? p : `${p} ${read[i]}`));
+    if (parts.length > 1) out.push(read.join(''));
+  }
+  return out;
+};
 const scriptStrings = (code) => {
   const out = literals(scriptCode(code));
   if (/\}\s*\//.test(code)) {
@@ -5334,59 +5355,174 @@ function rootCatalog(src, objs) {
   return last ? objDict(objs, last.num, FIELD_MAX) : null;
 }
 
-// Text and choice fields with no widget on any page, read from the raw
-// file: a field written with no /Subtype and no /Kids (a value with
-// nowhere to show) pdf.js leaves out of getFieldObjects. The field tree
-// under /AcroForm /Fields is walked from the catalog the file opens with
-// (see rootCatalog), then from every other catalog in the file: an earlier
-// revision's form is still in the file after a save that dropped it. A
-// field is skipped when it or a widget under it is
-// on a page, or when read already (fieldsRead: object numbers). Its value
-// (/V) and default value (/DV) go to add() as field values. /Fields and
-// /Kids are read up to FIELD_MAX entries.
-function rawFields(src, objs, pages, fieldsRead, add) {
+// Form fields read from the raw file, for what pdf.js leaves out. The
+// field tree under /AcroForm /Fields is walked from the catalog the file
+// opens with (see rootCatalog), then from every other catalog in the file:
+// an earlier revision's form is still in the file after a save that
+// dropped it.
+// - Text and choice fields with no widget on any page: a field written
+//   with no /Subtype and no /Kids (a value with nowhere to show) pdf.js
+//   leaves out of getFieldObjects. Such a field is skipped when it or a
+//   widget under it was read already (fieldsRead: object numbers). Its
+//   value (/V) and default value (/DV) go to add() as field values.
+// - A field's rich-text value (/RV), which pdf.js does not read, with its
+//   XHTML tags left out, unless it says what /V says.
+// - The name (/T) and scripts (/A, /AA, and the actions their /Next names)
+//   of a field with no widget on a page (onPage: widget object number ->
+//   page), which pdf.js gives only for widgets on a page.
+// - The tooltip (/TU) of a field that is not itself a widget on a page:
+//   pdf.js reads it from the widget only, not from the parent field that
+//   holds it when a field has widgets of its own.
+// /Fields and /Kids are read up to FIELD_MAX entries, and an array several
+// fields or catalogs share by reference (or a form several catalogs share)
+// is read once, so a hostile file cannot make the walk quadratic.
+const READ_VALUE = 1; // the field's value was read (pdf.js or here)
+const READ_PAGE = 2; // a widget of the field is on a page
+const FIELD_ACTIONS = { K: 'Keystroke', F: 'Format', V: 'Validate', C: 'Calculate', E: 'MouseEnter', X: 'MouseExit', D: 'MouseDown', U: 'MouseUp', Fo: 'Focus', Bl: 'Blur', PO: 'PageOpen', PC: 'PageClose', PV: 'PageVisible', PI: 'PageInvisible' };
+// The words of a rich-text value (XHTML), its tags dropped and its
+// character references read. A tag that breaks a line (<p>, <br>, <li>...)
+// or a declaration stands for a space; any other (<span>, <b>) for
+// nothing, since it can start or end inside a word (<b>Q</b>uinn). A tag
+// is matched up to the next < or >, so a value full of unclosed < takes
+// linear time.
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const richWords = (s) =>
+  s
+    .replace(/<(?:[?!]|\/?(?:p|br|div|body|html|li|ul|ol|table|tr|td|th|h[1-6]|hr|blockquote|pre)(?![\w:.-]))[^<>]*>/gi, ' ')
+    .replace(/<[^<>]*>/g, '')
+    .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|nbsp));/gi, (m, d, h, n) =>
+      n ? ENTITIES[n.toLowerCase()] : String.fromCodePoint(Math.min(parseInt(d ?? h, d ? 10 : 16), 0x10ffff)),
+    );
+async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, fieldWords) {
   const cat = rootCatalog(src, objs);
-  const form = entry(objs, cat, 'AcroForm', FIELD_MAX);
-  const top = entry(objs, form, 'Fields', FIELD_MAX);
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
-  const strings = (v) => (v?.str != null ? [v.str] : Array.isArray(v) ? v.filter((x) => x?.str != null).map((x) => x.str) : []);
-  // Object number -> whether it is shown; undefined while it is being
-  // walked, so a field that is its own ancestor (a /Kids cycle) does not
-  // count as shown.
-  const seen = new Map();
-  let left = FIELD_MAX;
-  // Returns true when the field or a widget under it is on a page (or was
-  // read already), so its parents are skipped too.
-  const walk = (ref, ft, depth) => {
-    const num = ref?.ref;
-    if (num != null && seen.has(num)) return seen.get(num) ?? false;
-    if (num == null || depth > FIELD_DEPTH || left-- <= 0) return true;
-    seen.set(num, undefined);
-    const shown = walkField(num, ft, depth);
-    seen.set(num, shown);
-    return shown;
+  const stream = async (num) => {
+    const o = objs.get(num);
+    if (o?.stream == null) return null;
+    const s = await readStream(src, bytes, o.stream, num).catch(() => null);
+    return s ? latin1(s.data) : null;
   };
-  const walkField = (num, ft, depth) => {
-    const d = objDict(objs, num, FIELD_MAX);
-    if (!(d instanceof Map)) return true;
-    const type = nameOf(entry(objs, d, 'FT')) ?? ft;
-    const kids = entry(objs, d, 'Kids', FIELD_MAX);
-    let shown = fieldsRead.has(num);
-    if (Array.isArray(kids)) for (const k of kids) if (walk(k, type, depth + 1)) shown = true;
-    if (shown || (type !== 'Tx' && type !== 'Ch')) return shown;
-    const page = pageOf.get(d.get('P')?.ref) ?? null;
-    for (const key of ['V', 'DV']) {
-      const vals = strings(entry(objs, d, key)).map(decodeTextString);
-      if (vals.length && !add('field', page, vals.join(' '))) return true;
+  // A text string, or a text stream (a /V or /RV may be one), as Unicode.
+  const textOf = async (v) => {
+    if (v?.str != null) return decodeTextString(v.str);
+    if (v instanceof Map && v.num != null) {
+      const s = await stream(v.num);
+      return s != null ? decodeTextString(s) : null;
     }
-    return false;
+    return null;
   };
-  if (Array.isArray(top)) for (const f of top) walk(f, null, 0);
+  const strings = (v) => (v?.str != null ? [v.str] : Array.isArray(v) ? v.filter((x) => x?.str != null).map((x) => x.str) : []);
+  // Object number -> what was read of it (READ_VALUE | READ_PAGE);
+  // undefined while it is being walked, so a field that is its own
+  // ancestor (a /Kids cycle) does not count as read.
+  const seen = new Map();
+  // An array by reference -> what was read of its fields; undefined while
+  // it is being walked.
+  const lists = new Map();
+  let left = FIELD_MAX;
+  const walk = async (ref, ft, depth) => {
+    const num = ref?.ref;
+    if (num != null && seen.has(num)) return seen.get(num) ?? 0;
+    if (num == null || depth > FIELD_DEPTH || left-- <= 0) return READ_VALUE | READ_PAGE;
+    seen.set(num, undefined);
+    const got = await walkField(num, ft, depth);
+    seen.set(num, got);
+    return got;
+  };
+  // The fields of a /Fields or /Kids array, written inline or by reference.
+  const walkList = async (v, ft, depth) => {
+    if (v?.ref != null) {
+      if (lists.has(v.ref)) return lists.get(v.ref) ?? 0;
+      lists.set(v.ref, undefined);
+    }
+    const arr = deref(objs, v, 0, FIELD_MAX);
+    let got = 0;
+    if (Array.isArray(arr)) for (const k of arr) got |= await walk(k, ft, depth);
+    if (v?.ref != null) lists.set(v.ref, got);
+    return got;
+  };
+  const walkField = async (num, ft, depth) => {
+    const d = objDict(objs, num, FIELD_MAX);
+    if (!(d instanceof Map)) return READ_VALUE | READ_PAGE;
+    const type = nameOf(entry(objs, d, 'FT')) ?? ft;
+    let got = (fieldsRead.has(num) ? READ_VALUE : 0) | (onPage.has(num) ? READ_VALUE | READ_PAGE : 0);
+    got |= await walkList(d.get('Kids'), type, depth + 1);
+    const page = pageOf.get(d.get('P')?.ref) ?? onPage.get(num) ?? null;
+    const own = async (key) => {
+      const t = await textOf(entry(objs, d, key));
+      return t != null && clean(t) ? t : null;
+    };
+    if (!onPage.has(num)) add('tooltip', page, await own('TU'));
+    if (!(got & READ_PAGE)) {
+      add('fieldName', page, fieldWords(await own('T')));
+      const aa = entry(objs, d, 'AA');
+      const acts = [['Action', d.get('A')], ...(aa instanceof Map ? [...aa].map(([k, v]) => [FIELD_ACTIONS[k] ?? k, v]) : [])];
+      for (const [label, act] of acts) for (const code of await actionCode(objs, act, stream)) add('action', page, code, null, label);
+    }
+    const rich = type === 'Tx' ? await own('RV') : null;
+    if (rich) {
+      const words = richWords(rich);
+      const value = await textOf(entry(objs, d, 'V'));
+      if (clean(words) !== clean(value ?? '')) add('field', page, words);
+    }
+    if (got & READ_VALUE || (type !== 'Tx' && type !== 'Ch')) return got;
+    for (const key of ['V', 'DV']) {
+      const v = entry(objs, d, key);
+      const vals = v instanceof Map ? [await textOf(v)].filter((x) => x != null) : strings(v).map(decodeTextString);
+      if (vals.length && !add('field', page, vals.join(' '))) return READ_VALUE | READ_PAGE;
+    }
+    return got;
+  };
+  // Each form, and each /Fields array, by reference is walked once.
+  const forms = new Set();
+  const walkForm = async (c) => {
+    if (!(c instanceof Map)) return;
+    const ref = c.get('AcroForm')?.ref;
+    if (ref != null) {
+      if (forms.has(ref)) return;
+      forms.add(ref);
+    }
+    const form = entry(objs, c, 'AcroForm', FIELD_MAX);
+    if (form instanceof Map) await walkList(form.get('Fields'), null, 0);
+  };
+  await walkForm(cat);
   for (const [num, o] of objs) {
-    if (!/\/Type\s*\/Catalog(?![\w#.+-])/.test(o.body)) continue;
-    const old = entry(objs, entry(objs, objDict(objs, num, FIELD_MAX), 'AcroForm', FIELD_MAX), 'Fields', FIELD_MAX) ?? [];
-    if (Array.isArray(old)) for (const f of old) walk(f, null, 0);
+    if (/\/Type\s*\/Catalog(?![\w#.+-])/.test(o.body)) await walkForm(objDict(objs, num, FIELD_MAX));
   }
+}
+
+const ACTION_MAX = 64; // actions read in one /Next chain
+
+// The JavaScript an action runs, and the actions its /Next names after it
+// (one, or an array, written inline or by reference), read from the raw
+// objects: code written as a string or a stream (read with stream()). Up
+// to ACTION_MAX actions, each once. afterFirst: leave out the code of the
+// first action, which pdf.js gives already (the /OpenAction's).
+async function actionCode(objs, act, stream, afterFirst = false) {
+  const out = [];
+  const todo = [act];
+  const seen = new Set();
+  for (let i = 0; i < todo.length && i < ACTION_MAX; i++) {
+    let a = todo[i];
+    if (a?.ref != null) {
+      if (seen.has(a.ref)) continue;
+      seen.add(a.ref);
+      a = deref(objs, a);
+    }
+    if (!(a instanceof Map)) continue;
+    if (nameOf(a.get('S')) === 'JavaScript' && !(afterFirst && i === 0)) {
+      const js = deref(objs, a.get('JS'));
+      const raw = js?.str ?? (js?.num != null ? await stream(js.num) : null);
+      if (raw != null) out.push(decodeTextString(raw));
+    }
+    let next = a.get('Next');
+    if (next?.ref != null) {
+      const arr = deref(objs, next);
+      if (Array.isArray(arr)) next = arr;
+    }
+    for (const x of Array.isArray(next) ? next : next ? [next] : []) if (todo.length < ACTION_MAX) todo.push(x);
+  }
+  return out;
 }
 
 async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
@@ -5451,20 +5587,25 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
     const drawn = clean(shownStrings(data).join(' '));
     if (drawn && !w.vals.includes(drawn) && !(w.source && repeats(drawn, w.vals))) add(w.source ?? 'appearance', w.page, drawn, w.rect);
   }
-  // A link's JavaScript action (/A with /S /JavaScript), which pdf.js does
-  // not give: the code is a string or a stream.
-  for (const l of links) {
-    let code = null;
+  // A link's JavaScript actions (/A with /S /JavaScript, and the actions
+  // its /Next names after it), which pdf.js does not give: the code is a
+  // string or a stream.
+  links: for (const l of links) {
+    let codes = [];
     try {
-      const act = entry(objs, objDict(objs, l.num), 'A');
-      if (!(act instanceof Map) || nameOf(act.get('S')) !== 'JavaScript') continue;
-      const js = entry(objs, act, 'JS');
-      const raw = js?.str ?? (js?.num != null ? await stream(js.num) : null);
-      if (raw != null) code = decodeTextString(raw);
+      codes = await actionCode(objs, objDict(objs, l.num)?.get?.('A'), stream);
     } catch {
-      code = null;
+      codes = [];
     }
-    if (code && !add('action', l.page, code, l.rect, 'Link')) break;
+    for (const code of codes) if (code && !add('action', l.page, code, l.rect, 'Link')) break links;
+  }
+  // The actions the file's /OpenAction names after its own with /Next:
+  // pdf.js gives only the first (with its NUL characters taken out, so the
+  // raw code would not match it and would be reported twice).
+  try {
+    for (const code of await actionCode(objs, rootCatalog(src, objs)?.get('OpenAction'), stream, true)) add('script', null, code, null, 'OpenAction');
+  } catch {
+    // no open action
   }
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
   for (const { body } of objs.values()) {
@@ -5825,6 +5966,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // A redaction mark's note is read here; what lies under the mark is left
   // to Unapplied redactions.
   const widgetIds = new Set();
+  const widgetPages = new Map(); // object number of each widget on a page -> its page
   const widgets = []; // hidden fields and comments, whose appearance is read from the raw file
   const links = []; // links, whose script (/A with /S /JavaScript) is read from the raw file
   // A script's name and code from what pdf.js gives: a Map or an object of
@@ -5859,6 +6001,8 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       const rect = a.rect ? round2(normRect(a.rect)) : null;
       if (a.subtype === 'Widget') {
         widgetIds.add(a.id);
+        const wn = /^(\d+)R/.exec(a.id || '');
+        if (wn && !widgetPages.has(+wn[1])) widgetPages.set(+wn[1], p.n);
         // The field's tooltip (/TU), which readers show when you point at
         // the field and screen readers read as its name: a tool that turns
         // a page into a form can fill it from the label or value next to it.
@@ -5990,7 +6134,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   const src = raw.src();
   if (!encrypted(src)) {
     await (async () => rawText(src, input, pages, widgets, add, await raw.objs(), links))().catch(() => null);
-    await (async () => rawFields(src, await raw.objs(), pages, fieldsRead, add))().catch(() => null);
+    await (async () => rawFields(src, input, await raw.objs(), pages, fieldsRead, widgetPages, add, fieldWords))().catch(() => null);
   }
 
   // A heading drawn as a picture or as outlines has no text on the page,
