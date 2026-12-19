@@ -1331,9 +1331,10 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
               smask: g.smask,
               ctm: g.ctm,
               // A stencil mask paints the current fill colour: kept in the
-              // same shape as a rect, so paintsColour can judge it.
+              // same shape as a rect, so paintsColour can judge it, and so a
+              // mask that paints every pixel can stand in for a filled box.
               paint: op.startsWith('paintImageMask')
-                ? { rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, pattern: g.pattern && !g.smask }
+                ? { rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, pattern: g.pattern && !g.smask, blend: g.blend, clip: g.clip }
                 : null,
             });
           }

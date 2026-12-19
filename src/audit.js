@@ -879,6 +879,26 @@ function slimPage(p) {
 
 const ANNOT_WIDGET = 20; // pdf.js AnnotationType.WIDGET
 
+// A placement that keeps the image upright or turned a quarter turn, so its
+// bounding box is the area it paints.
+const level = (m) => Array.isArray(m) && ((Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6) || (Math.abs(m[0]) < 1e-6 && Math.abs(m[3]) < 1e-6));
+
+// Whether a stencil mask's bits (pdf.js hands them over with 0 for a pixel
+// that paints, /Decode already applied, rows padded to whole bytes) paint
+// every pixel.
+function solidMask(bits, width, height) {
+  if (!bits || !(width > 0) || !(height > 0)) return false;
+  const row = (width + 7) >> 3;
+  if (bits.length < row * height) return false;
+  const tail = width & 7 ? 0xff << (8 - (width & 7)) & 0xff : 0xff;
+  for (let y = 0; y < height; y++) {
+    const o = y * row;
+    for (let x = 0; x < row - 1; x++) if (bits[o + x] !== 0) return false;
+    if (bits[o + row - 1] & tail) return false;
+  }
+  return true;
+}
+
 async function readPage(pdfjs, page, n, ocConfig, docBands) {
   const [x0, y0, x1, y1] = page.view;
   const opList = await page.getOperatorList({
@@ -915,13 +935,27 @@ async function readPage(pdfjs, page, n, ocConfig, docBands) {
       // A stencil mask with light text on it: its bits say where it paints
       // (0) and where the page beneath shows (1), which is how
       // whiteUnderText reads a 1-bit image.
-      if (im.mask && !im.annot && !im.ocHidden && model.runs.some((r) => r.idx > im.idx && lightText(r) && overlaps(r.box, im.box))) {
+      const own = im.mask && !im.annot && !im.ocHidden;
+      const lightOn = own && model.runs.some((r) => r.idx > im.idx && lightText(r) && overlaps(r.box, im.box));
+      // A stencil mask drawn over text that paints every one of its pixels
+      // is a box filled with the current colour (a black bar written as an
+      // image mask). pdf.js turns only a 1 x 1 mask into a filled box itself.
+      const textBefore = own && im.paint && !im.paint.pattern && level(im.ctm) && model.runs.some((r) => r.idx < im.idx && overlaps(r.box, im.box));
+      if (lightOn || textBefore) {
         const { data, width, height } = im.mask;
         const bits = typeof data === 'string' ? (await imagePixels(page, { objId: data }))?.data : data;
-        try {
-          im.whiteUnder = whiteUnderText(model, im, { kind: 1, width, height, data: bits });
-        } catch {
-          im.whiteUnder = undefined;
+        if (lightOn) {
+          try {
+            im.whiteUnder = whiteUnderText(model, im, { kind: 1, width, height, data: bits });
+          } catch {
+            im.whiteUnder = undefined;
+          }
+        }
+        if (textBefore && solidMask(bits, width, height)) {
+          const { rgb, lum, opaque, alpha, masked, blend, clip } = im.paint;
+          const rect = { box: im.box, idx: im.idx, rgb, lum, opaque, alpha, masked, blend, ocHidden: false, annot: null, clip, stencil: true };
+          const at = model.rects.findIndex((r) => r.idx > im.idx);
+          model.rects.splice(at < 0 ? model.rects.length : at, 0, rect);
         }
       }
       im.mask = null;

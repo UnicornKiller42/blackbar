@@ -140,11 +140,11 @@ test('a FlateDecode RGB image is a black box', async () => {
   await blackBox(onePage(`${G2} /ColorSpace /DeviceRGB /Filter /FlateDecode`, latin1(deflateSync(Buffer.alloc(12)))));
 });
 
-test('a stencil ImageMask painted black is skipped (documented in README)', async () => {
+test('a stencil ImageMask that paints every pixel black is a black box', async () => {
   // pdf.js keeps stencils as masks (paintImageMaskXObject) with no colour
-  // pixels to read; README "What it can't catch" lists stencil images.
-  const r = await run(onePage('/Width 2 /Height 2 /ImageMask true /BitsPerComponent 1', '\x00\x00'));
-  assert.equal(statuses(r)['under-box'], 'pass');
+  // pixels to read; one whose bits all paint is a box in the fill colour
+  // (more cases in stencil-box.test.js).
+  await blackBox(onePage('/Width 2 /Height 2 /ImageMask true /BitsPerComponent 1', '\x00\x00'));
 });
 
 test('a 1x1 stencil ImageMask is painted as a solid box in the fill colour', async () => {
