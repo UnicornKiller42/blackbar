@@ -4735,14 +4735,182 @@ const OUTSIDE_LEN = 300; // characters kept per string
 // bookmarks, links and the rest are read within.
 const LEAK_ONLY = new Set(['tooltip', 'fieldName', 'script', 'action']);
 // Words a form uses for its labels ("Name", "Date of birth", "Total
-// amount"): a tooltip, field name or script holds them because the form
-// asks for that, not because it repeats what the box hides, so they do not
-// count as a repeated hidden word for the sources above.
-const FORM_LABEL = /^(?:name|names|first|last|middle|full|given|family|surname|maiden|initial|initials|title|date|dob|birth|born|day|month|year|age|sex|gender|address|street|city|town|state|county|province|region|zip|zipcode|postcode|postal|code|country|nationality|phone|telephone|tel|mobile|cell|fax|email|mail|number|num|total|subtotal|amount|sum|price|cost|tax|fee|balance|signature|sign|signed|place|company|employer|occupation|job|position|department|account|reference|ref|field|text|value|enter|type|please|here|your|yes|vorname|nachname|geburtsdatum|geburtsort|datum|adresse|anschrift|strasse|straße|ort|plz|telefon|unterschrift|betrag|summe|nummer)$/u;
-// The string literals of a script ("..." or '...'): what a form tool
+// amount", "Social Security"): a tooltip, field name or script holds them
+// because the form asks for that, not because it repeats what the box
+// hides, so they do not count as a repeated hidden word for the sources
+// above. Words that are also surnames are in FORM_LABEL_NAME instead.
+const FORM_LABEL =
+  /^(?:name|names|first|last|middle|full|given|family|surname|maiden|initial|initials|title|date|dob|birth|month|year|age|sex|gender|address|city|state|county|province|region|zip|zipcode|postcode|postal|code|country|nationality|phone|telephone|tel|mobile|cell|fax|email|mail|number|num|total|subtotal|amount|sum|cost|tax|fee|balance|signature|signed|company|employer|occupation|job|position|department|account|accounts|reference|ref|text|value|enter|type|please|here|your|yes|social|security|ssn|insurance|insured|spouse|partner|passport|patient|employee|iban|bic|bank|policy|member|membership|license|licence|customer|client|contract|invoice|vorname|nachname|geburtsdatum|geburtsort|datum|adresse|anschrift|strasse|straße|ort|plz|telefon|unterschrift|betrag|summe|nummer|versicherung|versichertennummer|steuernummer|ausweis|reisepass)$/u;
+// Label words that are surnames too ("Mr. Price", "Doris Day"): they count
+// as labels only where the covered text uses them as one (before a colon,
+// see labelWords) or where a field name or tooltip writes them in lower
+// case ("dayOfBirth", "street address").
+const FORM_LABEL_NAME = /^(?:price|day|street|field|fields|sign|place|town|young|born|post|hall|house)$/u;
+// The words a covered text run uses as labels: the words before a colon
+// ("Spouse: Quinn Arbor", "Ehefrau: ...", "Name of beneficiary: ...").
+// Back to the start of the run, or to a comma, semicolon or line break, a
+// single word before a colon is a label, and so are two or three when one
+// of them is a form label word and none after the first is a capitalised
+// name ("Mother maiden name:", "DATE OF BIRTH:"). So a name before a colon
+// ("Quinn Arbor: witness", "Dear Quinn Arbor:", "Zeuge Quinn Arbor:
+// anwesend", "Signed Quinn Arbor:") is not taken for a label. After an
+// earlier label's value, the word before the colon counts ("Name: Quinn
+// Arbor Date: 2020" gives "name" and "date"). A colon between digits
+// ("10:30") or before "//" is not a label's. A word in capitals at the start
+// of a run with no other label, followed by a sentence ("ARBOR: I was
+// there"), is a speaker in a transcript, not a label; before a name, a
+// value or a single word ("WITNESS: Quinn Arbor", "PRICE: 40", "DIAGNOSIS:
+// flu") it is a label.
+const WORD_RUN = /[^\p{L}\p{M}\p{N}'’-]+/u;
+const wordsOf = (s) => s.split(WORD_RUN).filter(Boolean);
+const isWordChar = (c) => /[\p{L}\p{M}\p{N}'’-]/u.test(c);
+// Text after a colon that reads as a sentence someone said: two words or
+// more, one of them in lower case ("I was there"), rather than a name
+// ("Quinn Arbor"), a number or a single word.
+const sentence = (s) => {
+  const ws = wordsOf(s);
+  return ws.length >= 2 && ws.some((w) => /^\p{Ll}/u.test(w));
+};
+const allCaps = (w) => /\p{Lu}.*\p{Lu}/u.test(w) && w === w.toUpperCase();
+function labelWords(s) {
+  const out = [];
+  const segs = s.split(/(?<!\d):(?!\/\/)|(?<=\d):(?!\/\/|\d)/);
+  for (let i = 0; i < segs.length - 1; i++) {
+    const cut = Math.max(segs[i].lastIndexOf(','), segs[i].lastIndexOf(';'), segs[i].search(/[\n\r][^\n\r]*$/));
+    const seg = segs[i].slice(cut + 1);
+    const end = seg.trimEnd();
+    if (!end || !isWordChar(end[end.length - 1])) continue;
+    const keys = keysOf(seg);
+    if (!(i === 0 || cut >= 0)) {
+      for (const k of keys.slice(-1)) out.push(k, ...partsOf(k));
+      continue;
+    }
+    const ws = wordsOf(seg);
+    if (ws.length === 1 && i === 0 && cut < 0 && segs.length === 2 && allCaps(ws[0]) && sentence(segs[1])) continue;
+    const label =
+      ws.length === 1 ||
+      (ws.length <= 3 &&
+        ws.some((w) => keysOf(w).some((k) => FORM_LABEL.test(k))) &&
+        ws.slice(1).every((w) => keysOf(w).some((k) => FORM_LABEL.test(k)) || !/^\p{Lu}\p{Ll}/u.test(w)));
+    if (label) for (const k of keys) out.push(k, ...partsOf(k));
+  }
+  return out;
+}
+// A label word written in lower case in a text, as a word or the start of
+// one split from camel case ("day Of Birth").
+const lowerIn = (text, k) => new RegExp(`(?<![\\p{L}\\p{M}\\p{N}])${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{Ll}\\p{M}\\p{N}])`, 'u').test(text);
+// Script code with its comments and regular-expression literals blanked
+// out and its string literals kept as written, so an apostrophe in
+// "// don't" or in /'/ does not start a string. A string left open at a
+// line break (or the end) is closed there, and so is a /* comment. A slash
+// starts a regular expression where a value cannot end: after an operator
+// (but not after i++ or i--: an even run of + or - side by side, while
+// "a + +/x/" and "n++ + /x/" start one), a bracket that opens, a comma, nothing, or a
+// keyword such as return (but not obj.in, a property), and only when the
+// expression closes on the same line; otherwise it divides. After } it can
+// be either: braceRegex says which is taken (see scriptStrings).
+const REGEX_AFTER = /^(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
+// For the slash at i, the index of the slash that closes the regular
+// expression it would start, or -1 when the line ends first. Each line is
+// read once, backwards, for both states of the scan (in a [class] or not),
+// so a line full of slashes that never close takes linear time.
+function regexEnds(code) {
+  let from = 0, to = -1, inNormal = null;
+  return (i) => {
+    if (i < from || i >= to) {
+      let e = i;
+      while (e < code.length && code[e] !== '\n' && code[e] !== '\r') e++;
+      const len = e - i + 2;
+      const gn = new Int32Array(len).fill(-1); // from here, outside a class
+      const gc = new Int32Array(len).fill(-1); // from here, inside one
+      for (let j = e - 1; j > i; j--) {
+        const c = code[j], x = j - i;
+        if (c === '\\') [gn[x], gc[x]] = [gn[x + 2], gc[x + 2]];
+        else if (c === '/') [gn[x], gc[x]] = [j, gc[x + 1]];
+        else if (c === '[') [gn[x], gc[x]] = [gc[x + 1], gc[x + 1]];
+        else if (c === ']') [gn[x], gc[x]] = [gn[x + 1], gn[x + 1]];
+        else [gn[x], gc[x]] = [gn[x + 1], gc[x + 1]];
+      }
+      [from, to, inNormal] = [i, e, gn];
+    }
+    return inNormal[i + 1 - from];
+  };
+}
+function scriptCode(code, braceRegex = true) {
+  let out = '';
+  let last = ''; // the last character of code outside strings and comments
+  let word = ''; // the word that ends there, if any
+  let dotWord = false; // whether that word follows a dot (obj.in)
+  let signRun = 0; // how many of the same + or - end the code, side by side
+  let open = false; // whether no */ is left in the code
+  const n = code.length;
+  const regexEnd = regexEnds(code);
+  for (let i = 0; i < n; ) {
+    const c = code[i];
+    if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1;
+      while (j < n && code[j] !== c && (c === '`' || (code[j] !== '\n' && code[j] !== '\r'))) j += code[j] === '\\' ? 2 : 1;
+      if (j < n && code[j] === c) out += code.slice(i, j + 1);
+      else {
+        const body = code.slice(i, Math.min(j, n));
+        out += body + (/(?:^|[^\\])(?:\\\\)*\\$/.test(body) ? '\\' : '') + c;
+      }
+      i = Math.min(j + 1, n);
+      [last, word] = [c, ''];
+    } else if (c === '/' && code[i + 1] === '/') {
+      while (i < n && code[i] !== '\n' && code[i] !== '\r') i++;
+    } else if (c === '/' && code[i + 1] === '*') {
+      let e = open ? -1 : code.indexOf('*/', i + 2);
+      if (e >= 0) e += 2;
+      else {
+        open = true;
+        for (e = i + 2; e < n && code[e] !== '\n' && code[e] !== '\r'; e++);
+      }
+      i = e;
+      out += ' ';
+    } else if (
+      c === '/' &&
+      (last === '' ||
+        (/[(,=:[!&|?{;+\-*%<>~^]/.test(last) && !((last === '+' || last === '-') && signRun % 2 === 0)) ||
+        (last === '}' && braceRegex) ||
+        (REGEX_AFTER.test(word) && !dotWord)) &&
+      regexEnd(i) >= 0
+    ) {
+      out += ' ';
+      i = regexEnd(i) + 1;
+      [last, word] = [')', ''];
+    } else {
+      out += c;
+      if (!/\s/.test(c)) {
+        if (/[\w$]/.test(c) && !/[\w$]/.test(last)) dotWord = last === '.';
+        word = /[\w$]/.test(c) ? (/[\w$]/.test(last) ? word : '') + c : '';
+        signRun = c === '+' || c === '-' ? (code[i - 1] === c && last === c ? signRun + 1 : 1) : 0;
+        last = c;
+      }
+      i++;
+    }
+  }
+  return out;
+}
+// The name a script looks a field up by (getField("Insurance")) names the
+// field, not what anyone wrote into it.
+const FIELD_LOOKUP = /\b(getField(?:Object)?)\s*\(\s*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)\s*\)/g;
+// The string literals of a script ("...", '...' or `...`): what a form tool
 // writes into one (a field value, a message). The code around them is
 // full of words a page may use for other things ("new Date()", "total").
-const scriptStrings = (code) => [...code.matchAll(/(["'])((?:\\.|(?!\1).)*?)\1/g)].map((m) => m[2]).join(' ');
+// A slash after } may start a regular expression (a statement after a
+// block) or divide (an object or function before it): where the code has
+// one, the strings read both ways are kept, so neither reading hides one.
+const literals = (code) =>
+  [...code.replace(FIELD_LOOKUP, '$1()').matchAll(/"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\])*)`/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+const scriptStrings = (code) => {
+  const out = literals(scriptCode(code));
+  if (/\}\s*\//.test(code)) {
+    const have = new Set(out);
+    for (const s of literals(scriptCode(code, false))) if (!have.has(s)) out.push(s);
+  }
+  return out.join(' ');
+};
 // The description of a link that only spells out the address it opens
 // ("https://www.example.org/" or "www.example.org" on a link to it).
 const sameAddress = (a, b) => {
@@ -5097,36 +5265,71 @@ const COVER_LABEL = /^(?:redacted|redaction|redact|withheld|removed|deleted|exem
 const FIELD_MAX = 5000; // form field objects read per document
 const FIELD_DEPTH = 32; // levels of /Kids followed
 
+// The catalog the file opens with: the one /Root names in the trailer or
+// cross-reference stream written last (after an incremental save, an
+// earlier catalog may still be in the file under another number), or,
+// where no /Root is found or it names no catalog (a dict with no /Type
+// /Catalog and no /Pages), the catalog written last. Null if none.
+function rootCatalog(src, objs) {
+  const ROOT = /\/Root\s*(\d+)\s+\d+\s+R(?![\w#])/;
+  let at = -1;
+  let root = null;
+  for (const m of src.matchAll(/\btrailer\s*<</g)) {
+    const d = balancedDict(src, m.index + m[0].length - 2);
+    const r = d && ROOT.exec(d);
+    if (r && m.index > at) [at, root] = [m.index, +r[1]];
+  }
+  for (const o of objs.values()) {
+    if (o.stream == null || o.at <= at || !/\/Type\s*\/XRef(?![\w#.+-])/.test(o.body)) continue;
+    const r = ROOT.exec(o.body);
+    if (r) [at, root] = [o.at, +r[1]];
+  }
+  const d = root != null ? objDict(objs, root, FIELD_MAX) : null;
+  if (d instanceof Map && (nameOf(entry(objs, d, 'Type')) === 'Catalog' || d.has('Pages'))) return d;
+  let last = null;
+  for (const [num, o] of objs) {
+    if (/\/Type\s*\/Catalog(?![\w#.+-])/.test(o.body) && (!last || o.at > last.at)) last = { num, at: o.at };
+  }
+  return last ? objDict(objs, last.num, FIELD_MAX) : null;
+}
+
 // Text and choice fields with no widget on any page, read from the raw
 // file: a field written with no /Subtype and no /Kids (a value with
 // nowhere to show) pdf.js leaves out of getFieldObjects. The field tree
-// under /AcroForm /Fields is walked from the catalog; a field is skipped
-// when it or a widget under it is on a page, or when read already
-// (fieldsRead: object numbers). Its value (/V) and default value (/DV)
-// go to add() as field values.
-function rawFields(objs, pages, fieldsRead, add) {
-  let form = null;
-  for (const [num, o] of objs) {
-    if (!/\/Type\s*\/Catalog\b/.test(o.body) || !/\/AcroForm\b/.test(o.body)) continue;
-    form = entry(objs, objDict(objs, num), 'AcroForm');
-    if (form instanceof Map) break;
-  }
-  const top = entry(objs, form, 'Fields');
-  if (!Array.isArray(top)) return;
+// under /AcroForm /Fields is walked from the catalog the file opens with
+// (see rootCatalog), then from every other catalog in the file: an earlier
+// revision's form is still in the file after a save that dropped it. A
+// field is skipped when it or a widget under it is
+// on a page, or when read already (fieldsRead: object numbers). Its value
+// (/V) and default value (/DV) go to add() as field values. /Fields and
+// /Kids are read up to FIELD_MAX entries.
+function rawFields(src, objs, pages, fieldsRead, add) {
+  const cat = rootCatalog(src, objs);
+  const form = entry(objs, cat, 'AcroForm', FIELD_MAX);
+  const top = entry(objs, form, 'Fields', FIELD_MAX);
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
   const strings = (v) => (v?.str != null ? [v.str] : Array.isArray(v) ? v.filter((x) => x?.str != null).map((x) => x.str) : []);
-  const seen = new Set();
+  // Object number -> whether it is shown; undefined while it is being
+  // walked, so a field that is its own ancestor (a /Kids cycle) does not
+  // count as shown.
+  const seen = new Map();
   let left = FIELD_MAX;
   // Returns true when the field or a widget under it is on a page (or was
   // read already), so its parents are skipped too.
   const walk = (ref, ft, depth) => {
     const num = ref?.ref;
-    if (num == null || seen.has(num) || depth > FIELD_DEPTH || left-- <= 0) return true;
-    seen.add(num);
-    const d = objDict(objs, num);
+    if (num != null && seen.has(num)) return seen.get(num) ?? false;
+    if (num == null || depth > FIELD_DEPTH || left-- <= 0) return true;
+    seen.set(num, undefined);
+    const shown = walkField(num, ft, depth);
+    seen.set(num, shown);
+    return shown;
+  };
+  const walkField = (num, ft, depth) => {
+    const d = objDict(objs, num, FIELD_MAX);
     if (!(d instanceof Map)) return true;
     const type = nameOf(entry(objs, d, 'FT')) ?? ft;
-    const kids = entry(objs, d, 'Kids');
+    const kids = entry(objs, d, 'Kids', FIELD_MAX);
     let shown = fieldsRead.has(num);
     if (Array.isArray(kids)) for (const k of kids) if (walk(k, type, depth + 1)) shown = true;
     if (shown || (type !== 'Tx' && type !== 'Ch')) return shown;
@@ -5137,7 +5340,12 @@ function rawFields(objs, pages, fieldsRead, add) {
     }
     return false;
   };
-  for (const f of top) walk(f, null, 0);
+  if (Array.isArray(top)) for (const f of top) walk(f, null, 0);
+  for (const [num, o] of objs) {
+    if (!/\/Type\s*\/Catalog(?![\w#.+-])/.test(o.body)) continue;
+    const old = entry(objs, entry(objs, objDict(objs, num, FIELD_MAX), 'AcroForm', FIELD_MAX), 'Fields', FIELD_MAX) ?? [];
+    if (Array.isArray(old)) for (const f of old) walk(f, null, 0);
+  }
 }
 
 async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
@@ -5481,6 +5689,14 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     if (f.severity === 'leak' && typeof f.recovered === 'string') countInto(hidden, f.recovered);
   }
   const secret = new Set([...hidden].filter(([k, n]) => (visible.get(k) || 0) <= n).map(([k]) => k));
+  // Hidden words that are only ever a label in the covered text ("Spouse"
+  // in "Spouse: Quinn Arbor"): a form's field names, tooltips and scripts
+  // use them for the field, not for what the box hides.
+  const labelCount = new Map();
+  for (const f of [...byChecks['under-box'], ...byChecks.unapplied, ...byChecks.hidden]) {
+    if (f.severity === 'leak' && typeof f.recovered === 'string') for (const k of labelWords(f.recovered)) labelCount.set(k, (labelCount.get(k) || 0) + 1);
+  }
+  const labelOnly = new Set([...labelCount].filter(([k, n]) => n >= (hidden.get(k) || 0)).map(([k]) => k));
   // Comment and field text already reported as under a box, or as a field
   // value drawn so it does not show.
   const reported = new Set(
@@ -5515,11 +5731,14 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // A redaction mark's note is read without the words found under the
     // mark, which Unapplied redactions reports already. A script is read by
     // its string literals only.
-    const words = source === 'uri' ? linkWords(text) : source === 'script' || source === 'action' ? scriptStrings(text) : text;
+    const words = source === 'uri' ? linkWords(text) : source === 'script' || source === 'action' ? scriptStrings(value) : text;
     const keys = keysOf(words).filter((k) => !under?.includes(k));
     if (!keys.length) return true;
     let leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
-    if (leakOnly) leak = leak.filter((k) => !FORM_LABEL.test(k));
+    if (leakOnly) {
+      const named = source === 'fieldName' || source === 'tooltip';
+      leak = leak.filter((k) => !FORM_LABEL.test(k) && !labelOnly.has(k) && !(named && FORM_LABEL_NAME.test(k) && lowerIn(value, k)));
+    }
     let covers = false;
     if (onBox && !leak.length) {
       const words = [...new Set(keys.filter((k) => !COVER_LABEL.test(k) && !(source === 'redact' && REDACT_REASON.test(k)) && !isShown(k)))];
@@ -5730,7 +5949,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   const src = raw.src();
   if (!encrypted(src)) {
     await (async () => rawText(src, input, pages, widgets, add, await raw.objs(), links))().catch(() => null);
-    await (async () => rawFields(await raw.objs(), pages, fieldsRead, add))().catch(() => null);
+    await (async () => rawFields(src, await raw.objs(), pages, fieldsRead, add))().catch(() => null);
   }
 
   // A heading drawn as a picture or as outlines has no text on the page,
@@ -5855,8 +6074,9 @@ const encrypted = (src) => /\/Encrypt\s*(?:\d+\s+\d+\s+R|<<)/.test(src);
 
 // One PDF object written at text[at]: a name ('/Name'), number, string
 // ({ str }), array, dict (a Map), reference ({ ref }) or keyword. Returns
-// { v, end }, or null where the syntax is not understood.
-function parseValue(t, i, depth = 0) {
+// { v, end }, or null where the syntax is not understood. An array of
+// more than max entries is not understood either.
+function parseValue(t, i, depth = 0, max = 256) {
   if (depth > 16) return null;
   for (;;) {
     while (i < t.length && /\s/.test(t[i])) i++;
@@ -5872,9 +6092,9 @@ function parseValue(t, i, depth = 0) {
     const arr = [];
     for (i++; ; ) {
       while (i < t.length && /\s/.test(t[i])) i++;
-      if (i >= t.length || arr.length > 256) return null;
+      if (i >= t.length || arr.length > max) return null;
       if (t[i] === ']') return { v: arr, end: i + 1 };
-      const x = parseValue(t, i, depth + 1);
+      const x = parseValue(t, i, depth + 1, max);
       if (!x) return null;
       arr.push(x.v);
       i = x.end;
@@ -5886,9 +6106,9 @@ function parseValue(t, i, depth = 0) {
       while (i < t.length && /\s/.test(t[i])) i++;
       if (i >= t.length || map.size > 256) return null;
       if (t[i] === '>' && t[i + 1] === '>') return { v: map, end: i + 2 };
-      const k = parseValue(t, i, depth + 1);
+      const k = parseValue(t, i, depth + 1, max);
       if (!k || typeof k.v !== 'string' || k.v[0] !== '/') return null;
-      const x = parseValue(t, k.end, depth + 1);
+      const x = parseValue(t, k.end, depth + 1, max);
       if (!x) return null;
       map.set(k.v.slice(1), x.v);
       i = x.end;
@@ -5908,19 +6128,19 @@ function parseValue(t, i, depth = 0) {
 }
 
 // A value with references followed. A stream object comes back as its dict
-// with { stream: offset, num } added.
-function deref(objs, v, depth = 0) {
+// with { stream: offset, num } added. max: as for parseValue.
+function deref(objs, v, depth = 0, max = 256) {
   if (!v || v.ref == null) return v;
   const o = depth < 8 ? objs.get(v.ref) : null;
   if (!o) return null;
-  const x = parseValue(o.body, 0);
+  const x = parseValue(o.body, 0, 0, max);
   if (!x) return null;
   if (o.stream != null && x.v instanceof Map) return Object.assign(x.v, { stream: o.stream, num: v.ref });
-  return deref(objs, x.v, depth + 1);
+  return deref(objs, x.v, depth + 1, max);
 }
 
-const objDict = (objs, num) => deref(objs, { ref: num });
-const entry = (objs, dict, key) => (dict instanceof Map ? deref(objs, dict.get(key)) : undefined);
+const objDict = (objs, num, max) => deref(objs, { ref: num }, 0, max);
+const entry = (objs, dict, key, max) => (dict instanceof Map ? deref(objs, dict.get(key), 0, max) : undefined);
 const nameOf = (v) => (typeof v === 'string' && v[0] === '/' ? v.slice(1) : null);
 
 const CS_NAMES = { DeviceGray: 1, G: 1, CalGray: 1, DeviceRGB: 3, RGB: 3, CalRGB: 3, Lab: null, DeviceCMYK: 4, CMYK: 4 };
