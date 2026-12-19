@@ -4731,6 +4731,16 @@ const OUTSIDE_SOURCES = {
     where: "a link's description (its /Contents), which screen readers read aloud and some readers show when you point at the link",
     fix: "Edit or clear the link's description, or remove the link, then save as a new file.",
   },
+  action: {
+    noun: 'action script',
+    where: 'a script that a page, form field or link runs (its /AA or /A action), which any PDF tool can list',
+    fix: "Remove the script from the page, field or link (in Acrobat: the Actions tab of its Properties, or Remove hidden information), then save as a new file.",
+  },
+  script: {
+    noun: 'document script',
+    where: 'the JavaScript the file keeps for the whole document (its /JavaScript name tree or the action it runs when it opens), which any PDF tool can list',
+    fix: "Remove the document JavaScript (in Acrobat: Tools > JavaScript > Document JavaScripts, or Remove hidden information), then save as a new file.",
+  },
   label: {
     noun: 'page label',
     where: 'the page number box of any PDF reader',
@@ -5011,7 +5021,7 @@ const COVER_LABEL = /^(?:redacted|redaction|redact|withheld|removed|deleted|exem
 // fields (pdf.js does not draw those). The page is known from a structure
 // element's /Pg, from the content stream the dict sits in, or from the
 // field's page.
-async function rawText(src, bytes, pages, widgets, add, objs) {
+async function rawText(src, bytes, pages, widgets, add, objs, links = []) {
   const stream = async (num) => {
     const o = objs.get(num);
     if (o?.stream == null) return null;
@@ -5072,6 +5082,21 @@ async function rawText(src, bytes, pages, widgets, add, objs) {
     if (!data) continue;
     const drawn = clean(shownStrings(data).join(' '));
     if (drawn && !w.vals.includes(drawn) && !(w.source && repeats(drawn, w.vals))) add(w.source ?? 'appearance', w.page, drawn, w.rect);
+  }
+  // A link's JavaScript action (/A with /S /JavaScript), which pdf.js does
+  // not give: the code is a string or a stream.
+  for (const l of links) {
+    let code = null;
+    try {
+      const act = entry(objs, objDict(objs, l.num), 'A');
+      if (!(act instanceof Map) || nameOf(act.get('S')) !== 'JavaScript') continue;
+      const js = entry(objs, act, 'JS');
+      const raw = js?.str ?? (js?.num != null ? await stream(js.num) : null);
+      if (raw != null) code = decodeTextString(raw);
+    } catch {
+      code = null;
+    }
+    if (code && !add('action', l.page, code, l.rect, 'Link')) return;
   }
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
   for (const { body } of objs.values()) {
@@ -5387,8 +5412,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // ("Redacted per FOIA") is reported only when it repeats a hidden word.
     // A form field's tooltip mostly tells how to fill the field in ("Enter
     // the date of birth"), in words no page shows: only one that repeats a
-    // hidden word is reported.
-    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact' || source === 'tooltip')) return true;
+    // hidden word is reported. So is a document script, or one a page,
+    // field or link runs, whose code is full of names no page shows.
+    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact' || source === 'tooltip' || source === 'script' || source === 'action')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
@@ -5413,7 +5439,19 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // to Unapplied redactions.
   const widgetIds = new Set();
   const widgets = []; // hidden fields and comments, whose appearance is read from the raw file
+  const links = []; // links, whose script (/A with /S /JavaScript) is read from the raw file
+  // A script's name and code from what pdf.js gives: a Map or an object of
+  // lists of code.
+  const scripts = (js) => [...(js instanceof Map ? js : Object.entries(js || {}))].flatMap(([name, list]) => [list].flat().map((code) => [name, code]));
   for (const p of pages) {
+    // Scripts the page runs when it opens or closes (its /AA). Code is
+    // full of words no page shows, so only one that repeats a hidden word
+    // is reported, as a document script is.
+    try {
+      for (const [name, code] of scripts(await (await doc.getPage(p.n)).getJSActions())) add('action', p.n, code, null, name);
+    } catch {
+      // no page scripts
+    }
     // pdf.js leaves out comments and links flagged hidden (other than form
     // fields), but their text is still in the file, so ask for those too.
     // readPage asked for them; ask again only if that failed.
@@ -5434,6 +5472,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // the field and screen readers read as its name: a tool that turns
         // a page into a form can fill it from the label or value next to it.
         add('tooltip', p.n, a.alternativeText, rect);
+        // Scripts the field runs (its /A and /AA): a form tool can write the
+        // field's value into a keystroke, format or calculate script.
+        for (const [name, code] of scripts(a.actions)) add('action', p.n, code, rect, name);
         if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') continue;
         const vals = [a.fieldValue, a.defaultFieldValue].map((v) => (Array.isArray(v) ? v.join(' ') : v));
         for (const v of vals) add('field', p.n, v, rect);
@@ -5448,6 +5489,8 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // screen readers read out: a tool can fill it from the link's text
         // before that text was redacted.
         add('linkText', p.n, a.contentsObj?.str, rect);
+        const num = /^(\d+)R/.exec(a.id || '');
+        if (num) links.push({ num: +num[1], page: p.n, rect });
       } else if (a.subtype === 'Redact') {
         // Some tools copy the marked text into the mark's note (/Contents),
         // and a tool that applies a mark and keeps it (PDFKit) keeps the
@@ -5524,11 +5567,24 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   }
   // Document properties and XMP fields (Title, Author, a Client property...).
   for (const [k, v] of props) if (!add('meta', null, v, null, k)) break;
+  // Document-level JavaScript: the scripts named in the /JavaScript name
+  // tree and the one the file runs when it opens (/OpenAction). A form
+  // tool can write field values or messages into them, so a name blacked
+  // out on the page can still be in a script. Code is full of words no
+  // page shows, so only a script that repeats a hidden word is reported.
+  try {
+    const js = (await doc.getJSActions()) || {};
+    for (const [name, list] of js instanceof Map ? js : Object.entries(js)) {
+      for (const code of Array.isArray(list) ? list : [list]) add('script', null, code, null, name);
+    }
+  } catch {
+    // no scripts
+  }
   // Hidden fields' appearances and tag text, read from the raw file. Not
   // in an encrypted file, whose strings are stored encrypted.
   const src = raw.src();
   if (!encrypted(src)) {
-    await (async () => rawText(src, input, pages, widgets, add, await raw.objs()))().catch(() => null);
+    await (async () => rawText(src, input, pages, widgets, add, await raw.objs(), links))().catch(() => null);
   }
 
   // A heading drawn as a picture or as outlines has no text on the page,
