@@ -54,6 +54,12 @@ export const LIGHT = 0.95;
 // stops is never lighter than both), or a mesh's vertex colours. null when
 // the colours cannot be read.
 function shadingLightest(page, id) {
+  return shadingRange(page, id)?.[1] ?? null;
+}
+
+// [darkest, lightest] luminance of a shading's colours, read as for
+// shadingLightest. null when the colours cannot be read.
+function shadingRange(page, id) {
   let ir;
   try {
     ir = typeof id === 'string' && page?.objs?.has(id) ? page.objs.get(id) : null;
@@ -62,18 +68,23 @@ function shadingLightest(page, id) {
   }
   if (!Array.isArray(ir)) return null;
   const hex = (h) => (typeof h === 'string' && /^#[0-9a-f]{6}$/i.test(h) ? [1, 3, 5].map((k) => parseInt(h.slice(k, k + 2), 16) / 255) : null);
-  let max = -1;
+  let max = -1, min = 2;
   if (ir[0] === 'RadialAxial' && Array.isArray(ir[3]) && ir[3].length) {
     for (const stop of ir[3]) {
       const rgb = hex(stop?.[1]);
       if (!rgb) return null;
       max = Math.max(max, luminance(rgb));
+      min = Math.min(min, luminance(rgb));
     }
   } else if (ir[0] === 'Mesh' && ir[3]?.length >= 3) {
     const c = ir[3];
-    for (let k = 0; k + 2 < c.length; k += 3) max = Math.max(max, luminance([c[k] / 255, c[k + 1] / 255, c[k + 2] / 255]));
+    for (let k = 0; k + 2 < c.length; k += 3) {
+      const l = luminance([c[k] / 255, c[k + 1] / 255, c[k + 2] / 255]);
+      max = Math.max(max, l);
+      min = Math.min(min, l);
+    }
   } else return null;
-  return max >= 0 ? max : null;
+  return max >= 0 ? [min, max] : null;
 }
 
 // The luminance of the lightest colour of an axial gradient that paints the
@@ -134,6 +145,40 @@ function tilingLightest(args, name) {
     if (!found.mixed && !found.framed && found.some((b) => b[0] <= bx0 + 0.01 && b[1] <= by0 + 0.01 && b[2] >= bx1 - 0.01 && b[3] >= by1 - 0.01)) whole = true;
   }
   return whole && max >= 0 ? max : null;
+}
+
+// The luminance of the darkest colour a pattern paints, for text filled or
+// outlined with it: setFillColorN's (or setStrokeColorN's) args as pdf.js
+// passes them. A gradient's darkest colour stop; an uncoloured tiling
+// pattern's own colour; a coloured tile that only sets colours and fills
+// paths, its darkest fill. null when that can't be told (a tile that draws
+// text, images or strokes, a gradient pdf.js keeps no colours for).
+function patternDarkest(args, name, page) {
+  if (args?.[0] === 'Shading' && typeof args[1] === 'string') return shadingRange(page, args[1])?.[0] ?? null;
+  if (args?.[0] !== 'TilingPattern') return null;
+  const [, colour, list, , , , , paintType] = args;
+  if (paintType === 2) {
+    const c = parseColor([colour]);
+    return c ? luminance(c) : null;
+  }
+  const fns = list?.fnArray, all = list?.argsArray;
+  if (!fns?.length || !Array.isArray(all)) return null;
+  let rgb = null, min = 2;
+  for (let k = 0; k < fns.length; k++) {
+    const op = name[fns[k]];
+    if (op === 'save' || op === 'restore') continue;
+    if (/^setFill(RGB|Gray|CMYK)?Color(N)?$/.test(op)) {
+      rgb = parseColor(all[k]);
+      if (!rgb) return null;
+      continue;
+    }
+    if (op !== 'constructPath') return null;
+    const paintOp = name[all[k]?.[0]];
+    if (paintOp === 'endPath') continue;
+    if ((paintOp !== 'fill' && paintOp !== 'eoFill') || !rgb) return null;
+    min = Math.min(min, luminance(rgb));
+  }
+  return min <= 1 ? min : null;
 }
 
 function parseColor(args) {
@@ -626,11 +671,13 @@ function fontInfo(page, id, cache, opName) {
  *   appearances had more bands than their budget (or the file's), so the rest
  *   were not banded.
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv, gap? }
- *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, blend, isolated, size, ocHidden, annot, annotRect, clip, glyphs:[i...] }
+ *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, fillPattern, strokePattern, blend, isolated, size, ocHidden, annot, annotRect, clip, glyphs:[i...] }
  *          (isolated: drawn inside an isolated transparency group, so its
  *           blend mode does not mix it with the page;
  *           clip: bounding box of the active clipping path, or null;
- *           annotRect: in an annotation's appearance, the /Rect it is clipped to)
+ *           annotRect: in an annotation's appearance, the /Rect it is clipped to;
+ *           clipPaint: set as a clip (7 Tr) and painted through, { lum, alpha, rgb }:
+ *           mode is then 4 and rgb, alpha or fillPattern what was painted)
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path, clip }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           shaped: filled through a non-rectangular clip that it spans;
@@ -704,6 +751,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     pattern: false, // pattern or gradient fill
     shade: null, // with a gradient fill, its shading's id in page.objs
     tile: null, // with a tiling pattern fill that paints everywhere, its lightest luminance
+    patternDark: null, // with a pattern fill, the luminance of its darkest colour, or null if unknown
     alpha: 1,
     smask: false,
     blend: null, // blend mode other than Normal ('multiply', 'screen'...)
@@ -718,8 +766,14 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     mode: 0,
     clip: null, // bounding box of the clip, user space after the CTM
     clipShaped: false, // the clip is not a plain rectangle (a plus sign, a rounded box...)
+    // Runs of text set as a clip (render modes 4 to 7) by the last text
+    // object, while that clip is in force: what is painted next only paints
+    // their letters (see paintLetters).
+    textClip: null,
     strokeRgb: [0, 0, 0],
     strokeOk: true, // solid stroke colour (not a pattern / transparent)
+    strokePattern: false, // pattern or gradient stroke
+    strokePatternDark: null, // its darkest colour's luminance, or null if unknown
     strokeAlpha: 1,
     lineWidth: 1,
     lineCap: 0,
@@ -753,6 +807,34 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   const annotStack = [];
   let tm = IDENTITY;
   let tx = 0, ty = 0, lx = 0, ly = 0;
+  let textStart = 0; // runs.length at the last BT
+
+  // A paint while text set as a clip is in force (7 Tr, then sh, a fill or
+  // an image: gradient or photo lettering) lands only on the letters, so
+  // they show in what is painted. The run is then filled text (mode 4, fill
+  // and clip): in a solid colour (rgb), or as for a pattern fill, by the
+  // darkest colour of a gradient (lum, null when it can't be read, as for
+  // an image). An opaque paint replaces what showed before;
+  // a see-through one keeps the darker of the two. Returns true when the
+  // paint went through text, so it is not kept as a box or a backdrop.
+  const paintLetters = (box, lum, alpha, rgb = null) => {
+    if (!g.textClip || inMask) return false;
+    for (const r of g.textClip) {
+      // Letters that fill or outline themselves (modes 4 to 6) show already.
+      if (!(r.mode % 8 === 7 || r.clipPaint)) continue;
+      if (!r.box || (box && !(box[0] < r.box[2] && r.box[0] < box[2] && box[1] < r.box[3] && r.box[1] < box[3]))) continue;
+      const was = r.clipPaint;
+      const replace = !was || (alpha >= 0.99 && lum != null) || (alpha > 0 && (was.lum ?? 0) > (lum ?? 0));
+      if (replace) r.clipPaint = { lum, alpha, rgb };
+      const p = r.clipPaint;
+      r.mode = 4;
+      r.rgb = p.rgb || [0, 0, 0];
+      r.lum = p.rgb ? p.lum : (p.lum ?? 0);
+      r.alpha = p.rgb ? p.alpha : 0;
+      r.fillPattern = p.rgb ? null : { lum: p.lum, alpha: p.alpha };
+    }
+    return true;
+  };
 
   const ocHidden = () => oc.some(Boolean);
   const save = () => stack.push({ ...g });
@@ -786,10 +868,19 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       // a white halo round black letters. null for a pattern stroke.
       strokeRgb: g.strokeOk ? g.strokeRgb : null,
       strokeAlpha: g.strokeOk && !g.smask ? g.strokeAlpha : 0,
+      // Filled or outlined with a pattern or gradient instead (alpha or
+      // strokeAlpha is then 0): { lum, alpha }, lum the luminance of its
+      // darkest colour, or null when that can't be read.
+      fillPattern: g.pattern ? { lum: g.patternDark, alpha: g.alpha } : null,
+      strokePattern: g.strokePattern ? { lum: g.strokePatternDark, alpha: g.smask ? 0 : g.strokeAlpha } : null,
       blend: g.blend,
       isolated: g.isolated,
       size: Math.abs(size) * Math.hypot(m[2], m[3]),
       xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
+      // The line's height across the baseline on the page. A matrix that
+      // slants the letters flat onto their baseline (12 0 12 0 Tm) keeps
+      // size at 12 but draws them 0 tall.
+      tall: fi.vertical || !Math.hypot(m[0], m[1]) ? null : (Math.abs(size) * Math.abs(m[0] * m[3] - m[1] * m[2])) / Math.hypot(m[0], m[1]),
       hs: g.hs, // horizontal scaling (Tz / 100): 0 squashes every glyph to no width
       // text space to the page: a glyph's own box is m over [tx, yLo, tx + tw, yHi].
       // Not in vertical writing, where glyphs stack down the column.
@@ -993,6 +1084,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           g.pattern = true;
           g.shade = args?.[0] === 'Shading' && typeof args[1] === 'string' ? args[1] : null;
           g.tile = tilingLightest(args, name);
+          g.patternDark = patternDarkest(args, name, page);
         }
         break;
       }
@@ -1005,11 +1097,17 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         if (c) {
           g.strokeRgb = c;
           g.strokeOk = true;
-        } else if (op === 'setStrokeColorN') g.strokeOk = false; // pattern stroke
+          g.strokePattern = false;
+        } else if (op === 'setStrokeColorN') {
+          g.strokeOk = false; // pattern stroke
+          g.strokePattern = true;
+          g.strokePatternDark = patternDarkest(args, name, page);
+        }
         break;
       }
       case 'setStrokeTransparent':
         g.strokeOk = false;
+        g.strokePattern = false;
         break;
       case 'setLineWidth':
         g.lineWidth = args?.[0] ?? g.lineWidth;
@@ -1033,6 +1131,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         g.tile = null;
         break;
       case 'shadingFill':
+        if (paintLetters(g.clip || page?.view, shadingRange(page, args?.[0])?.[0] ?? null, g.smask ? 0 : g.alpha)) break;
         // sh paints a gradient over the whole clip, and with no clip over
         // the whole page. Unclipped, it is kept only when all its colours
         // are dark enough for white text on it to show: white text on a
@@ -1079,9 +1178,16 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         break;
       }
       case 'beginText':
+        textStart = runs.length;
         tm = IDENTITY;
         tx = ty = lx = ly = 0;
         break;
+      case 'endText': {
+        // Letters drawn in modes 4 to 7 become the clip at ET, until Q.
+        const clipRuns = inMask ? [] : runs.slice(textStart).filter((r) => r.mode % 8 >= 4);
+        if (clipRuns.length) g.textClip = clipRuns;
+        break;
+      }
       case 'setFont':
         g.font = args?.[0];
         g.size = args?.[1] ?? 0;
@@ -1165,6 +1271,19 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             const cut = (list, box) => list.map((r) => [Math.max(r[0], box[0]), Math.max(r[1], box[1]), Math.min(r[2], box[2]), Math.min(r[3], box[3])]).filter((r) => r[0] < r[2] && r[1] < r[3]);
             g.clipRects = own ? cut(own, g.clip) : prev ? cut(prev, g.clip) : null;
           }
+        }
+        // Through text set as a clip, a fill or stroke paints only the
+        // letters: it is no box or line over anything.
+        if (g.textClip && !inMask && (FILL_OPS.has(paintOp) || STROKE_OPS.has(paintOp))) {
+          const mb = args?.[2];
+          const pb = mb && mb.length === 4 && [...mb].every(Number.isFinite) ? bboxOf(g.ctm, mb[0], mb[1], mb[2], mb[3]) : null;
+          if (FILL_OPS.has(paintOp)) paintLetters(pb, g.pattern ? g.patternDark : g.fillOk ? luminance(g.rgb) : 1, g.smask || !(g.fillOk || g.pattern) ? 0 : g.alpha, g.fillOk && !g.pattern ? g.rgb : null);
+          if (STROKE_OPS.has(paintOp)) {
+            const w = (g.lineWidth || 1) * Math.hypot(g.ctm[0], g.ctm[1]);
+            const sb = pb && [pb[0] - w, pb[1] - w, pb[2] + w, pb[3] + w];
+            paintLetters(sb, g.strokePattern ? g.strokePatternDark : g.strokeOk ? luminance(g.strokeRgb) : 1, g.smask || !(g.strokeOk || g.strokePattern) ? 0 : g.strokeAlpha, g.strokeOk && !g.strokePattern ? g.strokeRgb : null);
+          }
+          break;
         }
         // Inside an annotation's appearance every stroke is kept, with no
         // bands when it cannot hide anything, so the annotation check can
@@ -1309,6 +1428,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       default:
         if (IMAGE_OPS.has(op) && !inMask) {
           const box = bboxOf(g.ctm, 0, 0, 1, 1);
+          // A stencil mask paints the fill colour; an image's pixels are not read.
+          const stencil = op.startsWith('paintImageMask') || op === 'paintSolidColorImageMask';
+          if (paintLetters(box, stencil ? (g.fillOk ? luminance(g.rgb) : g.pattern ? g.patternDark : 1) : null, g.smask || (stencil && !(g.fillOk || g.pattern)) ? 0 : g.alpha, stencil && g.fillOk ? g.rgb : null)) break;
           if (op === 'paintSolidColorImageMask') {
             rects.push({ box, idx: i, rgb: g.rgb, lum: luminance(g.rgb), opaque: g.fillOk && g.alpha >= 0.99 && !g.smask, alpha: g.fillOk && !g.smask ? g.alpha : 0, masked: g.smask && g.fillOk && g.alpha >= 0.99, blend: g.blend, ocHidden: ocHidden(), annot, clip: g.clip });
           } else {

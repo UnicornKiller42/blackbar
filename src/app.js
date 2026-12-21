@@ -16,11 +16,11 @@ if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
 export const CHECK_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'outside', 'metadata', 'attachments', 'widths'];
 
 const CHECK_INFO = {
-  'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box.' },
-  unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied.' },
-  revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, with their words and images, old page content no page draws any more, and page thumbnails drawn before it.' },
-  hidden: { name: 'Hidden text', about: 'White, tiny, clipped, off-page or hidden-layer text, white text on white pictures, and form field values drawn in white.' },
-  outside: { name: 'Text outside the page', about: 'Bookmarks, comments, form fields, tags, links, page labels and named destinations that hold words no page shows.' },
+  'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box, and pages too damaged to read in full.' },
+  unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied, and dark annotations or form fields laid over text.' },
+  revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, with their words and images, old page content no page draws any more, page thumbnails drawn before it, and files cut off or damaged at the end.' },
+  hidden: { name: 'Hidden text', about: 'White, invisible, faint, tiny, squeezed, clipped, off-page or hidden-layer text, white text on white pictures, text in fonts that draw nothing, and form field values drawn in white.' },
+  outside: { name: 'Text outside the page', about: 'Bookmarks, comments, form fields, tags, links, scripts, page labels and named destinations that hold words no page shows.' },
   metadata: { name: 'Metadata', about: 'Author, title, comments and other document properties.' },
   attachments: { name: 'Attachments', about: 'Files embedded inside the PDF.' },
   widths: { name: 'Box widths', about: 'How many characters each box could hide. It never guesses words.' },
@@ -208,7 +208,7 @@ export function reportFileName(name) {
 
 /** Escape text for one Markdown line. */
 function md(text) {
-  return String(text ?? '').replace(/\s*\n\s*/g, ' ').replace(/[\\`*_[\]<>|#]/g, '\\$&').trim();
+  return String(text ?? '').replace(/\s*[\r\n]\s*/g, ' ').replace(/[\\`*_[\]<>|#]/g, '\\$&').trim();
 }
 
 function longestRun(text, ch) {
@@ -223,7 +223,7 @@ function longestRun(text, ch) {
 
 /** An inline code span that survives backticks in the text. */
 function codeSpan(text) {
-  const s = String(text ?? '').replace(/\s*\n\s*/g, ' ');
+  const s = String(text ?? '').replace(/\s*[\r\n]\s*/g, ' ');
   const fence = '`'.repeat(longestRun(s, '`') + 1);
   const pad = s.startsWith('`') || s.endsWith('`') ? ' ' : '';
   return `${fence}${pad}${s}${pad}${fence}`;

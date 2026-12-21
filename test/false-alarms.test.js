@@ -162,6 +162,18 @@ test('an opaque bar inside a transparent image still covers the text', async () 
   assert.equal(f[0].recovered, NAME);
 });
 
+test('a transparent glyph over an emoji picture is not invisible text', async () => {
+  // Quartz draws a colour emoji as a picture and lays its character over it
+  // at /ca 0, so it can be copied. A family emoji is clear between the figures,
+  // where the character's centre falls.
+  const objects = (pdf) => `/XObject << /Im1 ${rgbaImage(pdf, 16, 16, [230, 160, 40], (x) => (x >= 5 && x <= 8 ? 0 : 255))} 0 R >> /ExtGState << /Clear << /ca 0 >> >>`;
+  const r = await run([`${text(41, 461, 12, 'Emoji')}q 15 0 0 15 94 458 cm /Im1 Do Q\nq /Clear gs ${text(94, 461, 12, 'W')}Q\n`], objects);
+  assert.deepEqual(has(r, /Invisible|White text/), [], titles(r).join('; '));
+  // Without the picture, the same glyph is still invisible text.
+  const bare = await run([`${text(41, 461, 12, 'Emoji')}q /Clear gs ${text(94, 461, 12, 'W')}Q\n`], objects);
+  assert.equal(has(bare, /Invisible text/).length, 1, titles(bare).join('; '));
+});
+
 // ---- document properties
 
 test('a placeholder title such as Untitled is not reported', async () => {

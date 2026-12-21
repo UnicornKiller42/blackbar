@@ -109,15 +109,23 @@ test('folders are searched recursively for PDFs', async () => {
 test('--quiet prints only files with findings', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'blackbar-cli-'));
   try {
-    // A PDF with no findings at all: one page, no text, no boxes.
-    const pdf = [
-      '%PDF-1.4',
-      '1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj',
-      '2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj',
-      '3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>> endobj',
-      'trailer <</Root 1 0 R>>',
-      '%%EOF',
-    ].join('\n');
+    // A PDF with no findings at all: one page, no text, no boxes. It gets a
+    // real xref table and startxref, or the cut-off check would warn.
+    const objs = [
+      '1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n',
+      '2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\n',
+      '3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>> endobj\n',
+    ];
+    let pdf = '%PDF-1.4\n';
+    const offsets = objs.map((o) => {
+      const at = pdf.length;
+      pdf += o;
+      return at;
+    });
+    const xref = pdf.length;
+    pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (const at of offsets) pdf += `${String(at).padStart(10, '0')} 00000 n \n`;
+    pdf += `trailer <</Size ${objs.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF\n`;
     writeFileSync(join(dir, 'blank.pdf'), pdf);
     const loud = await run([join(dir, 'blank.pdf')]);
     assert.equal(loud.code, 0);

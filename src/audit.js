@@ -131,11 +131,15 @@ async function closeDocument(doc) {
   }
 }
 
-function plainError(err) {
+// A plain sentence for the person checking the file; what pdf.js said is
+// kept as the cause, as its wording is meant for developers.
+function plainError(err, fallback = 'This PDF could not be read. It may be damaged or use a feature blackbar can\'t read.') {
+  if (err?.plain) return err;
   const name = err?.name || '';
-  if (name === 'PasswordException') return new Error('This PDF is password-protected. Remove the password and try again.');
-  if (name === 'InvalidPDFException') return new Error('This file is not a PDF, or it is too damaged to read.');
-  return new Error(`This PDF could not be read${err?.message ? `: ${err.message}` : '.'}`);
+  let message = fallback;
+  if (name === 'PasswordException') message = 'This PDF is password-protected. Remove the password and try again.';
+  else if (name === 'InvalidPDFException') message = 'This file is not a PDF, or it is too damaged to read.';
+  return Object.assign(new Error(message, { cause: err }), { plain: true });
 }
 
 // ---------------------------------------------------------------- image pixels
@@ -214,9 +218,13 @@ const lightText = (run) => [0, 2, 4, 6].includes(run.mode % 8) && (run.lum > LIG
 // that, at its own and the image's opacity over a white page, is lighter than
 // LIGHT. Such an image is no background for white text. Only the pixel under
 // each glyph centre is read, so the white part of a picture that is dark
-// elsewhere counts as white. { runs, glyphs }: those runs, and every glyph of
-// a light run whose centre lands on a light pixel (for lines only partly on
-// white, see checkHidden). Null if the pixels are in a shape not handled.
+// elsewhere counts as white. Fully transparent text is left out: nothing of it
+// shows on any backdrop, and over a picture it is the picture's own text
+// (macOS lays each colour emoji's character over its bitmap at /ca 0, and the
+// centre of a family emoji falls between the figures). { runs, glyphs }:
+// those runs, and every glyph of a light run whose centre lands on a light
+// pixel (for lines only partly on white, see checkHidden). Null if the
+// pixels are in a shape not handled.
 function whiteUnderText(model, im, img) {
   const { width: w, height: h, kind, data } = img || {};
   const m = im.ctm;
@@ -247,7 +255,7 @@ function whiteUnderText(model, im, img) {
   };
   const runs = new Set(), glyphs = new Set();
   for (const run of model.runs) {
-    if (run.idx < im.idx || !lightText(run) || !overlaps(run.box, im.box)) continue;
+    if (run.idx < im.idx || !lightText(run) || run.alpha === 0 || !overlaps(run.box, im.box)) continue;
     let on = 0, light = true;
     for (const gi of run.glyphs) {
       const g = model.glyphs[gi];
@@ -904,6 +912,14 @@ async function readPage(pdfjs, page, n, ocConfig, docBands) {
   const opList = await page.getOperatorList({
     annotationMode: pdfjs.AnnotationMode?.ENABLE ?? 1,
   });
+  // Each character shown is kept with its box until the page is checked.
+  let shown = 0;
+  for (let i = 0; i < opList.fnArray.length; i++) {
+    if (opList.fnArray[i] === pdfjs.OPS.showText) shown += opList.argsArray[i]?.[0]?.length || 0;
+  }
+  if (shown > MAX_PAGE_GLYPHS) {
+    throw tooLarge(`Page ${n} of this PDF shows more than ${MAX_PAGE_GLYPHS.toLocaleString('en-US')} characters, too many for blackbar to check.`);
+  }
   const model = walkOperatorList(opList, { OPS: pdfjs.OPS, page, ocConfig, ...(docBands && { docBands }) });
   // All annotations, hidden ones included (Text outside the page reads
   // those too). pdf.js leaves out of its display list only those it does
@@ -2255,7 +2271,9 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     // Horizontal scaling of 0 (0 Tz) gives every glyph no width at all, so
     // the widths below can't be compared: a line of 3 or more letters drawn
     // that way is squeezed whole.
-    if (run.hs === 0 && run.m && ids.filter((i) => LETTER_OR_DIGIT.test(p.glyphs[i].ch)).length >= 3) {
+    // A matrix with no width along the line (0 0 0 12 Tm, or a cm that
+    // scales x to 0) does the same.
+    if ((run.hs === 0 || run.xs === 0) && run.m && ids.filter((i) => LETTER_OR_DIGIT.test(p.glyphs[i].ch)).length >= 3) {
       return run.glyphs.filter((i) => !underGlyphs.has(i)).map((i) => p.glyphs[i]);
     }
     if (!run.xs) return [];
@@ -2287,7 +2305,15 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   };
   const groups = new Map(); // category -> { runs, box }
   let scanned = false; // OCR over a scan whose pixels were read, with no black or grey bars found
-  let nearRects = null, nearShapes = null; // built on first use
+  let nearRects = null, nearShapes = null, nearStrokes = null; // built on first use
+  // A thick stroked line painted before run under (x, y): a title bar drawn
+  // as one wide line, a road or arrow in a diagram, the band of a thick
+  // frame, or a block of thin lines laid edge to edge. Only where its bands
+  // lie, so text beside the line or past its end is not on it.
+  const onStroke = (run, x, y) => {
+    nearStrokes ??= bandIndex(p.strokes || []);
+    return nearStrokes([x, y, x, y], (s) => s.idx < run.idx && !s.annot && !s.ocHidden && paintsColour(s) && contains(s.box, x, y) && paints(s, x, y)).length > 0;
+  };
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
     const gr = groups.get(cat);
@@ -2379,6 +2405,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       return (
         nearRects(at, beneath).length > 0 ||
         nearShapes(at, beneath).length > 0 ||
+        onStroke(run, cx, cy) ||
         p.images.some(
           (im) =>
             im.idx < run.idx && !im.annot && !im.ocHidden && !im.whiteUnder?.runs.has(run.idx) &&
@@ -2400,6 +2427,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
         return !(
           nearRects(at, beneath).length ||
           nearShapes(at, beneath).length ||
+          onStroke(run, cx, cy) ||
           p.images.some(
             (im) =>
               im.idx < run.idx && !im.annot && !im.ocHidden && !im.whiteUnder?.glyphs.has(gi) &&
@@ -2438,10 +2466,15 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     const strokes = mode === 1 || mode === 2 || mode === 5 || mode === 6;
     const blend = run.isolated ? null : run.blend;
     const shows = (lum, alpha) => alpha > 0 && alpha * onPaper(lum, blend) + (1 - alpha) <= LIGHT;
-    const fillShows = fills && shows(run.lum, run.alpha);
-    const strokeShows = strokes && !!run.strokeRgb && shows(luminance(run.strokeRgb), run.strokeAlpha);
-    const tone = fills ? run.lum : run.strokeRgb ? luminance(run.strokeRgb) : 1;
-    const alpha = fills ? run.alpha : run.strokeAlpha;
+    // Letters filled or outlined with a gradient or pattern show in its
+    // darkest colour; when its colours can't be read, they are taken to show.
+    const patternShows = (pat) => pat.alpha > 0 && (pat.lum == null || shows(pat.lum, pat.alpha));
+    const fillPat = fills ? run.fillPattern : null;
+    const strokePat = strokes && !run.strokeRgb ? run.strokePattern : null;
+    const fillShows = fills && (fillPat ? patternShows(fillPat) : shows(run.lum, run.alpha));
+    const strokeShows = strokes && (strokePat ? patternShows(strokePat) : !!run.strokeRgb && shows(luminance(run.strokeRgb), run.strokeAlpha));
+    const tone = fills ? (fillPat ? fillPat.lum ?? 0 : run.lum) : strokePat ? strokePat.lum ?? 0 : run.strokeRgb ? luminance(run.strokeRgb) : 1;
+    const alpha = fills ? (fillPat ? fillPat.alpha : run.alpha) : strokePat ? strokePat.alpha : run.strokeAlpha;
     const light = !fillShows && !strokeShows;
     // Light letters that would show on a dark backdrop (not faint ones).
     const white = tone > LIGHT && alpha > 0;
@@ -2468,7 +2501,8 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     }
     // On an icon-sized page, tiny text over a painted area is part of the
     // picture, such as the display of a device drawn on it.
-    if (run.size < tinySize(p.view) && !TRADEMARK.test(clean(run.str)) && !(iconPage(p.view) && onColour())) {
+    // Measured across the baseline, so text slanted flat counts too.
+    if (Math.min(run.size, run.tall ?? Infinity) < tinySize(p.view) && !TRADEMARK.test(clean(run.str)) && !(iconPage(p.view) && onColour())) {
       add('tiny', run);
       continue;
     }
@@ -2505,7 +2539,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     },
     invisible: {
       title: `Invisible text on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} set to draw nothing, and there is no scanned image under ${n === 1 ? 'it' : 'them'}. The text is still in the file and can be selected, copied or searched.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} set to draw nothing, or drawn so faint or in such a blend mode that nothing shows on the page, and there is no scanned image under ${n === 1 ? 'it' : 'them'}. The text is still in the file and can be selected, copied or searched.`,
       fix: "Delete the invisible text, or use Acrobat's Remove hidden information, then save as a new file.",
     },
     white: {
@@ -2520,7 +2554,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     },
     tiny: {
       title: `Text too small to read on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} set smaller than 2 points, which looks like a dot or nothing on the page. The text is still in the file and can be copied or searched.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} drawn smaller than 2 points, which looks like a dot or nothing on the page. The text is still in the file and can be copied or searched.`,
       fix: "Delete the tiny text, or use Acrobat's Remove hidden information, then save as a new file.",
     },
     squeezed: {
@@ -6900,6 +6934,175 @@ async function checkThumbnails(pdfjs, pages, raw, out) {
   }
 }
 
+// ---------------------------------------------------------------- damaged files
+
+const DAMAGE_FIX = 'Get an undamaged copy of the file, or open it in a PDF editor and save it as a new file, then check that file.';
+
+// Flate data read the way pdf.js reads it: the checksum at the end is not
+// needed, and bytes after the end of the data are ignored. The data, false
+// if it doesn't read, true if it can't be told.
+async function inflates(data) {
+  const raw = async (d) => {
+    try {
+      const out = new Response(new Blob([d]).stream().pipeThrough(new DecompressionStream('deflate-raw')));
+      return new Uint8Array(await out.arrayBuffer());
+    } catch {
+      return null;
+    }
+  };
+  const whole = await inflate(data);
+  if (whole) return whole;
+  if (typeof DecompressionStream !== 'function') return true; // can't tell
+  let ws = 0;
+  while (ws < data.length && PDF_WS.has(data[data.length - 1 - ws])) ws++;
+  if (ws === data.length) return true; // empty: nothing in it to miss
+  // pdf.js checks the two header bytes as zlib does.
+  if (data.length < 2 || (data[0] & 0x0f) !== 8 || ((data[0] << 8) | data[1]) % 31 || data[1] & 0x20) return false;
+  // The data ends before the line ends and a checksum of up to 4 bytes,
+  // which can themselves look like line ends. Browsers refuse bytes after
+  // the end, so try each end it could have.
+  if (ws > 60) return true; // can't tell
+  for (let k = 0; k <= ws + 4 && data.length - k > 2; k++) {
+    const out = await raw(data.subarray(2, data.length - k));
+    if (out) return out;
+  }
+  return false;
+}
+
+// Whether a chain of the filters readStream reads decodes, each Flate step
+// read as pdf.js reads it (see inflates).
+async function chainReads(names, data) {
+  for (const f of names) {
+    if (f === 'FlateDecode') data = await inflates(data);
+    else if (f === 'LZWDecode') data = lzwDecode(data, 1);
+    else if (f === 'RunLengthDecode') data = runLengthDecode(data);
+    else if (f === 'ASCII85Decode') data = ascii85(data);
+    else if (f === 'ASCIIHexDecode') data = asciiHex(data);
+    if (data === true) return true; // can't tell
+    if (!data) return false;
+  }
+  return true;
+}
+
+// pdf.js draws and reads a page whose drawing instructions don't decode
+// only as far as they go, and says nothing, so the page's text checks would
+// pass on what little was read. Name each such page.
+async function checkUnreadableContent(pages, raw, out) {
+  const src = raw.src();
+  if (encrypted(src)) return; // its streams are stored encrypted
+  const objs = await raw.objs();
+  for (const p of pages) {
+    if (!p.ref) continue;
+    const contents = entry(objs, objDict(objs, p.ref.num), 'Contents');
+    let bad = false;
+    for (const c of Array.isArray(contents) ? contents : [contents]) {
+      const num = c?.ref ?? c?.num;
+      const o = num != null ? objs.get(num) : null;
+      if (o?.stream == null) continue;
+      const s = streamBytes(src, raw.bytes, o.stream, num);
+      if (!s) continue;
+      const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(s.dict);
+      const names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[m[1]] || m[1]) : [];
+      if (!names.length || /\/DecodeParms\b/.test(s.dict)) continue;
+      if (names.every((n) => Object.values(STREAM_FILTERS).includes(n))) bad = !(await chainReads(names, s.data));
+      if (bad) break;
+    }
+    if (!bad) continue;
+    out.push({
+      check: 'under-box',
+      severity: 'warn',
+      page: p.n,
+      rect: null,
+      title: `Page ${p.n} is damaged and could only be read in part`,
+      detail: "The data that draws this page is damaged, so blackbar read it only as far as it goes. Text past the damage was not checked, on this page or in any other check, and a PDF reader may show more of it.",
+      fix: DAMAGE_FIX,
+    });
+  }
+}
+
+// ---------------------------------------------------------------- size limits
+//
+// The tab reading the file has a few GB of memory at most, and pdf.js
+// unpacks a stream whole before reading it. A file built to exhaust that (a
+// few kB of Flate data that unpacks to gigabytes, tens of thousands of
+// pages in one flat list, millions of characters on one page) is turned
+// away with one plain sentence instead of freezing or crashing the tab.
+
+const MAX_PAGES = 10000;
+const MAX_PAGE_GLYPHS = 300000;
+const MAX_UNPACKED = 256 * 1024 * 1024;
+const MAX_DEFLATE_RATIO = 1032; // the most Flate data can grow
+
+const tooLarge = (message) => Object.assign(new Error(message), { plain: true });
+
+// Whether Flate data unpacked through `flates` Flate steps in a row comes
+// to more than `cap` bytes. Counted as it streams, and stopped there.
+async function unpacksOver(data, flates, cap) {
+  if (typeof DecompressionStream !== 'function') return false;
+  let stream = new Blob([data]).stream();
+  for (let i = 0; i < flates; i++) stream = stream.pipeThrough(new DecompressionStream('deflate'));
+  const reader = stream.getReader();
+  let n = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return false;
+      n += value.length;
+      if (n > cap) return true;
+    }
+  } catch {
+    return n > cap;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+// Throws for a stream pdf.js would unpack whole that comes to more than
+// MAX_UNPACKED. Images are left out, as pdf.js reads only as many bytes as
+// their size needs, and so are attached files, which nothing here opens.
+// Only Flate can grow that far; ASCII85 or ASCIIHex in front of it shrink.
+async function checkUnpackedSizes(raw) {
+  const src = raw.src();
+  if (encrypted(src) || !/\/(?:FlateDecode|Fl)\b/.test(src)) return;
+  const objs = await raw.objs();
+  for (const [num, o] of objs) {
+    if (o.stream == null) continue;
+    const s = streamBytes(src, raw.bytes, o.stream, num);
+    if (!s || /\/Subtype\s*\/Image\b|\/Type\s*\/EmbeddedFile\b/.test(s.dict)) continue;
+    const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(s.dict);
+    const names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[m[1]] || m[1]) : [];
+    let k = 0;
+    while (k < names.length && /^ASCII(?:85|Hex)Decode$/.test(names[k])) k++;
+    const flates = names.slice(k);
+    if (!flates.length || !flates.every((f) => f === 'FlateDecode')) continue;
+    if (s.data.length * MAX_DEFLATE_RATIO ** flates.length <= MAX_UNPACKED) continue;
+    let data = s.data;
+    for (const f of names.slice(0, k)) data = data && (f === 'ASCII85Decode' ? ascii85(data) : asciiHex(data));
+    if (data && (await unpacksOver(data, flates.length, MAX_UNPACKED))) {
+      throw tooLarge(`This PDF holds compressed data that unpacks to more than ${MAX_UNPACKED >> 20} MB (object ${num}), too much for blackbar to check. A PDF reader may freeze on it too.`);
+    }
+  }
+}
+
+// A file cut off or damaged at its end: objects come after the last
+// pointer to the file's index, so pdf.js read it by searching for its
+// objects. Earlier saves can't be told apart from the current one then, and
+// whatever came after the cut is gone.
+function checkCutOff(raw, out) {
+  const src = raw.src();
+  const sx = src.lastIndexOf('startxref');
+  if (!/(?<![\d.])\d+\s+\d+\s+obj\b/.test(sx < 0 ? src : src.slice(sx))) return;
+  out.push({
+    check: 'revisions',
+    severity: 'warn',
+    page: null,
+    rect: null,
+    title: 'File is cut off or damaged at the end',
+    detail: "The end of this file, which lists its parts and closes each save, is missing or damaged, so blackbar found the parts by searching for them. Earlier versions saved in the file couldn't be compared with the current one, and anything after the damage was not checked.",
+    fix: DAMAGE_FIX,
+  });
+}
+
 // ---------------------------------------------------------------- main
 
 export async function audit(bytes, { pdfjs, onProgress } = {}) {
@@ -6908,14 +7111,30 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
   const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   setupWorker(pdfjs);
 
+  // The file's text and its objects read straight from the bytes, shared
+  // by the checks that need them and read at most once.
+  let srcText, objsRead;
+  const rawFile = {
+    src: () => (srcText ??= latin1(input)),
+    objs: () => (objsRead ??= rawObjects(rawFile.src(), input)),
+    bytes: input,
+  };
+
   let doc;
   try {
+    // Before pdf.js unpacks anything.
+    await checkUnpackedSizes(rawFile).catch((err) => {
+      if (err?.plain) throw err;
+    });
     doc = await openDocument(pdfjs, input.slice());
   } catch (err) {
     throw plainError(err);
   }
 
   try {
+    if (doc.numPages > MAX_PAGES) {
+      throw tooLarge(`This PDF has ${doc.numPages.toLocaleString('en-US')} pages, more than the ${MAX_PAGES.toLocaleString('en-US')} blackbar checks in one file. Split it into smaller files and check each.`);
+    }
     const findings = [];
     const total = doc.numPages + 1;
     let done = 0;
@@ -6927,15 +7146,6 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     } catch {
       ocConfig = null;
     }
-
-    // The file's text and its objects read straight from the bytes, shared
-    // by the checks that need them and read at most once.
-    let srcText, objsRead;
-    const rawFile = {
-      src: () => (srcText ??= latin1(input)),
-      objs: () => (objsRead ??= rawObjects(rawFile.src(), input)),
-      bytes: input,
-    };
 
     const pages = [];
     // Text per page of the current version (its words joined by spaces),
@@ -7023,7 +7233,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       try {
         p = await loadPage(pdfjs, doc, n, ocConfig, docBands);
       } catch (err) {
-        throw new Error(`Page ${n} of this PDF could not be read${err?.message ? `: ${err.message}` : '.'}`);
+        throw plainError(err, `Page ${n} of this PDF could not be read. It may be damaged.`);
       }
       pages.push(p);
       docAdvs.push(Float64Array.from(p.glyphs.filter((g) => !g.space && !p.runs[g.run].ocHidden && p.runs[g.run].size >= 2), (g) => g.adv));
@@ -7055,6 +7265,8 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     const revisions = await checkRevisions(pdfjs, input, doc, info, by.revisions, finalTextOnce, imageCtx);
     await checkUnusedContent(rawFile, finalTextOnce, by.revisions).catch(() => null);
     await checkThumbnails(pdfjs, pages, rawFile, by.revisions).catch(() => null);
+    await checkUnreadableContent(pages, rawFile, by['under-box']).catch(() => null);
+    checkCutOff(rawFile, by.revisions);
     tick();
 
     const status = (id) => {
@@ -7076,6 +7288,8 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       findings,
       stats: { ms: Math.round(t1 - t0), revisions, bytes: input.length, revisionImages: imageCtx.pairs },
     };
+  } catch (err) {
+    throw plainError(err);
   } finally {
     await closeDocument(doc);
   }

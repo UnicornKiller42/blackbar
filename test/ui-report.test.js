@@ -236,3 +236,12 @@ test('newer finding types: recovered text, form field values included, stays beh
   // The mark over no text recovers nothing, so it gets no entry.
   assert.ok(!on.includes('Finding 5,'));
 });
+
+test('report: a lone carriage return in a name or title cannot start a new Markdown line', opts, () => {
+  const report = { pageCount: 1, findings: [{ check: 'under-box', severity: 'leak', page: 1, title: 'Box\r# Injected title', detail: 'One\r- injected item' }] };
+  const md = app.buildReportText({ name: 'evil\r# Injected <img src=x onerror=alert(1)>.pdf', sha256: SHA, date: DATE, report });
+  assert.ok(!md.includes('\r'), 'no carriage return left');
+  assert.ok(md.includes('- File: `evil # Injected <img src=x onerror=alert(1)>.pdf`'));
+  assert.ok(md.includes('Box \\# Injected title'));
+  assert.ok(md.includes('One - injected item'));
+});
