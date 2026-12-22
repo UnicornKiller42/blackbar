@@ -49,6 +49,14 @@ test('control: d1 glyphs ignore a colour they set, so white text stays white', a
   assert.deepEqual(of(r, 'hidden').map((f) => f.title), ['White text on page 1']);
 });
 
+test('self-coloured Type3 text off the page or too small to read is still hidden', async () => {
+  const proc = '500 0 d0 0 g 0 0 450 700 re f';
+  const off = await run(build(proc, '0 g 1 0 0 1 700 0 Tm'));
+  assert.deepEqual(of(off, 'hidden').map((f) => [f.title, f.recovered]), [['Text outside the visible page on page 1', 'Witness Dana Whitlock']]);
+  const tiny = await run(build(proc, '0 g /F3 1 Tf'));
+  assert.deepEqual(of(tiny, 'hidden').map((f) => [f.title, f.recovered]), [['Text too small to read on page 1', 'Witness Dana Whitlock']]);
+});
+
 test('control: invisible text in self-coloured Type3 glyphs is still hidden', async () => {
   const r = await run(build('500 0 d0 0 g 0 0 450 700 re f', '3 Tr'));
   assert.deepEqual(of(r, 'hidden').map((f) => f.title), ['Invisible text on page 1']);

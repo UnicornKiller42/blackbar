@@ -103,8 +103,12 @@ ul { margin: 0; padding: 0; list-style: none; }
   white-space: nowrap;
   min-width: 0;
 }
+/* The name sets its own direction (dir="auto"), so a Hebrew or Arabic name
+   is cut at its own end. The slash floats left so it stays next to the
+   wordmark in either direction. */
 .filename:not(:empty)::before {
   content: "/";
+  float: left;
   color: var(--ink-3);
   margin-right: 12px;
 }
@@ -405,7 +409,7 @@ body.is-empty .workspace { grid-template-columns: 1fr; }
   background: var(--paper);
 }
 .finding[data-severity="leak"] .page-chip { border-color: rgba(217, 45, 32, 0.35); color: var(--leak); }
-.finding[data-severity="warn"] .page-chip { border-color: rgba(181, 71, 8, 0.35); color: var(--warn); }
+.finding[data-severity="warn"] .page-chip { border-color: rgba(181, 71, 8, 0.35); border-style: dashed; color: var(--warn); }
 
 .finding-title { min-width: 0; overflow-wrap: anywhere; }
 .finding-detail { margin-top: 3px; color: var(--ink-2); overflow-wrap: anywhere; }

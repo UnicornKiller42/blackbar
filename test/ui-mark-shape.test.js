@@ -53,3 +53,11 @@ test('the current warning in the list has a dashed edge, a leak a solid one', ()
   assert.equal(last('.finding.is-current[data-severity="warn"]', 'border-left-style'), 'dashed');
   assert.equal(last('.finding.is-current[data-severity="leak"]', 'border-left-style') ?? 'solid', 'solid');
 });
+
+test('a warning page chip in the list has a dashed border, a leak chip a solid one', () => {
+  // One check can hold both leaks and warnings, and the chip's colour was all
+  // that told them apart on screen.
+  assert.match(last('.page-chip', 'border'), /\bsolid\b/);
+  assert.equal(last('.finding[data-severity="warn"] .page-chip', 'border-style'), 'dashed');
+  assert.equal(last('.finding[data-severity="leak"] .page-chip', 'border-style') ?? 'solid', 'solid');
+});

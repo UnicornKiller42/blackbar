@@ -198,8 +198,9 @@ test('each finding in the list says whether it is a leak or a warning in words',
   const at = app.indexOf("const chip = span('page-chip'");
   assert.ok(at > 0, 'page chip not found');
   const block = app.slice(at, app.indexOf("head.append(chip", at));
-  // Only the chip's colour shows the severity, and one check can hold both
-  // leaks and warnings, so screen readers get it as text, as the outlines do.
+  // On screen the chip shows the severity by its colour and border style, and
+  // one check can hold both leaks and warnings, so screen readers get it as
+  // text, as the outlines do.
   assert.match(block, /const severity = span\('visually-hidden', f\.severity === 'leak' \? 'Leak, ' : 'Warning, '\)/);
   assert.match(block, /chip\.append\(short, severity, /);
   assert.match(read('src/viewer.js'), /f\.severity === 'leak' \? 'Leak' : 'Warning'/);
@@ -217,4 +218,24 @@ test('the page has one level-one heading, visually hidden, at the start of main'
   assert.match(html, /<main class="workspace">\s*<h1 /);
   const v = Number(read('sw.js').match(/const CACHE_VERSION = 'v(\d+)';/)[1]);
   assert.ok(v >= 160, 'cache version bumped for the heading');
+});
+
+test('file names set their own direction, so a right-to-left name is cut at its own end', () => {
+  // The top bar and the list of files cut a long name with an ellipsis at the
+  // end of the line. In the page's left-to-right direction that cut a Hebrew
+  // or Arabic name at its start and put ".pdf" on the wrong side.
+  const html = read('index.html');
+  assert.match(html, /<span class="filename" id="filename" dir="auto"/);
+  const app = read('src/app.js');
+  const at = app.indexOf("const name = span('file-name', entry.name);");
+  assert.ok(at > 0, 'file name in the list not found');
+  assert.match(app.slice(at, app.indexOf('row.append(', at)), /name\.dir = 'auto';/);
+  // The slash before the name stays next to the wordmark whatever the name's direction.
+  const css = read('style.css');
+  const rule = css.match(/\.filename:not\(:empty\)::before \{([^}]*)\}/);
+  assert.ok(rule, 'slash before the file name not found');
+  assert.match(rule[1], /float: left;/);
+  assert.match(rule[1], /margin-right: 12px;/);
+  const v = Number(read('sw.js').match(/const CACHE_VERSION = 'v(\d+)';/)[1]);
+  assert.ok(v >= 187, 'cache version bumped for the file name direction');
 });

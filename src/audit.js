@@ -1871,14 +1871,37 @@ function coversOf(p, a, covers) {
     .map((c) => c.box);
 }
 
+// A form field value as the reader shows it. A choice field's /V holds the
+// export value of each chosen option; an option given as [export display]
+// in /Opt shows its display text ("Texas" for "state_tx_01").
+function shownValue(a, v) {
+  if (a.fieldType !== 'Ch' || !Array.isArray(a.options)) return v;
+  const show = (x) => {
+    const d = a.options.find((o) => o && o.exportValue === x)?.displayValue;
+    return typeof d === 'string' ? d : x;
+  };
+  return Array.isArray(v) ? v.map(show) : typeof v === 'string' ? show(v) : v;
+}
+
+// Markup annotations whose comment (/Contents) a viewer opens in a pop-up,
+// by the name a finding gives them. Not redaction marks, whose note is read
+// under Text outside the page.
+const MARKUP_NOTES = new Map([
+  ['Text', 'sticky note'], ['FreeText', 'text box'], ['Highlight', 'highlight'], ['Underline', 'underline'],
+  ['Squiggly', 'squiggly underline'], ['StrikeOut', 'strikethrough'], ['Square', 'square'], ['Circle', 'circle'],
+  ['Polygon', 'polygon'], ['PolyLine', 'line'], ['Line', 'line'], ['Ink', 'ink drawing'], ['Stamp', 'stamp'],
+  ['Caret', 'caret'], ['FileAttachment', 'file attachment'], ['Sound', 'sound'],
+]);
+
 // Text an annotation carries: a form field's value or a comment's contents.
 function annotText(a) {
   if (a.subtype === 'Widget') {
     if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') return null; // checkbox states are not text
-    const v = Array.isArray(a.fieldValue) ? a.fieldValue.join(' ') : a.fieldValue;
+    const shown = shownValue(a, a.fieldValue);
+    const v = Array.isArray(shown) ? shown.join(' ') : shown;
     return typeof v === 'string' ? { kind: 'field', text: clean(v) } : null;
   }
-  if (a.subtype !== 'Text' && a.subtype !== 'FreeText') return null;
+  if (!MARKUP_NOTES.has(a.subtype)) return null;
   const t = a.contentsObj?.str || a.richText?.str || (Array.isArray(a.textContent) ? a.textContent.join(' ') : '');
   return { kind: 'comment', text: clean(t || '') };
 }
@@ -1905,7 +1928,7 @@ function checkAnnotText(p, out) {
       title: `${field ? 'Form field' : 'Comment'} text under a box on page ${p.n}`,
       detail: field
         ? `A form field under the box still holds a value. It is kept in the file, whatever the box hides, and any viewer can show or copy it.`
-        : `A ${a.subtype === 'FreeText' ? 'text box' : 'sticky note'} comment sits where the box is, and its text is still in the file. Anyone can open the comment or copy its text.`,
+        : `A ${MARKUP_NOTES.get(a.subtype)} comment sits where the box is, and its text is still in the file. Anyone can open the comment or copy its text.`,
       fix: field
         ? 'Clear or delete the form field (or flatten the form), redact the area with a tool that removes content, then save as a new file.'
         : 'Delete the comment, redact the area with a tool that removes content, then save as a new file.',
@@ -2566,9 +2589,6 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       }
     }
     const fills = mode === 0 || mode === 2 || mode === 4 || mode === 6;
-    // Type3 glyphs that paint themselves in a colour that shows on white
-    // paper: the text colour does not reach them.
-    if (fills && run.alpha > 0 && visibleGlyphs.every((g) => g.ownLum <= LIGHT)) continue;
     // Drawn over a fill, shape or image painted before it. Not one in a
     // layer that is switched off (it is not shown), and not an image that is
     // near white where this text sits (whiteUnderText), and not a stencil
@@ -2649,10 +2669,15 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     const patternShows = (pat) => pat.alpha > 0 && (pat.lum == null || shows(pat.lum, pat.alpha));
     const fillPat = fills ? run.fillPattern : null;
     const strokePat = strokes && !run.strokeRgb ? run.strokePattern : null;
-    const fillShows = fills && (fillPat ? patternShows(fillPat) : shows(run.lum, run.alpha));
+    // Type3 glyphs that paint themselves in their own colour: the text
+    // colour does not reach them, but its opacity and blend mode do. They
+    // can still be tiny, squeezed, clipped or off the page.
+    const own = fills && visibleGlyphs.every((g) => g.ownLum != null);
+    const ownLum = own ? Math.max(...visibleGlyphs.map((g) => g.ownLum)) : null;
+    const fillShows = fills && (own ? shows(ownLum, run.alpha) : fillPat ? patternShows(fillPat) : shows(run.lum, run.alpha));
     const strokeShows = strokes && (strokePat ? patternShows(strokePat) : !!run.strokeRgb && shows(luminance(run.strokeRgb), run.strokeAlpha));
-    const tone = fills ? (fillPat ? fillPat.lum ?? 0 : run.lum) : strokePat ? strokePat.lum ?? 0 : run.strokeRgb ? luminance(run.strokeRgb) : 1;
-    const alpha = fills ? (fillPat ? fillPat.alpha : run.alpha) : strokePat ? strokePat.alpha : run.strokeAlpha;
+    const tone = fills ? (own ? ownLum : fillPat ? fillPat.lum ?? 0 : run.lum) : strokePat ? strokePat.lum ?? 0 : run.strokeRgb ? luminance(run.strokeRgb) : 1;
+    const alpha = fills ? (fillPat && !own ? fillPat.alpha : run.alpha) : strokePat ? strokePat.alpha : run.strokeAlpha;
     const light = !fillShows && !strokeShows;
     // Light letters that would show on a dark backdrop (not faint ones).
     const white = tone > LIGHT && alpha > 0;
@@ -4568,7 +4593,13 @@ async function undrawnForms(objs, reached, stream) {
 // of the streams read. Illustrator's /AIPDFPrivateData blocks are its own
 // native file, compressed with no /Filter: binary that holds "BT", "Tj" and
 // "(" by chance, so a stream with many control bytes is not read as content.
-const binaryData = (data) => (data.match(/[\x01-\x08\x0b\x0e-\x1f\x7f]/g)?.length ?? 0) > 0.05 * data.length;
+// The data of inline images (BI, a dict of printable text, ID ... EI) is
+// left out of the count: their bytes are binary, the text around them not.
+const INLINE_IMAGE = /(?:^|\s)BI\s[\t\n\f\r\x20-\x7e]{0,2048}?\sID\s[\s\S]*?\sEI(?=[\s%/[<(]|$)/g;
+const binaryData = (data) => {
+  const d = data.replace(INLINE_IMAGE, ' ');
+  return (d.match(/[\x01-\x08\x0b\x0e-\x1f\x7f]/g)?.length ?? 0) > 0.05 * d.length;
+};
 const PIECE_DEPTH = 8; // dicts and arrays followed inside one /PieceInfo
 const PIECE_SKIP = /\/(?:LastModified|CreationDate|ModDate)(?![\w#.+-])\s*$/;
 async function pieceInfoText(objs, reached, stream, limit) {
@@ -5259,16 +5290,18 @@ async function checkUnlistedFiles(raw, out) {
     const nums = [...ef.values()].map((r) => r?.ref).filter((n) => n != null && isStream(n) && !claimed.has(n));
     if (!nums.length) continue;
     for (const n of nums) claimed.add(n);
-    files.push(named(deref(objs, spec.get('UF'))) || named(deref(objs, spec.get('F'))) || null);
+    // The keys pdf.js reads a name from, in its order.
+    files.push(['UF', 'F', 'Unix', 'Mac', 'DOS'].map((k) => named(deref(objs, spec.get(k)))).find(Boolean) || null);
   }
-  for (const n of loose) if (!claimed.has(n)) files.push(null);
-  if (!files.length) return;
+  // No list entry points at a loose stream, so it is never matched below.
+  const orphans = loose.filter((n) => !claimed.has(n)).map(() => null);
+  if (!files.length && !orphans.length) return;
 
   const reported = out.filter((f) => f.check === 'attachments');
   let unlisted;
   if (encrypted(src)) {
     // Names are stored encrypted: compare counts only.
-    const extra = files.length - reported.length;
+    const extra = files.length + orphans.length - reported.length;
     unlisted = extra > 0 ? Array(extra).fill(null) : [];
   } else {
     const have = new Map();
@@ -5276,14 +5309,16 @@ async function checkUnlistedFiles(raw, out) {
       const k = baseName(f.recovered);
       have.set(k, (have.get(k) || 0) + 1);
     }
+    // pdf.js lists a file with no name as "unnamed".
     unlisted = files.filter((name) => {
-      const k = name ? baseName(name) : null;
-      if (k && have.get(k) > 0) {
+      const k = (name && baseName(name)) || 'unnamed';
+      if (have.get(k) > 0) {
         have.set(k, have.get(k) - 1);
         return false;
       }
       return true;
     });
+    unlisted.push(...orphans);
   }
   const detail =
     'This PDF holds an embedded file that the attachments panel of most viewers does not list. It is either linked as an associated file of the document or a page, or it was left behind when an attachment was removed. Its bytes are still in the PDF, and anyone can take them out with a PDF tool; nothing in it has been redacted or checked.';
@@ -6697,9 +6732,12 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // field's value into a keystroke, format or calculate script.
         for (const [name, code] of scripts(a.actions)) add('action', p.n, code, rect, name);
         if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') continue;
-        const vals = [a.fieldValue, a.defaultFieldValue].map((v) => (Array.isArray(v) ? v.join(' ') : v));
-        for (const v of vals) add('field', p.n, v, rect);
+        const vals = [a.fieldValue, a.defaultFieldValue].map((v) => shownValue(a, v)).map((v) => (Array.isArray(v) ? v.join(' ') : v));
         const drawn = clean(p.runs.filter((r) => r.annot === a.id).map((r) => logicalOrder(r.str)).join(' '));
+        // A comb field draws its value one character per cell, so the page
+        // reads "1 0 1 1 5" for 10115: a value it draws, spaces aside, shows.
+        const cells = a.comb && !((a.annotationFlags || 0) & HIDDEN_ANNOT) && squash(clean(p.runs.filter((r) => r.annot === a.id && !r.ocHidden).map((r) => r.str).join('')));
+        for (const v of vals) if (!(cells && typeof v === 'string' && squash(clean(v)) === cells)) add('field', p.n, v, rect);
         const said = vals.filter((v) => typeof v === 'string').map(clean);
         if (drawn && !said.includes(drawn)) add('appearance', p.n, drawn, rect);
         const num = /^(\d+)R/.exec(a.id || '');

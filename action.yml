@@ -5,17 +5,24 @@ branding:
   color: gray-dark
 inputs:
   path:
-    description: PDF files or folders to check, separated by spaces.
+    description: >-
+      PDF files or folders to check, separated by spaces. Globs work:
+      outgoing/**/*.pdf reaches every folder depth, and a word ending in **
+      reads as ending in *, so docs/** gives what docs/* gives. On a bash
+      before 4, such as a self-hosted macOS runner's, ** reaches one folder only.
+      Like any bash glob, * and ** skip hidden folders and files, and ** doesn't
+      go into a symbolic link to a folder. A folder named on its own, such as
+      outgoing/, is searched to every depth, hidden folders and links included.
     required: true
   fail-on:
-    description: "Lowest severity that fails the step: leak, warn or none."
+    description: "Lowest severity that fails the step: leak, warn or none. Empty means leak."
     default: leak
   sarif:
     description: >-
       Optional file to write a SARIF 2.1.0 log to, for
       github/codeql-action/upload-sarif. Recovered text is never included.
-      The file is written even when no PDF is found, so the upload step
-      still has a log to read.
+      The file is written even when no PDF is found or path is empty, so
+      the upload step still has a log to read.
     required: false
     default: ''
 runs:
@@ -34,4 +41,20 @@ runs:
         if [ -n "$BLACKBAR_SARIF" ]; then sarif=("--sarif=$BLACKBAR_SARIF"); fi
         # Word-splitting on purpose: path takes several space-separated entries.
         # "--" ends the options: a path word starting with "-" stays a path.
-        node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "$BLACKBAR_FAIL_ON" "${sarif[@]}" -- $BLACKBAR_PATHS
+        # An empty fail-on (a workflow passing on an unset input) is the default.
+        # "**" in a glob reaches every folder depth, not one folder only.
+        # Bash before 4 has no globstar; there "**" stays one folder deep.
+        shopt -s globstar 2>/dev/null || true
+        # With globstar a word ending in "**" lists every file below, so a
+        # README.md there was read as a PDF and failed the step. It ends in
+        # "*" instead, as before: the folders it lists are searched to every depth.
+        set -f
+        paths=()
+        for word in $BLACKBAR_PATHS; do
+          case $word in '**' | */'**') word="${word%'**'}*" ;; esac
+          set +f
+          paths+=($word)
+          set -f
+        done
+        set +f
+        node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "${BLACKBAR_FAIL_ON:-leak}" "${sarif[@]}" -- "${paths[@]}"

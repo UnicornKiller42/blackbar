@@ -188,15 +188,25 @@ test('README says a "Check incomplete" result exits 0 unless --fail-on warn', ()
   assert.match(input, /Check incomplete[^|]*only `warn` fails the step/);
 });
 
+test('README names pages left out of the page count among the causes of "Check incomplete"', () => {
+  // checkPageCount in src/audit.js reports "Pages left out of the page count", which isUnread counts.
+  const full = readme.match(/^Folders are searched recursively.*$/m)[0];
+  assert.match(full, /read only in part \([^)]*pages left out of the page count\)/);
+  const row = readme.match(/^\| Incomplete .*$/m)[0];
+  assert.match(row, /pages are left out of the page count/);
+});
+
 test('README names the fields of a --json line and of SARIF result properties', () => {
   // The JSON line is the report from audit() in src/audit.js plus file and
   // sha256; sarifResult in bin/blackbar.mjs fills the SARIF properties.
   const json = readme.match(/^Each `--json` line has.*$/m)?.[0];
   assert.ok(json, 'README does not describe the fields of a --json line');
-  for (const field of ['pageCount', 'pages', 'checks', 'findings', 'stats', 'skipped', 'status', 'na', 'severity', 'page', 'rect', 'rects', 'recovered']) {
+  for (const field of ['pageCount', 'pages', 'checks', 'findings', 'stats', 'skipped', 'status', 'na', 'severity', 'page', 'rect', 'rects', 'chars', 'recovered']) {
     assert.ok(json.includes(`\`${field}`), `--json fields leave out ${field}`);
   }
   assert.match(json, /no verdict field/);
+  // checkWidths in src/audit.js adds chars to each Box widths finding.
+  assert.match(json, /A Box widths finding also has `chars`, the number of characters the box fits/);
   const sarif = readme.match(/^`--format sarif` prints one.*$/m)[0];
   for (const prop of ['severity', 'fix', 'page', 'rect', 'recovered']) {
     assert.ok(sarif.includes(`\`${prop}\``), `SARIF properties leave out ${prop}`);
@@ -226,4 +236,66 @@ test('docs say an image pdf.js decodes in over 3 seconds counts as unread', () =
     assert.match(text, /3 seconds to decode each image[^.]*counts as unread/, `${name} leaves out the image decode wait`);
     assert.match(text, /instead of a leak, and no black or grey bars are looked for in it/, `${name} does not say a slow scan loses its bar check`);
   }
+});
+
+test('docs say a redaction mark in a gap cut out of a line raises nothing', () => {
+  // checkUnapplied in src/audit.js skips a Redact mark with no text under it
+  // when cutOut finds the line running into it from both sides (PDFKit).
+  assert.match(read('src/audit.js'), /if \(!hasText && cutOut\(p, boxes\)\) continue;/, 'update the docs: kept marks are reported again');
+  const readmeText = readme.match(/\*\*Unapplied redactions\.\*\*.*/)[0];
+  const page = html.match(/<section[^>]*\bid="unapplied"[\s\S]*?<\/section>/)[0];
+  for (const [name, text] of [['README.md', readmeText], ['how-it-works.html', page]]) {
+    assert.match(text, /gap cut out of a line[^.]*raises nothing|raises nothing[^.]*gap cut out of a line/, `${name} says every mark with no text under it is a warning`);
+  }
+});
+
+test('the Preview section does not say blackbar skips bookmarks', () => {
+  // checkOutside in src/audit.js reads bookmark titles (source "outline").
+  assert.ok(!/blackbar does not read them/.test(html), 'how-it-works.html says blackbar does not read bookmarks');
+});
+
+test('docs list what is not read in an encrypted file', () => {
+  // checkOutside skips rawText and rawFields in an encrypted file, and
+  // checkUnreadableContent returns before looking at its pages.
+  const readmeText = readme.match(/\*\*Other places text can hide\.\*\*.*/)[0];
+  const page = html.replace(/<[^>]*>/g, '');
+  for (const [name, text] of [['README.md', readmeText], ['how-it-works.html', page]]) {
+    for (const part of [/hidden annotations?/, /rich-text/, /tooltip of a parent field/, /open action/, /name, tooltip and scripts of a form field with no widget/]) {
+      assert.match(text, new RegExp(`encrypted file[^.]*${part.source}`), `${name} leaves ${part.source} out of what an encrypted file hides`);
+    }
+  }
+  const damaged = readme.match(/\*\*Damaged files\.\*\*.*/)[0];
+  assert.match(damaged, /own content streams[^.]*form XObject[^.]*encrypted file damaged pages are not looked for/);
+  assert.match(page, /does not look for damaged pages in an encrypted file/);
+});
+
+test('README says short Latin words must match a whole word', () => {
+  // squashMatch in src/audit.js: LONG_KEY letters for Latin words.
+  assert.equal(Number(read('src/audit.js').match(/const LONG_KEY = (\d+);/)[1]), 6, 'update the docs: the squashed-text word length changed');
+  assert.match(readme, /Latin words of six letters or more, are also looked for inside the page text/);
+});
+
+test('docs say choice fields are read by the text they show and comb fields by their cells', () => {
+  for (const [name, text] of [['README.md', readme], ['how-it-works.html', html]]) {
+    assert.match(text, /read by the text it shows, not the (?:export value|code) it stores/, `${name} does not say a choice field is read by its display text`);
+    assert.match(text, /comb field, which draws its value one character per cell/, `${name} does not say a comb field counts as shown`);
+  }
+});
+
+test('README gives JSON rects in PDF user space, before /Rotate', () => {
+  // readPage in src/audit.js starts every box at the identity matrix: no
+  // viewport, no CropBox shift and no /Rotate, so rect is in user space.
+  assert.doesNotMatch(readme, /from the bottom-left corner of the page/);
+  assert.match(readme, /each `\[x0, y0, x1, y1\]` in PDF user space: points from the page's own 0,0, before any `\/Rotate` is applied/);
+  assert.match(readme, /only when its MediaBox and CropBox start at 0,0 and it isn't rotated, and the JSON doesn't say whether a page is rotated/);
+});
+
+test('README says a JSON finding with rects has rect too, and rect can be null or missing', () => {
+  // Every finding with rects in src/audit.js sets rect as well; whole-file
+  // findings set rect: null, and checkUnderBox's stroke-limit warning and
+  // checkThumbnails' warning for a thumbnail it can't decode set none.
+  const json = readme.match(/^Each `--json` line has.*$/m)[0];
+  assert.doesNotMatch(json, /as `rect`, or `rects` for several pieces/);
+  assert.match(json, /as `rect`, with `rects` as well, one box per piece, for a finding in several pieces/);
+  assert.match(json, /`rect` is `null` when a finding has no one place on the page, and a "Too many stroked lines to check" warning, or a page thumbnail warning that marks no box, has no `rect` at all/);
 });

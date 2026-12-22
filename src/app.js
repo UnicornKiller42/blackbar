@@ -55,14 +55,23 @@ export function orderedChecks(report) {
 export const VERDICT_TEXT = {
   leak: 'Hidden text can still be copied out of this file; click a finding below to see where it is on the page and what it says, then fix the source file and check again.',
   leakScan: "The scan's text layer (the searchable text a scanner adds) still holds words under a black bar, so anyone can copy them out; click the finding below to see where and what, then fix the source file and check again.",
+  leakScanMany: "The scan's text layer (the searchable text a scanner adds) still holds words under black bars, so anyone can copy them out; click a finding below to see where and what, then fix the source file and check again.",
   warn: 'No leak was found, but blackbar can\'t judge some spots on its own; open each warning below to see what it found and why, and decide for yourself before you publish.',
-  warnScan: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the black bars, but it is still in the file, so read the warning below before you publish.",
+  warnScanBar: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the bar, but it is still in the file, so read the warning below before you publish.",
+  warnScan: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the bars, but it is still in the file, so read the warning below before you publish.",
+  warnScanMany: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the bars, but it is still in the file, so read the warnings below before you publish.",
   incomplete: "Part of this file couldn't be read, so blackbar checked only the rest and found no leak there; open the warnings below, then get a complete copy of the file and check that before you publish.",
   pass: "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, text outside the page, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
 };
 
-const isScanLeak = (f) => /black bar in a scanned page/i.test(f.title || '');
+const isScanLeak = (f) => /^Words under a black bar in a scanned page/i.test(f.title || '');
 const isScanNoise = (f) => /^Scanned page: nothing readable/i.test(f.title || '');
+// The sentence for scan warnings: one warning per page, each of 1 or more
+// bars ("under 2 black bars"), black, grey or both.
+function warnScanText(warns) {
+  if (warns.length > 1) return VERDICT_TEXT.warnScanMany;
+  return /^Scanned page: nothing readable under 1 /i.test(warns[0].title) ? VERDICT_TEXT.warnScanBar : VERDICT_TEXT.warnScan;
+}
 // Findings that say part of the file was never read, so a clean result
 // covers only the rest of it.
 const isUnread = (f) => /^File is cut off or damaged at the end$|^Page \d+ is damaged and could only be read in part$|^Page \d+ nests content too deep to read in full$|^Page \d+ has too many drawing instructions to read$|^Pages left out of the page count$/.test(f.title || '');
@@ -78,7 +87,9 @@ export function verdictFor(report) {
     let line = plural(leaks.length, 'leak');
     if (pages.size) line += ` on ${plural(pages.size, 'page')}`;
     if (offPage) line += pages.size ? ' and in the file data' : ' in the file data';
-    let sub = leaks.every(isScanLeak) ? VERDICT_TEXT.leakScan : VERDICT_TEXT.leak;
+    // A scan gives one leak per bar, and one warning per page of bars.
+    const scan = leaks.length === 1 ? VERDICT_TEXT.leakScan : VERDICT_TEXT.leakScanMany;
+    let sub = leaks.every(isScanLeak) ? scan : VERDICT_TEXT.leak;
     if (warns.length) sub += ` There ${warns.length === 1 ? 'is' : 'are'} also ${plural(warns.length, 'warning')} to look at.`;
     return { tone: 'leak', line, sub };
   }
@@ -89,7 +100,7 @@ export function verdictFor(report) {
     return {
       tone: 'warn',
       line: `No leaks, ${plural(warns.length, 'warning')} to review`,
-      sub: warns.every(isScanNoise) ? VERDICT_TEXT.warnScan : VERDICT_TEXT.warn,
+      sub: warns.every(isScanNoise) ? warnScanText(warns) : VERDICT_TEXT.warn,
     };
   }
   return { tone: 'pass', line: 'No leaks found by these checks', sub: VERDICT_TEXT.pass };
@@ -282,17 +293,35 @@ export function batchStatusLine(entries, ms) {
 
 const STATUS_LABEL = { leak: 'Leak', warn: 'Warning', pass: 'Passed', na: 'Not applicable' };
 
-/** blackbar-report-<name>.md, with the name reduced to plain file-name characters. */
+/**
+ * blackbar-report-<name>.md, with the name reduced to letters and digits of
+ * any script, '_', '.' and '-'. Accents on Latin letters are folded
+ * ("Résumé" gives "Resume"). The name is cut at 80 letters, and short
+ * enough that the whole file name takes at most 200 UTF-8 bytes (ext4 and
+ * APFS allow 255), always between whole letters (grapheme clusters), so a
+ * letter keeps its accents and vowel signs.
+ */
+const REPORT_NAME_BYTES = 200;
+
 export function reportFileName(name) {
-  const base = String(name || '')
+  const trim = (s) => s.replace(/-{2,}/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  const folded = String(name || '')
     .replace(/\.pdf$/i, '')
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
-    .replace(/[^\w.-]+/g, '-')
-    .replace(/-{2,}/g, '-')
-    .replace(/^[-.]+|[-.]+$/g, '')
-    .slice(0, 80);
-  return `blackbar-report-${base || 'file'}.md`;
+    .replace(/(\p{Script=Latin})[̀-ͯ]+/gu, '$1')
+    .replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, '-')
+    .normalize('NFC');
+  const prefix = 'blackbar-report-';
+  const utf8 = new TextEncoder();
+  let room = REPORT_NAME_BYTES - utf8.encode(`${prefix}.md`).length;
+  let cut = '';
+  let count = 0;
+  for (const { segment } of new Intl.Segmenter().segment(trim(folded))) {
+    room -= utf8.encode(segment).length;
+    if (++count > 80 || room < 0) break;
+    cut += segment;
+  }
+  return `${prefix}${trim(cut) || 'file'}.md`;
 }
 
 /**
@@ -397,10 +426,13 @@ export function buildReportText({ name, sha256, date, report, includeRecovered =
       out.push(`### ${md(nameOf.get(f.check) || f.check || 'Other')}`, '');
     }
     out.push(`${n}. **${whereOf(f)}** (${f.severity === 'leak' ? 'Leak' : 'Warning'}): ${md(f.title)}`);
+    // A paragraph stays in the list item only when indented as far as the
+    // item's text: 3 spaces after "9. ", 4 after "10. ".
+    const pad = ' '.repeat(`${n}. `.length);
     const chars = Number.isFinite(f.chars) ? `Fits about ${plural(Math.round(f.chars), 'character')}.` : '';
     const detail = [md(f.detail), chars].filter(Boolean).join(' ');
-    if (detail) out.push('', `   ${detail}`);
-    if (f.fix) out.push('', `   How to fix: ${md(f.fix)}`);
+    if (detail) out.push('', `${pad}${detail}`);
+    if (f.fix) out.push('', `${pad}How to fix: ${md(f.fix)}`);
     out.push('');
   }
 
@@ -803,6 +835,8 @@ function init() {
       const glyph = span('glyph', s.glyph);
       glyph.setAttribute('aria-hidden', 'true');
       const name = span('file-name', entry.name);
+      // A Hebrew or Arabic name reads right to left and is cut at its own end.
+      name.dir = 'auto';
       name.title = showBidi(entry.name);
       row.append(glyph, name, span('file-sum', s.text));
       row.addEventListener('click', () => {
@@ -931,8 +965,10 @@ function init() {
     head.dataset.index = String(index);
     // Screen readers skip an aria-label on a plain span, so the chip reads
     // its name from visually hidden text and hides the short "p.3" instead.
-    // The chip's colour is all that tells a leak from a warning in the list,
-    // and one check can hold both, so the severity is said in words too.
+    // On screen the chip tells a leak from a warning by its colour and its
+    // border, solid for a leak and dashed for a warning, as the outlines on
+    // the page do. One check can hold both, so the severity is said in words
+    // too.
     const chip = span('page-chip');
     const short = span(null, f.page != null ? `p.${f.page}` : 'file');
     short.setAttribute('aria-hidden', 'true');

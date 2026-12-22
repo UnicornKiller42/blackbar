@@ -276,6 +276,15 @@ test('binary Illustrator private data that happens to look like text raises noth
   assert.deepEqual(unused(await run(withPieceInfo(text))).map((x) => x.recovered), [NAME]);
 });
 
+// Illustrator can keep a page with an inline image (BI ... ID ... EI) in its
+// private data: the image bytes are binary, the text around them is not.
+test('private page content with a binary inline image is still read for text', async () => {
+  const pixels = Array.from({ length: 400 }, (_, i) => String.fromCharCode(1 + (i % 8))).join('');
+  const image = `q 20 0 0 20 300 300 cm BI /W 20 /H 20 /BPC 8 /CS /G ID ${pixels} EI Q\n`;
+  const withImage = (pdf) => `<< /Illustrator << /Private ${pdf.add(stream('', image + BEFORE))} 0 R >> >>`;
+  assert.deepEqual(unused(await run(withPieceInfo(withImage))).map((x) => x.recovered), [NAME]);
+});
+
 // A form drawn only by a pattern, whose text pdf.js does not read as page
 // text: under a name spelt with a #-escape, or from a form that is not
 // contentLike because its resources hold an inline shading.

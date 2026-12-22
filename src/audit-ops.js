@@ -655,23 +655,35 @@ function blankProcs(procs, opName) {
 }
 
 // The Type3 glyph procedures (by name) that start with d0 and set their own
-// fill colour before they paint: their letters show in that colour, not in
+// fill or stroke colour before they paint: their letters show in that colour, not in
 // the text colour (a d1 procedure's colour operators are ignored). Each
-// maps to the luminance of the darkest colour it paints in. null when none.
+// maps to the luminance of the darkest colour it paints in: a path in its
+// fill colour, its stroke colour or both, as it is painted. null when none.
 function ownColourProcs(procs, opName) {
   if (!procs || typeof procs !== 'object') return null;
   let out = null;
   for (const [key, list] of procs instanceof Map ? procs.entries() : Object.entries(procs)) {
     const fns = list?.fnArray;
     if (!fns?.length || opName[fns[0]] !== 'setCharWidth') continue;
-    let rgb = null, lum = Infinity;
+    let rgb = null, strokeRgb = null, lum = Infinity;
     for (let k = 1; k < fns.length; k++) {
       const op = opName[fns[k]];
+      const paint = op === 'constructPath' ? opName[list.argsArray?.[k]?.[0]] : null;
+      // The colours this operator paints in: a stroked path in the stroke
+      // colour, a filled one in the fill colour, anything else in the fill.
+      let used = null;
+      if (paint === 'endPath') used = [];
+      else if (paint) {
+        used = STROKE_OPS.has(paint) ? [strokeRgb] : [];
+        if (FILL_OPS.has(paint) || !STROKE_OPS.has(paint)) used.push(rgb);
+      }
       if (/^setFill(RGB|Gray|CMYK)?Color(N)?$/.test(op)) rgb = parseColor(list.argsArray?.[k]);
-      else if (op === 'constructPath' ? opName[list.argsArray?.[k]?.[0]] !== 'endPath' : PAINTS.test(op ?? '')) {
+      else if (/^setStroke(RGB|Gray|CMYK)?Color(N)?$/.test(op)) strokeRgb = parseColor(list.argsArray?.[k]);
+      else if (used ? used.length : PAINTS.test(op ?? '')) {
         // Something painted in the text colour, or in a pattern: not proven.
-        if (!rgb) { lum = Infinity; break; }
-        lum = Math.min(lum, luminance(rgb));
+        const colours = used ?? [rgb];
+        if (colours.includes(null)) { lum = Infinity; break; }
+        lum = Math.min(lum, ...colours.map(luminance));
       }
     }
     if (lum !== Infinity) (out ||= new Map()).set(key, lum);
@@ -679,17 +691,40 @@ function ownColourProcs(procs, opName) {
   return out;
 }
 
+// A Type3 font's glyphs are drawn in their own glyph space, which the font
+// matrix maps onto text space, so their height is the FontBBox height times
+// the matrix's d: 700 units at 0.012 are 8.4 Tf units, where the usual 0.001
+// gives 0.7. The matrix alone does not tell it: Cairo and others write
+// [1 0 0 1 0 0] with glyphs about one unit tall. Taken only when the matrix
+// is not near the usual 0.001 scale and the bbox gives a height (pdf.js
+// reads it from the glyphs when FontBBox is all zeros) far from one em:
+// { em, ascent, descent } with ascent and descent as parts of em. Else null,
+// and the glyphs are taken as one em tall.
+function type3Height(f) {
+  const fy = f?.fontMatrix?.[3];
+  const bb = f?.bbox;
+  if (!f?.isType3Font || !Number.isFinite(fy) || fy === 0) return null;
+  if (Math.abs(fy) * 1000 >= 0.5 && Math.abs(fy) * 1000 <= 2) return null;
+  if (!Array.isArray(bb) || bb.length !== 4 || !bb.every(Number.isFinite)) return null;
+  const lo = Math.min(bb[1], bb[3]), hi = Math.max(bb[1], bb[3]);
+  const em = (hi - lo) * Math.abs(fy);
+  if (!(em > 0) || (em >= 0.5 && em <= 2)) return null;
+  return { em, ascent: hi / (hi - lo), descent: lo / (hi - lo) };
+}
+
 function fontInfo(page, id, cache, opName) {
   if (cache.has(id)) return cache.get(id);
-  let info = { fm: 0.001, ascent: 0.8, descent: -0.2, vertical: false };
+  let info = { fm: 0.001, em: 1, ascent: 0.8, descent: -0.2, vertical: false };
   try {
     if (page.commonObjs.has(id)) {
       const f = page.commonObjs.get(id);
       const fm = f?.fontMatrix?.[0];
+      const t3 = type3Height(f);
       info = {
         fm: typeof fm === 'number' && fm !== 0 ? fm : 0.001,
-        ascent: f?.ascent > 0 && f.ascent < 1.5 ? f.ascent : 0.8,
-        descent: f?.descent < 0 && f.descent > -1 ? f.descent : -0.2,
+        em: t3?.em ?? 1,
+        ascent: t3?.ascent ?? (f?.ascent > 0 && f.ascent < 1.5 ? f.ascent : 0.8),
+        descent: t3?.descent ?? (f?.descent < 0 && f.descent > -1 ? f.descent : -0.2),
         vertical: !!f?.vertical,
         // A font matrix that turns glyphs upside down (a Type3 font with a
         // negative d) hangs them below the baseline.
@@ -937,12 +972,12 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       strokePattern: g.strokePattern ? { lum: g.strokePatternDark, alpha: g.smask ? 0 : g.strokeAlpha } : null,
       blend: g.blend,
       isolated: g.isolated,
-      size: Math.abs(size) * Math.hypot(m[2], m[3]),
+      size: Math.abs(size) * fi.em * Math.hypot(m[2], m[3]),
       xs: fi.vertical ? null : Math.hypot(m[0], m[1]), // device length of one text-space unit along the line
       // The line's height across the baseline on the page. A matrix that
       // slants the letters flat onto their baseline (12 0 12 0 Tm) keeps
       // size at 12 but draws them 0 tall.
-      tall: fi.vertical || !Math.hypot(m[0], m[1]) ? null : (Math.abs(size) * Math.abs(m[0] * m[3] - m[1] * m[2])) / Math.hypot(m[0], m[1]),
+      tall: fi.vertical || !Math.hypot(m[0], m[1]) ? null : (Math.abs(size) * fi.em * Math.abs(m[0] * m[3] - m[1] * m[2])) / Math.hypot(m[0], m[1]),
       hs: g.hs, // horizontal scaling (Tz / 100): 0 squashes every glyph to no width
       // text space to the page: a glyph's own box is m over [tx, yLo, tx + tw, yHi].
       // Not in vertical writing, where glyphs stack down the column.
@@ -959,8 +994,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     // A negative font size, like a flipped font matrix, turns the glyphs a
     // half turn: they hang below the baseline, descenders on top.
     const down = (size < 0) !== !!fi.flipped;
-    const yLo = ty + g.rise + (down ? -fi.ascent : fi.descent) * Math.abs(size);
-    const yHi = ty + g.rise + (down ? -fi.descent : fi.ascent) * Math.abs(size);
+    const yLo = ty + g.rise + (down ? -fi.ascent : fi.descent) * Math.abs(size) * fi.em;
+    const yHi = ty + g.rise + (down ? -fi.descent : fi.ascent) * Math.abs(size) * fi.em;
     run.yLo = yLo;
     run.yHi = yHi;
     // Characters joined once at the end: a string grown one character at a

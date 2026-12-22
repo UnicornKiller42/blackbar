@@ -8,9 +8,9 @@
 // 2 a file could not be read, no PDF was found, the --sarif file could not be
 // written, or bad usage.
 
-import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { showBidi } from '../src/bidi.js';
 
@@ -32,7 +32,7 @@ Options:
                      SARIF 2.1.0 log for all files, for GitHub code scanning).
   --sarif <file>     Also write a SARIF 2.1.0 log to <file>, next to the
                      normal output. Use --sarif=<file> for a name that
-                     starts with "-".
+                     starts with "-". A PDF is never written over.
   --show-recovered   Include the recovered text (in JSON, SARIF and the plain
                      output). Handle the output like the unredacted document.
   --fail-on <level>  leak (default), warn or none. Exit 1 if any finding is at
@@ -45,6 +45,10 @@ In GitHub Actions (GITHUB_ACTIONS=true) each finding is also printed as an
 ::error or ::warning workflow command, so it shows as an annotation. Not
 with --json or --format sarif, which keep stdout machine-readable.
 
+Colour is used only on a terminal, for stdout and stderr each. NO_COLOR set
+to any non-empty value turns it off. pdf.js's own "Warning: ..." lines on
+stderr are left out unless BLACKBAR_DEBUG is set to a non-empty value.
+
 Exit codes:
   0  no findings at or above --fail-on
   1  findings at or above --fail-on
@@ -53,7 +57,11 @@ Exit codes:
      An unreadable file gives 2 even when other files have findings.
 
 A file read only in part ("Check incomplete") has only warnings, so it exits
-0 under the default --fail-on leak. Use --fail-on warn to make it fail.
+0 under the default --fail-on leak. Use --fail-on warn to make it fail. The
+warnings that make a check incomplete are "File is cut off or damaged at the
+end", "Page N is damaged and could only be read in part", "Page N nests
+content too deep to read in full", "Page N has too many drawing instructions
+to read" and "Pages left out of the page count".
 
 "No leaks found by these checks" is the strongest result it gives, and it
 never promises more than that.
@@ -81,12 +89,18 @@ process.stdout.on('error', (err) => {
 // text, error messages) must not carry control characters to a terminal or a
 // CI log: a newline could start a GitHub workflow command, an ESC a terminal
 // escape sequence. They are shown as \xNN or \uNNNN instead, and bidi
-// controls, which turn the rest of a line round, as [U+202E].
+// controls, which turn the rest of a line round, as [U+202E]. The GitHub
+// runner also reads an older command syntax, "##[error]text", anywhere on a
+// line and on stderr too, so its "[" is shown as \x5b.
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 const clean = (s) => showBidi(s).replace(CONTROL, (c) => {
   const n = c.charCodeAt(0);
   return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u${n.toString(16).padStart(4, '0')}`;
-});
+}).replace(/##\[/g, '##\\x5b');
+
+// JSON on stdout reaches the Actions log too. "#" only occurs inside its
+// strings, where "[" written as \u005b reads back the same.
+const jsonForLog = (json) => json.replace(/##\[/g, '##\\u005b');
 
 // Node's errors from reading a file, as plain sentences. Node reads at most
 // 2 GB into memory at once.
@@ -107,7 +121,25 @@ const WRITE_ERRORS = {
   EPERM: 'permission denied. Give a path you can write to.',
   EROFS: 'the disk is read-only. Give a path on a writable disk.',
   ENOSPC: 'the disk is full. Free some space or give a path on another disk.',
+  ISPDF: 'it is a PDF, and blackbar never writes over one. Give another name, such as results.sarif.',
 };
+
+// Whether file is a PDF already on disk ("%PDF-" in its first 1024 bytes,
+// where pdf.js looks for it): "--sarif a.pdf --" or "--sarif a.pdf b.pdf",
+// meant to check a.pdf, must not replace it with the log.
+function isPdfFile(file) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const head = Buffer.alloc(1024);
+    const n = readSync(fd, head, 0, head.length, 0);
+    return head.subarray(0, n).includes('%PDF-');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 
 const FOLDER_DENIED = "Permission denied, so blackbar can't list the PDFs in this folder. Give yourself read access to it, or name its PDFs directly.";
 
@@ -141,10 +173,24 @@ const RULES = [
 const RULE_INDEX = new Map(RULES.map((r, i) => [r.id, i]));
 const SARIF_LEVEL = { leak: 'error', warn: 'warning' };
 
+// A path relative to the current folder, or as given when it lies outside it.
+// Only a ".." segment leads out, so a file named ..foo.pdf stays relative.
+// On another Windows drive relative() gives the resolved absolute path, kept
+// as it is, since a drive-relative D:a.pdf as given is not absolute. For the
+// same reason a drive-relative C:..\a.pdf that leads out is resolved.
+function displayPath(path) {
+  const rel = relative(process.cwd(), path);
+  if (isAbsolute(rel)) return rel;
+  const outside = rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../');
+  if (!outside) return rel || path;
+  return parse(path).root && !isAbsolute(path) ? resolve(path) : path;
+}
+
 // A path as a SARIF artifact URI: relative with forward slashes, or file:// when absolute.
+// A lone surrogate, possible in a Windows file name, becomes U+FFFD, as in a file:// URI.
 function artifactUri(file) {
   if (isAbsolute(file)) return pathToFileURL(file).href;
-  return file.split(sep).join('/').split('/').map(encodeURIComponent).join('/');
+  return file.toWellFormed().split(sep).join('/').split('/').map(encodeURIComponent).join('/');
 }
 
 // Where on the page a finding is, rounded to whole points, so two findings
@@ -222,7 +268,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const value = (flag) => (flag.includes('=') ? flag.slice(flag.indexOf('=') + 1) : argv[++i]);
-    if (a === '--') { opts.paths.push(...argv.slice(i + 1)); break; }
+    if (a === '--') { opts.paths.push(...argv.slice(i + 1)); opts.endOfOptions = true; break; }
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--version' || a === '-v') opts.version = true;
     else if (a === '--json') opts.format = 'json';
@@ -252,12 +298,16 @@ function parseArgs(argv) {
 // are followed; a folder reached twice (a link loop) is walked once. Paths
 // that cannot be listed are returned as-is so reading them reports the error.
 // A path named twice (a.pdf and ./a.pdf, or a file and its folder) is checked
-// once, so its findings are not printed, counted and uploaded twice.
+// once, so its findings are not printed, counted and uploaded twice. That
+// holds through symbolic links too (a.pdf and link-to-its-folder/a.pdf), and
+// for letter case on a disk that ignores it (Docs/a.pdf and docs/A.pdf): the
+// native realpath gives the name as the disk stores it.
 function expand(paths) {
   const out = [];
   const listed = new Set();
   const add = (p) => {
-    const key = resolve(p);
+    let key;
+    try { key = realpathSync.native(p); } catch { key = resolve(p); }
     if (listed.has(key)) return;
     listed.add(key);
     out.push(p);
@@ -313,7 +363,13 @@ function dropPage(title, page) {
   if (page == null) return title;
   const colon = title.indexOf(': ');
   const head = colon < 0 ? title : title.slice(0, colon);
-  return head.replace(new RegExp(` on page ${page}\\b`), '') + title.slice(head.length);
+  const phrase = new RegExp(` on page ${page}\\b`);
+  if (phrase.test(head) || colon < 0) return head.replace(phrase, '') + title.slice(head.length);
+  // A label with no page before the colon ("Scanned page: nothing readable
+  // under 1 black bar on page 1") puts the page at the end. A head that
+  // names the page ("File attached to page 1:") is followed by a file name.
+  if (new RegExp(`\\bpage ${page}\\b`).test(head)) return title;
+  return title.replace(new RegExp(` on page ${page}$`), '');
 }
 
 function plainSummary(file, report, verdict, showRecovered) {
@@ -338,7 +394,11 @@ async function main() {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   if (opts.help) { process.stdout.write(HELP); return 0; }
   if (opts.version) { process.stdout.write(`${pkg.version ?? '0.0.0'}\n`); return 0; }
-  if (!opts.paths.length) usageError('no files given');
+  const sarif = opts.format === 'sarif' || opts.sarifFile != null;
+  // Nothing after "--" (the Action's path input left empty) still writes the
+  // SARIF log below. Without "--" it is a plain usage error, so a mistyped
+  // "--sarif file.pdf" never writes over file.pdf.
+  if (!opts.paths.length && !(sarif && opts.endOfOptions)) usageError('no files given');
 
   // The engine first, so its polyfills are in place before pdf.js evaluates.
   const { audit } = await import('../src/audit.js');
@@ -346,14 +406,14 @@ async function main() {
   const { verdictFor } = await import('../src/app.js');
 
   const json = opts.format === 'json';
-  const sarif = opts.format === 'sarif' || opts.sarifFile != null;
   // Prints the SARIF log and writes it to --sarif; false if that file could
   // not be written.
   const emitSarif = (results, notifications) => {
-    const log = JSON.stringify(sarifLog(pkg.version ?? '0.0.0', results, notifications), null, 2) + '\n';
+    const log = jsonForLog(JSON.stringify(sarifLog(pkg.version ?? '0.0.0', results, notifications), null, 2)) + '\n';
     if (opts.format === 'sarif') process.stdout.write(log);
     if (opts.sarifFile != null) {
       try {
+        if (isPdfFile(opts.sarifFile)) throw Object.assign(new Error('a PDF'), { code: 'ISPDF' });
         writeFileSync(opts.sarifFile, log);
       } catch (err) {
         const why = Object.hasOwn(WRITE_ERRORS, err?.code ?? '') ? WRITE_ERRORS[err.code] : err?.message || String(err);
@@ -363,6 +423,14 @@ async function main() {
     }
     return true;
   };
+
+  // An empty path list after "--" is still a usage error, but the log is
+  // written, as when no PDF is found.
+  if (!opts.paths.length) {
+    process.stderr.write('blackbar: no files given\nRun blackbar --help for usage.\n');
+    emitSarif([], [{ level: 'error', message: { text: 'No files were given to check.' } }]);
+    return 2;
+  }
 
   const files = expand(opts.paths);
   if (!files.length) {
@@ -382,7 +450,7 @@ async function main() {
   const seen = new Map();
 
   for (const path of files) {
-    const file = relative(process.cwd(), path).startsWith('..') ? path : relative(process.cwd(), path) || path;
+    const file = displayPath(path);
     let bytes, report;
     try {
       bytes = new Uint8Array(readFileSync(path));
@@ -396,7 +464,7 @@ async function main() {
         try { dir = statSync(path).isDirectory(); } catch { /* keep the file sentence */ }
         if (dir) message = FOLDER_DENIED;
       }
-      if (json) process.stdout.write(JSON.stringify({ file, error: message }) + '\n');
+      if (json) process.stdout.write(jsonForLog(JSON.stringify({ file, error: message })) + '\n');
       else process.stderr.write(`${errorTag}  ${clean(file)}: ${clean(message)}\n`);
       if (annotate) process.stdout.write(annotation('error', file, 'blackbar could not read this file', message));
       if (sarif) {
@@ -417,7 +485,7 @@ async function main() {
     } else if (json) {
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const findings = opts.showRecovered ? report.findings : report.findings.map(({ recovered, ...f }) => f);
-      process.stdout.write(JSON.stringify({ file, sha256, ...report, findings }) + '\n');
+      process.stdout.write(jsonForLog(JSON.stringify({ file, sha256, ...report, findings })) + '\n');
     } else {
       if (printed++) process.stdout.write('\n');
       process.stdout.write(plainSummary(file, report, verdictFor(report), opts.showRecovered) + '\n');
@@ -432,10 +500,18 @@ async function main() {
   return unreadable ? 2 : failed ? 1 : 0;
 }
 
+// A crash's stack, with its message cleaned like any untrusted text, so a
+// newline in it stays \x0a, and each stack frame Node adds on a line of its own.
+function crashText(err) {
+  const stack = err?.stack;
+  if (typeof stack !== 'string' || !stack) return clean(err);
+  return stack.split(/\n(?= {4}at )/).map(clean).join('\n');
+}
+
 main().then(
   (code) => { process.exitCode = code; },
   (err) => {
-    process.stderr.write(`blackbar: ${clean(err?.stack || err).replace(/\\x0a/g, '\n')}\n`);
+    process.stderr.write(`blackbar: ${crashText(err)}\n`);
     process.exitCode = 2;
   },
 );

@@ -69,6 +69,15 @@ test('--json prints one report per file with file name and sha256', async () => 
   assert.equal(typeof cf.stats.bytes, 'number');
   assert.equal(good.file, 'examples/good.pdf');
   assert.equal(good.findings.filter((f) => f.severity === 'leak').length, 0);
+  // The README names chars among a finding's fields: Box widths findings
+  // carry the count their title gives, and no other check sets it.
+  const widths = good.findings.filter((f) => f.check === 'widths');
+  assert.ok(widths.length > 0);
+  for (const f of widths) {
+    assert.ok(Number.isInteger(f.chars) && f.chars > 0, `${f.title} has no chars`);
+    assert.match(f.title, new RegExp(`fits about ${f.chars} characters?$`));
+  }
+  for (const f of [...cf.findings, ...good.findings]) if (f.check !== 'widths') assert.equal(f.chars, undefined, `${f.title} has chars`);
 });
 
 test('recovered text is hidden by default and shown with --show-recovered', async () => {
@@ -229,6 +238,14 @@ test('--help says a "Check incomplete" result exits 0 unless --fail-on warn', as
   assert.match(text, /Use --fail-on warn to make it fail/);
 });
 
+test('--help names every warning that makes a check incomplete', async () => {
+  // isUnread in src/app.js: these titles turn a clean result into "Check incomplete".
+  const text = (await run(['--help'])).stdout.replace(/\s+/g, ' ');
+  for (const title of ['File is cut off or damaged at the end', 'Page N is damaged and could only be read in part', 'Page N nests content too deep to read in full', 'Page N has too many drawing instructions to read', 'Pages left out of the page count']) {
+    assert.ok(text.includes(`"${title}"`), `--help leaves out ${title}`);
+  }
+});
+
 test('--help says what --json gives for an unreadable file and that a file named twice is checked once', async () => {
   // Both were only in the README. Check the behaviour too, so the help stays true.
   const h = await run(['--help']);
@@ -239,6 +256,23 @@ test('--help says what --json gives for an unreadable file and that a file named
   const lines = jsonLines(r.stdout);
   assert.equal(lines.filter((l) => l.file === 'examples/good.pdf').length, 1);
   assert.deepEqual(lines.filter((l) => 'error' in l), [{ file: 'does-not-exist.pdf', error: 'No such file.' }]);
+});
+
+test('--help and the README name every environment variable the CLI reads', async () => {
+  // NO_COLOR and BLACKBAR_DEBUG were read but documented nowhere.
+  const src = readFileSync(cli, 'utf8');
+  const names = new Set([...src.matchAll(/process\.env\.([A-Z_]+)|'([A-Z_]+)' in process\.env/g)].map((m) => m[1] ?? m[2]));
+  assert.deepEqual([...names].sort(), ['BLACKBAR_DEBUG', 'GITHUB_ACTIONS', 'NO_COLOR']);
+  const help = (await run(['--help'])).stdout.replace(/\s+/g, ' ');
+  const readme = readFileSync(join(root, 'README.md'), 'utf8');
+  for (const name of names) {
+    assert.ok(help.includes(name), `--help leaves out ${name}`);
+    assert.ok(readme.includes(`\`${name}`), `README leaves out ${name}`);
+  }
+  assert.match(help, /NO_COLOR set to any non-empty value turns it off/);
+  assert.match(help, /unless BLACKBAR_DEBUG is set to a non-empty value/);
+  assert.match(readme, /Set `NO_COLOR` to any non-empty value to turn it off/);
+  assert.match(readme, /unless `BLACKBAR_DEBUG` is set to a non-empty value/);
 });
 
 test('package.json exposes the CLI as a bin', () => {
