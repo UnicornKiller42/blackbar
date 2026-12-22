@@ -6,6 +6,7 @@
 // pdf.js evaluates.
 import { audit } from './audit.js';
 import { Viewer, markRects } from './viewer.js';
+import { showBidi } from './bidi.js';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 
 if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
@@ -16,7 +17,7 @@ if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
 export const CHECK_ORDER = ['under-box', 'unapplied', 'revisions', 'hidden', 'outside', 'metadata', 'attachments', 'widths'];
 
 const CHECK_INFO = {
-  'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box, and pages too damaged to read in full.' },
+  'under-box': { name: 'Text under boxes', about: 'Text, form fields and comments still in the file under a black box or pasted image, or printed in the colour of its box, and pages too damaged, too deeply nested or too busy to read in full.' },
   unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied, and dark annotations or form fields laid over text.' },
   revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, with their words and images, old page content no page draws any more, page thumbnails drawn before it, and files cut off or damaged at the end.' },
   hidden: { name: 'Hidden text', about: 'White, invisible, faint, tiny, squeezed, clipped, off-page or hidden-layer text, white text on white pictures, text in fonts that draw nothing, and form field values drawn in white.' },
@@ -56,11 +57,15 @@ export const VERDICT_TEXT = {
   leakScan: "The scan's text layer (the searchable text a scanner adds) still holds words under a black bar, so anyone can copy them out; click the finding below to see where and what, then fix the source file and check again.",
   warn: 'No leak was found, but blackbar can\'t judge some spots on its own; open each warning below to see what it found and why, and decide for yourself before you publish.',
   warnScan: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the black bars, but it is still in the file, so read the warning below before you publish.",
+  incomplete: "Part of this file couldn't be read, so blackbar checked only the rest and found no leak there; open the warnings below, then get a complete copy of the file and check that before you publish.",
   pass: "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, text outside the page, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
 };
 
 const isScanLeak = (f) => /black bar in a scanned page/i.test(f.title || '');
 const isScanNoise = (f) => /^Scanned page: nothing readable/i.test(f.title || '');
+// Findings that say part of the file was never read, so a clean result
+// covers only the rest of it.
+const isUnread = (f) => /^File is cut off or damaged at the end$|^Page \d+ is damaged and could only be read in part$|^Page \d+ nests content too deep to read in full$|^Page \d+ has too many drawing instructions to read$/.test(f.title || '');
 
 // The one-line verdict. The strongest positive is "No leaks found by these checks".
 export function verdictFor(report) {
@@ -76,6 +81,9 @@ export function verdictFor(report) {
     let sub = leaks.every(isScanLeak) ? VERDICT_TEXT.leakScan : VERDICT_TEXT.leak;
     if (warns.length) sub += ` There ${warns.length === 1 ? 'is' : 'are'} also ${plural(warns.length, 'warning')} to look at.`;
     return { tone: 'leak', line, sub };
+  }
+  if (warns.some(isUnread)) {
+    return { tone: 'warn', line: `Check incomplete, ${plural(warns.length, 'warning')} to review`, sub: VERDICT_TEXT.incomplete };
   }
   if (warns.length) {
     return {
@@ -128,6 +136,23 @@ export function looksLikePdf(bytes) {
 
 export function isPdfFile(file) {
   return file?.type === 'application/pdf' || /\.pdf$/i.test(file?.name || '');
+}
+
+/**
+ * Open one picked file. The open is claimed before the file is read, so a
+ * big file that finishes reading after a newer open is dropped, not shown.
+ */
+export async function openPicked(file, { claim, isCurrent, busy, fail, done }) {
+  const mine = claim();
+  busy();
+  let bytes;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    if (isCurrent(mine)) fail();
+    return;
+  }
+  if (isCurrent(mine)) done(bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +233,7 @@ export function reportFileName(name) {
 
 /** Escape text for one Markdown line. */
 function md(text) {
-  return String(text ?? '').replace(/\s*[\r\n]\s*/g, ' ').replace(/[\\`*_[\]<>|#]/g, '\\$&').trim();
+  return showBidi(text).replace(/\s*[\r\n]\s*/g, ' ').replace(/[\\`*_[\]<>|#&]/g, '\\$&').trim();
 }
 
 function longestRun(text, ch) {
@@ -223,7 +248,7 @@ function longestRun(text, ch) {
 
 /** An inline code span that survives backticks in the text. */
 function codeSpan(text) {
-  const s = String(text ?? '').replace(/\s*[\r\n]\s*/g, ' ');
+  const s = showBidi(text).replace(/\s*[\r\n]\s*/g, ' ');
   const fence = '`'.repeat(longestRun(s, '`') + 1);
   const pad = s.startsWith('`') || s.endsWith('`') ? ' ' : '';
   return `${fence}${pad}${s}${pad}${fence}`;
@@ -231,7 +256,7 @@ function codeSpan(text) {
 
 /** A fenced code block that survives backtick fences in the text. */
 function codeBlock(text) {
-  const s = String(text ?? '');
+  const s = showBidi(text);
   const fence = '`'.repeat(Math.max(3, longestRun(s, '`') + 1));
   return [`${fence}text`, s, fence];
 }
@@ -398,17 +423,14 @@ function init() {
     else openFile(pdfs[0] || files[0]);
   }
 
-  async function openFile(file) {
-    let bytes;
-    try {
-      bytes = new Uint8Array(await file.arrayBuffer());
-    } catch {
-      run++;
-      endBatch();
-      showError(file.name, "This file couldn't be opened.");
-      return;
-    }
-    check(bytes, file.name);
+  function openFile(file) {
+    return openPicked(file, {
+      claim: () => { const mine = ++run; endBatch(); return mine; },
+      isCurrent: (mine) => mine === run,
+      busy: () => showBusy(file.name, 'Reading file…'),
+      fail: () => showError(file.name, "This file couldn't be opened."),
+      done: (bytes) => check(bytes, file.name),
+    });
   }
 
   async function openSample(path) {
@@ -512,15 +534,19 @@ function init() {
 
   // ---- states -------------------------------------------------------------
   function setTitle(name) {
-    el.filename.textContent = name;
-    el.filename.title = name;
-    document.title = name ? `${name} · blackbar` : 'blackbar: check a redacted PDF before you publish';
+    el.filename.textContent = showBidi(name);
+    el.filename.title = showBidi(name);
+    document.title = name ? `${showBidi(name)} · blackbar` : 'blackbar: check a redacted PDF before you publish';
   }
 
   function showWorkspace(name) {
     el.body.classList.remove('is-empty');
+    // A sample chip or the drop zone pressed from the keyboard is about to be
+    // hidden: move focus to the verdict, not back to the top of the page.
+    const lost = el.empty.contains(document.activeElement);
     el.empty.hidden = true;
     el.panel.hidden = false;
+    if (lost) el.verdict.focus({ preventScroll: true });
     setTitle(name);
     el.showRecovered.checked = false;
     el.body.classList.remove('show-recovered');
@@ -552,7 +578,8 @@ function init() {
 
   /** Read, fingerprint and audit one file's bytes. Throws a plain sentence. */
   async function auditBytes(bytes, onProgress) {
-    if (!looksLikePdf(bytes)) throw new Error("This file isn't a PDF.");
+    // An empty file gets its own message from audit().
+    if (bytes.length && !looksLikePdf(bytes)) throw new Error("This file isn't a PDF.");
     const sha = await sha256Hex(bytes);
     const t0 = performance.now();
     let result;
@@ -674,7 +701,7 @@ function init() {
       const glyph = span('glyph', s.glyph);
       glyph.setAttribute('aria-hidden', 'true');
       const name = span('file-name', entry.name);
-      name.title = entry.name;
+      name.title = showBidi(entry.name);
       row.append(glyph, name, span('file-sum', s.text));
       row.addEventListener('click', () => {
         userPicked = true;
@@ -821,7 +848,7 @@ function init() {
     if (f.detail) {
       const p = document.createElement('p');
       p.className = 'finding-detail';
-      p.textContent = f.detail;
+      p.textContent = showBidi(f.detail);
       if (Number.isFinite(f.chars)) {
         p.append(' ', span('chars', `Fits about ${plural(Math.round(f.chars), 'character')}.`));
       }
@@ -836,7 +863,7 @@ function init() {
     if (f.fix) {
       const p = document.createElement('p');
       p.className = 'finding-fix';
-      p.append(span('label', 'How to fix'), document.createTextNode(f.fix));
+      p.append(span('label', 'How to fix'), document.createTextNode(showBidi(f.fix)));
       li.append(p);
     }
 
@@ -861,7 +888,7 @@ function init() {
       pre.id = textId;
       pre.tabIndex = -1;
       pre.setAttribute('aria-labelledby', label.id);
-      pre.textContent = f.recovered;
+      pre.textContent = showBidi(f.recovered);
       box.append(label, reveal, pre);
       li.append(box);
     }
@@ -918,7 +945,7 @@ function init() {
 function span(cls, text) {
   const s = document.createElement('span');
   if (cls) s.className = cls;
-  if (text != null) s.textContent = text;
+  if (text != null) s.textContent = showBidi(text);
   return s;
 }
 

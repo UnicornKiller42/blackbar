@@ -138,6 +138,35 @@ test('PDF-controlled titles and recovered text are escaped', async () => {
   }
 });
 
+// A UTF-16BE PDF string body (octal escapes) for text with non-Latin-1 characters.
+const utf16 = (text) => [0xfe, 0xff, ...[...text].flatMap((c) => [c.charCodeAt(0) >> 8, c.charCodeAt(0) & 0xff])]
+  .map((b) => `\\${b.toString(8).padStart(3, '0')}`).join('');
+
+test('bidi controls in PDF text and file names are shown by name', async () => {
+  const dir = tmp();
+  try {
+    // "invoice" + RLO + "fdp.exe" reads as "invoiceexe.pdf" if printed as is.
+    writeFileSync(join(dir, 'att.pdf'), attachmentPdf(utf16('invoice\u202efdp.exe')));
+    copyFileSync(join(dir, 'att.pdf'), join(dir, 'x\u2067fdp.pdf'));
+    const BIDI = /[\u202a-\u202e\u2066-\u2069]/;
+    for (const env of [{}, { GITHUB_ACTIONS: 'true' }]) {
+      const r = await run(['--show-recovered', dir], { env });
+      assert.equal(r.code, 0);
+      assert.ok(!BIDI.test(r.stdout) && !BIDI.test(r.stderr), 'no raw bidi controls');
+      assert.match(r.stdout, /Attached file: invoice\[U\+202E\]fdp\.exe/);
+      assert.match(r.stdout, /x\[U\+2067\]fdp\.pdf/);
+    }
+    const s = await run(['--format', 'sarif', join(dir, 'att.pdf')]);
+    const msg = JSON.parse(s.stdout).runs[0].results[0].message.text;
+    assert.match(msg, /^Attached file: invoice\[U\+202E\]fdp\.exe\./);
+    // JSON is data: the name stays as the file has it.
+    const j = await run(['--format', 'json', join(dir, 'att.pdf')]);
+    assert.ok(j.stdout.includes('invoice\u202efdp.exe'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- 3. symbolic links and no PDFs at all
 
 test('symlinked PDFs and folders are followed, link loops end', async () => {
@@ -176,12 +205,12 @@ test('no PDF in the given paths exits 2 with a message', async () => {
 // ---- 4. SARIF fingerprints
 
 test('SARIF: two leaks on one page get different fingerprints and a rect', async () => {
-  const r = await run(['--format', 'sarif', ex('box-over-text.pdf'), ex('box-over-text.pdf')]);
+  const r = await run(['--format', 'sarif', ex('box-over-text.pdf')]);
   const results = JSON.parse(r.stdout).runs[0].results;
-  assert.equal(results.length, 4);
+  assert.equal(results.length, 2);
   const prints = results.map((x) => x.partialFingerprints['blackbarFinding/v2']);
   assert.ok(prints.every((p) => /^[0-9a-f]{64}$/.test(p)));
-  assert.equal(new Set(prints).size, 4, 'distinct, even for exact duplicates');
+  assert.equal(new Set(prints).size, 2, 'distinct');
   for (const x of results) {
     assert.ok(!('blackbarFinding/v1' in x.partialFingerprints));
     assert.equal(x.properties.rect.length, 4);
@@ -189,7 +218,7 @@ test('SARIF: two leaks on one page get different fingerprints and a rect', async
   }
   assert.notDeepEqual(results[0].properties.rect, results[1].properties.rect);
   // Stable across runs.
-  const again = JSON.parse((await run(['--format', 'sarif', ex('box-over-text.pdf'), ex('box-over-text.pdf')])).stdout);
+  const again = JSON.parse((await run(['--format', 'sarif', ex('box-over-text.pdf')])).stdout);
   assert.deepEqual(again.runs[0].results.map((x) => x.partialFingerprints['blackbarFinding/v2']), prints);
 });
 
@@ -199,4 +228,64 @@ test('a closed pipe (| head -c 1) exits quietly with the real exit code', async 
   const r = await spawnRun('bash', ['-c', `set -o pipefail; "${process.execPath}" "${cli}" examples | head -c 1 >/dev/null`]);
   assert.equal(r.stderr, '');
   assert.equal(r.code, 1, 'examples has leaks');
+});
+
+test('--sarif followed by an option is a usage error, not a file named after it', async () => {
+  const dir = tmp();
+  try {
+    const r = await run(['--sarif', '--json', ex('good.pdf')], { cwd: dir });
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /--sarif needs a file name/);
+    assert.ok(!existsSync(join(dir, '--json')));
+    // The = form still takes any name.
+    const ok = await run(['--sarif=-out.sarif', ex('good.pdf')], { cwd: dir });
+    assert.equal(ok.code, 0);
+    JSON.parse(readFileSync(join(dir, '-out.sarif'), 'utf8'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('colour follows each stream: no escape codes in redirected stderr', async () => {
+  const dir = tmp();
+  try {
+    // Make stdout look like a terminal while stderr stays a pipe (blackbar x.pdf 2> errors.log).
+    const tty = join(dir, 'tty.mjs');
+    writeFileSync(tty, "Object.defineProperty(process.stdout, 'isTTY', { value: true });\n");
+    const r = await spawnRun(process.execPath, ['--import', tty, cli, ex('good.pdf'), 'does-not-exist.pdf']);
+    assert.equal(r.code, 2);
+    assert.match(r.stdout, /\x1b\[/, 'stdout on a terminal is coloured');
+    assert.equal(r.stderr, 'error  does-not-exist.pdf: No such file.\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- 6. the same file named twice
+
+test('a file named twice (directly and through its folder) is checked once', async () => {
+  const dir = tmp();
+  try {
+    copyFileSync(ex('box-over-text.pdf'), join(dir, 'a.pdf'));
+    const once = await run(['--format', 'sarif', join(dir, 'a.pdf')]);
+    const onceCount = JSON.parse(once.stdout).runs[0].results.length;
+    assert.ok(onceCount > 0);
+    const r = await run(['--json', '--sarif', join(dir, 'out.sarif'), dir, join(dir, 'a.pdf'), join(dir, '.', 'a.pdf')]);
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout.trim().split('\n').length, 1, 'one JSON line');
+    const log = JSON.parse(readFileSync(join(dir, 'out.sarif'), 'utf8'));
+    assert.equal(log.runs[0].results.length, onceCount, 'no duplicate SARIF alerts');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- 7. --fail-on values that are names on every object
+
+test('--fail-on toString or constructor is a usage error, not a gate that never fails', async () => {
+  for (const v of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+    const r = await run(['--fail-on', v, ex('box-over-text.pdf')]);
+    assert.equal(r.code, 2, v);
+    assert.match(r.stderr, /--fail-on must be leak, warn or none/, v);
+  }
 });

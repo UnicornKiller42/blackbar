@@ -95,6 +95,13 @@ test('custom Info keys holding only dates and versions pass', async () => {
   assert.equal(of(r, 'metadata').length, 0);
 });
 
+test('PDF/X identifier keys from a print export pass', async () => {
+  // InDesign's PDF/X-1a and X-3 presets write both keys into the Info dictionary.
+  const r = await run(withInfo('<< /Producer (Adobe PDF Library 17.0) /Trapped /False /GTS_PDFXVersion (PDF/X-1:2001) /GTS_PDFXConformance (PDF/X-1a:2001) >>'));
+  assert.equal(of(r, 'metadata').length, 0, JSON.stringify(of(r, 'metadata')));
+  assert.equal(statuses(r).metadata, 'pass');
+});
+
 // ---------------------------------------------------------------- attachments
 
 test('a FileAttachment annotation flagged no-view (/F 32) is still reported', async () => {

@@ -46,7 +46,7 @@ test('a redaction mark whose note names the removed text is a leak', async () =>
   assert.equal(f[0].recovered, NAME);
   assert.equal(f[0].page, 1);
   assert.deepEqual(f[0].rect, R.map((v) => Math.round(v * 100) / 100));
-  assert.match(f[0].detail, /"dana", "whitlock"/);
+  assert.doesNotMatch(f[0].detail, /dana/i);
   assert.equal(statuses(r).outside, 'leak');
   // The mark itself is still reported as over no text.
   assert.deepEqual(of(r, 'unapplied').map((x) => [x.severity, x.title]), [['warn', 'Redaction mark over no text on page 1']]);
@@ -75,5 +75,5 @@ test('a note naming more than the text under an unapplied mark is a leak', async
   const f = of(r, 'outside');
   assert.equal(f.length, 1);
   assert.equal(f[0].severity, 'leak');
-  assert.match(f[0].detail, /"hartfield", "clinic"/);
+  assert.doesNotMatch(f[0].detail, /hartfield/i);
 });

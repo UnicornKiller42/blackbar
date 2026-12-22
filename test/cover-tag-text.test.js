@@ -41,7 +41,7 @@ const leakOf = async (bytes) => {
   assert.equal(f[0].severity, 'leak');
   assert.equal(f[0].title, TITLE);
   assert.equal(f[0].recovered, NAME);
-  assert.match(f[0].detail, /"dana", "whitlock"/);
+  assert.doesNotMatch(f[0].detail, /dana/i);
   return f[0];
 };
 const warnOf = async (bytes) => {

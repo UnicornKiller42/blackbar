@@ -174,6 +174,51 @@ test('tag text is read from structure elements and inline marked content', async
   assert.deepEqual(f[0].recovered.split('\n').sort(), ['Brandt Ola', 'Photo of Dana Whitlock', 'ﬁle Kestrel']);
 });
 
+// UTF-16 with a little-endian byte order mark, as some tools write it.
+const utf16le = (s) => '<FFFE' + [...s].map((c) => c.charCodeAt(0).toString(16).padStart(4, '0').replace(/(..)(..)/, '$2$1')).join('') + '>';
+
+test('PDF text strings with a little-endian UTF-16 mark decode as pdf.js reads them', () => {
+  assert.equal(decodeTextString('\xff\xfeD\x00a\x00n\x00a\x00'), 'Dana');
+  assert.equal(decodeTextString('\xff\xfe\xd8\x00'), '\u00d8');
+});
+
+test('UTF-16 text strings with a lone surrogate fall back to PDFDocEncoding, as pdf.js does', () => {
+  // pdf.js decodes UTF-16 strictly and reads the whole raw string as
+  // PDFDocEncoding when that fails, so no lone surrogate reaches page text.
+  assert.equal(decodeTextString('\xfe\xff\xdc\x41'), '\u00fe\u00ff\u00dcA');
+  assert.equal(decodeTextString('\xff\xfe\x41\xdc'), '\u00ff\u00feA\u00dc');
+  assert.equal(decodeTextString('\xfe\xff\x00D\xd8\x3d'), '\u00fe\u00ff\u0000D\u00d8=');
+  // Valid surrogate pairs still decode, in both byte orders.
+  assert.equal(decodeTextString('\xfe\xff\xd8\x3d\xde\x00\x00!'), '\u{1f600}!');
+  assert.equal(decodeTextString('\xff\xfe\x3d\xd8\x00\xde!\x00'), '\u{1f600}!');
+});
+
+test('PDFDocEncoding text strings drop escape runs and keep byte 9F, as pdf.js does', () => {
+  // pdf.js skips everything from an ESC through the next ESC (or the end)
+  // and keeps bytes its table leaves unmapped, 0x9F among them.
+  assert.equal(decodeTextString('Dana\x1benUS\x1b Whitlock'), 'Dana Whitlock');
+  assert.equal(decodeTextString('Dana\x1bWhitlock'), 'Dana');
+  assert.equal(decodeTextString('a\x9fb'), 'a\u009fb');
+  // A UTF-16 string that falls back to PDFDocEncoding skips them too.
+  assert.equal(decodeTextString('\xfe\xff\xdc\x41\x1bxx\x1bZ'), '\u00fe\u00ff\u00dcAZ');
+});
+
+test('UTF-8 text strings decode strictly and fall back to PDFDocEncoding, as pdf.js does', () => {
+  // Invalid UTF-8 is read as PDFDocEncoding, mark and all, not with U+FFFD.
+  assert.equal(decodeTextString('\xef\xbb\xbfJos\xe9'), '\u00ef\u00bb\u00bfJos\u00e9');
+  assert.equal(decodeTextString('\xef\xbb\xbf\x93le'), '\u00ef\u00bb\u00bf\ufb01le');
+  // Valid UTF-8 still decodes, with language escapes dropped.
+  assert.equal(decodeTextString('\xef\xbb\xbfJos\xc3\xa9\x1bde\x1b!'), 'José!');
+});
+
+test('tag text written as little-endian UTF-16 is read', async () => {
+  const r = await run(build({ content: `/Span << /ActualText ${utf16le('Dana Whitlock')} >> BDC\n` + BODY + 'EMC\n' }));
+  const f = of(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].title, 'Tag text entry on page 1 with words not printed on any page');
+  assert.equal(f[0].recovered, 'Dana Whitlock');
+});
+
 test('link addresses are read from links and bookmarks', async () => {
   const r = await run(
     build({
@@ -227,7 +272,7 @@ test('a bookmark that repeats a word hidden under a box is a leak', async () => 
   const leak = f.find((x) => x.severity === 'leak');
   assert.equal(leak.title, 'Bookmark title repeats hidden text on page 1');
   assert.equal(leak.recovered, 'Interview with Whitlock');
-  assert.match(leak.detail, /"whitlock"/);
+  assert.doesNotMatch(leak.detail, /whitlock/i);
   const warn = f.find((x) => x.severity === 'warn');
   assert.equal(warn.recovered, 'Arrival at noon');
   assert.equal(statuses(r).outside, 'leak');

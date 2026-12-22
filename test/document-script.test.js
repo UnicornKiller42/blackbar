@@ -45,7 +45,7 @@ test('a named document script that names the person under the box is a leak', as
   assert.equal(statuses(r).outside, 'leak');
   assert.equal(f.length, 1);
   assert.equal(f[0].title, 'Document script repeats hidden text');
-  assert.match(f[0].detail, /quinn/i);
+  assert.doesNotMatch(f[0].detail, /quinn/i);
   assert.match(f[0].recovered, /^init: .*Quinn Arbor/);
 });
 

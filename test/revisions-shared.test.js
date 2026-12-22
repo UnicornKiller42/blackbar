@@ -98,8 +98,13 @@ test('a changed font shared by every page sends both pages to be read', async ()
   assert.deepEqual(reads, { current: 2, earlier: 2 });
 });
 
-test('pages swapped in the page tree are compared by position, not skipped', async () => {
+test('pages swapped in the page tree are read again and followed to where they moved', async () => {
   const { found, reads } = await run(build([first, [[2, '<< /Type /Pages /Kids [5 0 R 4 0 R] /Count 2 >>']]]));
-  assert.deepEqual(found, [[1, 'Alpha Bravo Charlie'], [2, 'Delta Echo Foxtrot']]);
+  assert.deepEqual(found, []);
   assert.equal(reads.earlier, 2);
+});
+
+test('pages swapped and a word removed: found on the page it moved to', async () => {
+  const { found } = await run(build([first, [[2, '<< /Type /Pages /Kids [5 0 R 4 0 R] /Count 2 >>'], [7, text('Delta Foxtrot')]]]));
+  assert.deepEqual(found, [[1, 'Echo']]);
 });

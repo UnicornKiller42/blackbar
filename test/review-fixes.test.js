@@ -97,7 +97,7 @@ test('a tooltip or field name that is only a label does not repeat the hidden li
   const leak = of(await run(doc({ visible: ['Form'], hidden: 'Name Jonah Pell', fields: true, annots: [widget('/T (f1) /TU (Name: Jonah Pell)')] })), 'outside');
   assert.equal(leak.length, 1);
   assert.equal(leak[0].title, 'Form field tooltip repeats hidden text on page 1');
-  assert.match(leak[0].detail, /"jonah", "pell"/);
+  assert.doesNotMatch(leak[0].detail, /jonah/i);
 });
 
 // (d) A link description that is the link's own address.

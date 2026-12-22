@@ -47,7 +47,7 @@ test('a document title that repeats a word hidden under a box is a leak', async 
   assert.equal(f[0].severity, 'leak');
   assert.equal(f[0].title, 'Document property repeats hidden text');
   assert.equal(f[0].recovered, 'Title: Interview with Whitlock');
-  assert.match(f[0].detail, /"whitlock"/);
+  assert.doesNotMatch(f[0].detail, /whitlock/i);
   assert.equal(f[0].page, null);
   assert.equal(statuses(r).outside, 'leak');
   // The plain metadata warning stays as it was.

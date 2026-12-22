@@ -655,6 +655,9 @@ function fontInfo(page, id, cache, opName) {
         ascent: f?.ascent > 0 && f.ascent < 1.5 ? f.ascent : 0.8,
         descent: f?.descent < 0 && f.descent > -1 ? f.descent : -0.2,
         vertical: !!f?.vertical,
+        // A font matrix that turns glyphs upside down (a Type3 font with a
+        // negative d) hangs them below the baseline.
+        flipped: Array.isArray(f?.fontMatrix) && f.fontMatrix[3] < 0,
         blank: f?.isType3Font ? blankProcs(f.charProcOperatorList, opName) : null,
       };
     }
@@ -894,8 +897,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     };
     const runIndex = runs.length;
     let M = 0;
-    const yLo = ty + g.rise + fi.descent * Math.abs(size);
-    const yHi = ty + g.rise + fi.ascent * Math.abs(size);
+    // A negative font size, like a flipped font matrix, turns the glyphs a
+    // half turn: they hang below the baseline, descenders on top.
+    const down = (size < 0) !== !!fi.flipped;
+    const yLo = ty + g.rise + (down ? -fi.ascent : fi.descent) * Math.abs(size);
+    const yHi = ty + g.rise + (down ? -fi.descent : fi.ascent) * Math.abs(size);
     run.yLo = yLo;
     run.yHi = yHi;
     // Characters joined once at the end: a string grown one character at a
@@ -927,9 +933,11 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       // Vertical writing (Identity-V and other -V encodings): each glyph
       // hangs below the pen, centred on it, one em tall: the default DW2
       // position vector [880 -1000], with the glyph's width across.
+      // Turned a half turn (down), it stands above the pen instead.
       const w = Math.abs((gl.width || 0) * size * fi.fm);
+      const vLo = ty - M - (down ? 0 : Math.abs(size));
       const box = fi.vertical
-        ? bboxOf(m, tx - w / 2, ty - M - Math.abs(size), tx + w / 2, ty - M)
+        ? bboxOf(m, tx - w / 2, vLo, tx + w / 2, vLo + Math.abs(size))
         : bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
       const ch = gl.unicode ?? '';
       const space = !!gl.isSpace || /^\s*$/.test(ch);

@@ -2,6 +2,8 @@
 // the audit findings on top as outline boxes. Nothing here touches storage;
 // the document lives in memory (and in the pdf.js worker) until destroy().
 
+import { showBidi } from './bidi.js';
+
 const MAX_PIXEL_RATIO = 1.5;          // cap canvas resolution for memory
 const MAX_CANVAS_PIXELS = 4096 * 4096; // hard cap per page canvas
 const MAX_CSS_SCALE = 1.6;            // don't blow small pages up too far
@@ -130,6 +132,9 @@ export class Viewer {
     const gen = ++this.generation;
     this.pdfjs = pdfjs;
     this.findings = report.findings || [];
+    // Pages the check skipped as too busy for pdf.js: drawing them would
+    // freeze the tab just the same.
+    this.skipped = new Set((report.pages || []).filter((q) => q.skipped).map((q) => q.n));
     // pdf.js transfers the buffer to its worker, so give it its own copy.
     const task = pdfjs.getDocument({
       data: bytes.slice(),
@@ -254,6 +259,11 @@ export class Viewer {
       return;
     }
     if (!slot.visible || slot.rendered || slot.task || slot.gen !== this.generation) return;
+    if (this.skipped?.has(slot.n)) {
+      this.showPageError(slot, 'This page has too many drawing instructions to show.');
+      slot.rendered = true;
+      return;
+    }
 
     const vp = slot.viewport;
     const ratio = pixelRatioFor(vp.width, vp.height, window.devicePixelRatio || 1);
@@ -324,7 +334,7 @@ export class Viewer {
         mark.style.width = `${r.width}px`;
         mark.style.height = `${r.height}px`;
         mark.style.zIndex = String(layer.get(index));
-        mark.setAttribute('aria-label', `${f.severity === 'leak' ? 'Leak' : 'Warning'} on page ${slot.n}: ${f.title}`);
+        mark.setAttribute('aria-label', `${f.severity === 'leak' ? 'Leak' : 'Warning'} on page ${slot.n}: ${showBidi(f.title)}`);
         // One tab stop per finding: the extra outlines are for the eye and the mouse.
         if (k > 0) mark.tabIndex = -1;
         if (index === this.current) mark.classList.add('is-current');

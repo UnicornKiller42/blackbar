@@ -31,7 +31,7 @@ runs:
         BLACKBAR_SARIF: ${{ inputs.sarif }}
       run: |
         sarif=()
-        if [ -n "$BLACKBAR_SARIF" ]; then sarif=(--sarif "$BLACKBAR_SARIF"); fi
+        if [ -n "$BLACKBAR_SARIF" ]; then sarif=("--sarif=$BLACKBAR_SARIF"); fi
         # Word-splitting on purpose: path takes several space-separated entries.
         # "--" ends the options: a path word starting with "-" stays a path.
         node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "$BLACKBAR_FAIL_ON" "${sarif[@]}" -- $BLACKBAR_PATHS

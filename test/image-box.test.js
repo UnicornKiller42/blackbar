@@ -103,6 +103,26 @@ test('invisible OCR text under a page-sized scan is left to the hidden check', a
   assert.equal(statuses(r)['under-box'], 'pass');
 });
 
+test('invisible text over a page-sized image is described as a scanned page', async () => {
+  const content = imageAt(0, 0, 612, 792) + '3 Tr\n' + line + '0 Tr\n';
+  const [f] = of(await run(onePage(content, { gray: 255 })), 'hidden');
+  assert.equal(f.title, 'Invisible OCR text over a scanned image on page 1');
+  assert.match(f.detail, /^This page is a scanned image with 1 line of invisible text on top/);
+});
+
+test('invisible text over a small picture does not call the page a scan', async () => {
+  // A logo-sized image under the line: the title stays (alerts match on
+  // it), but the page is not a scanned image.
+  const content = imageAt(60, 680, w + 30, 40) + '3 Tr\n' + line + '0 Tr\n';
+  const r = await run(onePage(content, { gray: 200 }));
+  const [f] = of(r, 'hidden');
+  assert.equal(f.severity, 'warn');
+  assert.equal(f.title, 'Invisible OCR text over a scanned image on page 1');
+  assert.doesNotMatch(f.detail, /This page is a scanned image|scanned/);
+  assert.match(f.detail, /picture that covers only part of the page/);
+  assert.equal(f.recovered, NAME);
+});
+
 test('visible text under a page-sized image is a warning, not a box', async () => {
   const r = await run(onePage(line + imageAt(0, 0, 612, 792), { gray: 255 }));
   const f = of(r, 'under-box');

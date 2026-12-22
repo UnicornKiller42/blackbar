@@ -192,3 +192,21 @@ for (const [cname, encode, filter] of CHAINS) {
     assert.equal(damaged(r)[0].page, 1);
   });
 }
+
+test('a damaged or cut-off file with no leak is called incomplete, never "No leaks"', async () => {
+  const page = await run(flatePage((d) => d.subarray(0, Math.floor(d.length / 2)), text(72, 700, 12, 'Ordinary words on a page that breaks off part way through')));
+  const s = bin(oldRevision());
+  const cut = await run(u8(s.slice(0, s.lastIndexOf('xref'))));
+  for (const [r, n] of [[page, damaged(page).length], [cut, cutOff(cut).length]]) {
+    assert.equal(n, 1);
+    assert.equal(r.findings.filter((f) => f.severity === 'leak').length, 0);
+    const v = verdictFor(r);
+    assert.equal(v.tone, 'warn');
+    assert.match(v.line, /^Check incomplete, \d+ warnings? to review$/);
+    assert.match(v.sub, /couldn't be read/);
+    assert.doesNotMatch(v.line, /No leaks/);
+    assert.doesNotMatch(v.sub, /\bsafe\b/i);
+  }
+  // Other warnings alone keep the usual wording.
+  assert.equal(verdictFor({ findings: [{ check: 'widths', severity: 'warn', page: 1, title: 'Box on page 1 fits about 11 characters' }] }).line, 'No leaks, 1 warning to review');
+});

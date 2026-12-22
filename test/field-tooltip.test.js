@@ -41,7 +41,7 @@ test('a text field tooltip that names the person under the box is a leak', async
   assert.equal(f.length, 1);
   assert.equal(f[0].title, 'Form field tooltip repeats hidden text on page 1');
   assert.equal(f[0].page, 1);
-  assert.match(f[0].detail, /quinn/i);
+  assert.doesNotMatch(f[0].detail, /quinn/i);
   assert.match(f[0].recovered, /Quinn Arbor/);
 });
 

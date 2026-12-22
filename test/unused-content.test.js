@@ -147,3 +147,136 @@ test('a leftover stream in a file with an object stream and a cross-reference st
   assert.equal(unused(clean).length, 0);
   assert.equal(status(clean), 'pass');
 });
+
+// A form XObject that held the name, left in the page's /Resources after
+// the tool took out the "/Fx0 Do" that drew it.
+const nameForm = (pdf, font) => pdf.add(stream(`/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 ${font} 0 R >> >>`, text(0, 5, 12, NAME)));
+function withForm({ now = AFTER, annot = null } = {}) {
+  const pdf = new Pdf();
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const form = nameForm(pdf, font);
+  const pagesN = pdf.reserve();
+  const pageN = pdf.reserve();
+  const c = pdf.add(stream('', now));
+  const a = annot ? ` /Annots [${pdf.add(annot(form, pdf))} 0 R]` : '';
+  pdf.set(pageN, `<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /XObject << /Fx0 ${form} 0 R >> >> /Contents ${c} 0 R${a} >>`);
+  pdf.set(pagesN, `<< /Type /Pages /Kids [${pageN} 0 R] /Count 1 >>`);
+  const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesN} 0 R >>`);
+  return pdf.bytes(`/Root ${cat} 0 R`);
+}
+
+test('a form left in the page resources that nothing draws is a leak', async () => {
+  const r = await run(withForm());
+  assert.deepEqual(unused(r).map((f) => [f.severity, f.recovered]), [['leak', NAME]]);
+});
+
+test('a listed form that the page or a comment draws is not unused', async () => {
+  const drawn = await run(withForm({ now: `${AFTER}q 1 0 0 1 72 500 cm /Fx0 Do Q\n` }));
+  assert.equal(unused(drawn).length, 0);
+  const byAp = await run(withForm({ annot: (form) => `<< /Type /Annot /Subtype /Stamp /Rect [300 300 500 320] /AP << /N ${form} 0 R >> >>` }));
+  assert.equal(unused(byAp).length, 0);
+  const apStream = (form, pdf) => pdf.add(stream(`/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /XObject << /Stamp1 ${form} 0 R >> >>`, '/Stamp1 Do\n'));
+  const byApDo = await run(withForm({ annot: (form, pdf) => `<< /Type /Annot /Subtype /Stamp /Rect [300 300 500 320] /AP << /N ${apStream(form, pdf)} 0 R >> >>` }));
+  assert.equal(unused(byApDo).length, 0);
+});
+
+// Illustrator and Acrobat keep their own copy of what they edit in a page's
+// or form's /PieceInfo (Illustrator: /Illustrator /Private), which no viewer
+// draws. `piece(pdf)` is the /PieceInfo dict of the page, or of a form the
+// page draws when `inForm` is set.
+function withPieceInfo(piece, { inForm = false } = {}) {
+  const pdf = new Pdf();
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const pagesN = pdf.reserve();
+  const pageN = pdf.reserve();
+  const p = piece(pdf);
+  const form = inForm && pdf.add(stream(`/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> >> /PieceInfo ${p}`, BODY));
+  const c = pdf.add(stream('', inForm ? `${AFTER.replace(BODY, '')}/Fx0 Do\n` : AFTER));
+  const xo = form ? ` /XObject << /Fx0 ${form} 0 R >>` : '';
+  pdf.set(pageN, `<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >>${xo} >> /Contents ${c} 0 R${form ? '' : ` /PieceInfo ${p}`} >>`);
+  pdf.set(pagesN, `<< /Type /Pages /Kids [${pageN} 0 R] /Count 1 >>`);
+  const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesN} 0 R >>`);
+  return pdf.bytes(`/Root ${cat} 0 R`);
+}
+
+test('removed text kept in the private app data of a page or form is a leak', async () => {
+  const illustrator = (pdf) => `<< /Illustrator << /LastModified (D:20201201120000Z) /Private ${pdf.add(stream('', BEFORE))} 0 R >> >>`;
+  const r = await run(withPieceInfo(illustrator));
+  const f = unused(r);
+  assert.deepEqual(f.map((x) => [x.severity, x.recovered]), [['leak', NAME]]);
+  assert.match(f[0].detail, /PieceInfo/);
+  assert.equal(status(r), 'leak');
+  const compressed = (pdf) => `<< /Illustrator << /Private ${pdf.add(stream('/Filter /FlateDecode', bin(deflateSync(Buffer.from(BEFORE, 'latin1')))))} 0 R >> >>`;
+  assert.deepEqual(unused(await run(withPieceInfo(compressed))).map((x) => x.recovered), [NAME]);
+  const acrobat = (pdf) => `${pdf.add(`<< /ADBE_App << /LastModified (D:20201201) /Private << /Note (${NAME}) >> >> >>`)} 0 R`;
+  assert.deepEqual(unused(await run(withPieceInfo(acrobat))).map((x) => x.recovered), [NAME]);
+  assert.deepEqual(unused(await run(withPieceInfo(acrobat, { inForm: true }))).map((x) => x.recovered), [NAME]);
+});
+
+test('private app data with only the text the page shows raises nothing', async () => {
+  const visible = (pdf) =>
+    `<< /Illustrator << /LastModified (D:20201201120000Z) /Private ${pdf.add(stream('', AFTER))} 0 R /Title (The witness arrived) /Id (a1b2c3d4-0001) >> >>`;
+  const r = await run(withPieceInfo(visible));
+  assert.equal(unused(r).length, 0);
+  assert.equal(status(r), 'pass');
+  const undecodable = (pdf) => `<< /Illustrator << /Private ${pdf.add(stream('/Filter /FlateDecode', 'not deflate data'))} 0 R >> >>`;
+  assert.equal(unused(await run(withPieceInfo(undecodable))).length, 0);
+});
+
+// Illustrator's /AIPDFPrivateData blocks are its native file, compressed
+// with no /Filter (Apple's Pride22 watch face artwork). By chance the bytes
+// hold "BT", "Tj", "ET" and strings of letters: not page content.
+test('binary Illustrator private data that happens to look like text raises nothing', async () => {
+  let seed = 7;
+  const noise = (n) => {
+    let s = '';
+    while (s.length < n) {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      const c = (seed >>> 16) & 0xff;
+      if (!'()<>[]%\\'.includes(String.fromCharCode(c))) s += String.fromCharCode(c);
+    }
+    return s;
+  };
+  let data = '%AI24_ZStandard_Data';
+  for (const w of ['Kzqo Wvth', 'Plonf', 'Rauk Mezd']) data += `${noise(400)} BT (${w}) Tj ET `;
+  data += noise(400);
+  const binary = (pdf) => {
+    const priv = pdf.add(`<< /AIPDFPrivateData1 ${pdf.add(stream('', data))} 0 R /ContainerVersion 12 /NumBlock 1 >>`);
+    return `<< /Illustrator << /LastModified (D:20220316144838-07'00') /Private ${priv} 0 R >> >>`;
+  };
+  const r = await run(withPieceInfo(binary));
+  assert.equal(unused(r).length, 0);
+  assert.equal(status(r), 'pass');
+  // The same words in a text stream next to it are still read.
+  const text = (pdf) => `<< /Illustrator << /Private ${pdf.add(`<< /AIPDFPrivateData1 ${pdf.add(stream('', data))} 0 R /AIMetaData ${pdf.add(stream('', BEFORE))} 0 R >>`)} 0 R >> >>`;
+  assert.deepEqual(unused(await run(withPieceInfo(text))).map((x) => x.recovered), [NAME]);
+});
+
+// A form drawn only by a pattern, whose text pdf.js does not read as page
+// text: under a name spelt with a #-escape, or from a form that is not
+// contentLike because its resources hold an inline shading.
+test('a form a pattern draws under a #-escaped name or from a shaded form is not unused', async () => {
+  const viaPattern = (draw) => {
+    const pdf = new Pdf();
+    const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+    const form = nameForm(pdf, font);
+    const p = pdf.add(stream(`/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 612 792] /XStep 612 /YStep 792 /Resources << /XObject << ${draw(pdf, form)} >> >>`, '/Fo Do\n'));
+    const pagesN = pdf.reserve();
+    const pageN = pdf.reserve();
+    const c = pdf.add(stream('', `${AFTER}/Pattern cs /P0 scn 0 0 612 792 re f\n`));
+    pdf.set(pageN, `<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /Pattern << /P0 ${p} 0 R >> >> /Contents ${c} 0 R >>`);
+    pdf.set(pagesN, `<< /Type /Pages /Kids [${pageN} 0 R] /Count 1 >>`);
+    const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesN} 0 R >>`);
+    return pdf.bytes(`/Root ${cat} 0 R`);
+  };
+  const escaped = (pdf, form) => `/F#6f ${form} 0 R`;
+  assert.equal(unused(await run(viaPattern(escaped))).length, 0);
+  const shaded = (pdf, form) => {
+    const sh = '/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >>';
+    return `/Fo ${pdf.add(stream(`/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << ${sh} /XObject << /Fx1 ${form} 0 R >> >>`, '/Fx1 Do\n'))} 0 R`;
+  };
+  assert.equal(unused(await run(viaPattern(shaded))).length, 0);
+  // Not drawn by the pattern at all: still found.
+  const unusedForm = (pdf, form) => `/Fo ${pdf.add(stream('/Type /XObject /Subtype /Form /BBox [0 0 612 792]', '0 0 1 1 re f\n'))} 0 R /Fx1 ${form} 0 R`;
+  assert.deepEqual(unused(await run(viaPattern(unusedForm))).map((f) => f.recovered), [NAME]);
+});

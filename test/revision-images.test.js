@@ -190,3 +190,40 @@ test('an earlier image is not decoded when the current one has no bars', async (
   assert.equal(r.stats.revisionImages, 1);
   assert.equal(imageFindings(r).filter((x) => x.title.startsWith('Some changed images')).length, 0);
 });
+
+// Scans as pages, then one incremental save that sets the page order to
+// `order` (indexes into the first pages, or 'cover' for a new text page)
+// and replaces the images in `after` (page index -> image stream).
+function reordered(befores, order, after) {
+  const pdf = new Pdf();
+  const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+  const pagesN = pdf.reserve();
+  const imgs = befores.map((b) => pdf.add(b));
+  const c = pdf.add(stream('', `q ${W} 0 0 ${H} 0 0 cm /Im1 Do Q\n`));
+  const pages = imgs.map((im) => pdf.add(`<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /Im1 ${im} 0 R >> >> /Contents ${c} 0 R >>`));
+  pdf.set(pagesN, `<< /Type /Pages /Kids [${pages.map((p) => `${p} 0 R`).join(' ')}] /Count ${pages.length} >>`);
+  const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesN} 0 R >>`);
+  pdf.newRevision();
+  const cover = () => pdf.add(`<< /Type /Page /Parent ${pagesN} 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /Font << /F1 ${font} 0 R >> >> /Contents ${pdf.add(stream('', 'BT /F1 12 Tf 72 700 Td (Cover sheet) Tj ET\n'))} 0 R >>`);
+  const kids = order.map((i) => (i === 'cover' ? cover() : pages[i]));
+  for (const [i, im] of Object.entries(after)) pdf.set(imgs[i], im);
+  pdf.set(pagesN, `<< /Type /Pages /Kids [${kids.map((p) => `${p} 0 R`).join(' ')}] /Count ${kids.length} >>`);
+  return pdf.bytes(`/Root ${cat} 0 R`);
+}
+
+test('a cover inserted in the save that barred a scan: the leak is still found, on the page it moved to', async () => {
+  const r = await run(reordered([marked], ['cover', 0], { 0: barred }));
+  const f = imageFindings(r);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].page, 2);
+  assert.equal(f[0].title, 'Earlier version of page 2 has the image before the black bars');
+});
+
+test('two scans swapped: each is compared with its own earlier image, not the one that had its number', async () => {
+  // Page 1 keeps its marks; page 2 already had the bar and is only
+  // recompressed. Neither earlier image shows anything a bar now covers.
+  const r = await run(reordered([marked, barred], [1, 0], { 1: imageObj(scanPixels({ bar: 'black' }), 'flate') }));
+  assert.equal(imageFindings(r).length, 0);
+  assert.equal(status(r), 'pass');
+});

@@ -58,6 +58,6 @@ test("the shared script's leak is reported once, as with a single field", async 
     assert.equal(statuses(r).outside, 'leak');
     const f = actionLeaks(r);
     assert.equal(f.length, 1, `${fields} x ${actions}`);
-    assert.match(f[0].detail, /quinn|arbor/i);
+    assert.doesNotMatch(f[0].detail, /quinn|arbor/i);
   }
 });

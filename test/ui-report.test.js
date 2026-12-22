@@ -245,3 +245,16 @@ test('report: a lone carriage return in a name or title cannot start a new Markd
   assert.ok(md.includes('Box \\# Injected title'));
   assert.ok(md.includes('One - injected item'));
 });
+
+test('report: bidi controls are named and Markdown in PDF text stays text', opts, () => {
+  const report = { pageCount: 1, findings: [{
+    check: 'attachments', severity: 'warn', page: null,
+    title: 'Attached file: invoice\u202efdp.exe &#x202E; ![x](https://e.example/a.png) <b>|',
+    detail: 'd', fix: 'f', recovered: 'invoice\u202efdp.exe\n```\n\u2066x\u2069',
+  }] };
+  const text = app.buildReportText({ name: 'a\u202efdp.exe.pdf', sha256: '', date: new Date(0), report, includeRecovered: true });
+  assert.ok(!/[\u202a-\u202e\u2066-\u2069]/.test(text), 'no raw bidi controls');
+  assert.match(text, /`a\[U\+202E\]fdp\.exe\.pdf`/);
+  assert.ok(text.includes('Attached file: invoice\\[U+202E\\]fdp.exe \\&\\#x202E; !\\[x\\](https://e.example/a.png) \\<b\\>\\|\n'));
+  assert.match(text, /^\[U\+2066\]x\[U\+2069\]$/m);
+});

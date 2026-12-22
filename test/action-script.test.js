@@ -52,7 +52,7 @@ const leakOf = (r) => {
   assert.equal(statuses(r).outside, 'leak');
   assert.equal(f.length, 1);
   assert.equal(f[0].title, 'Action script repeats hidden text on page 1');
-  assert.match(f[0].detail, /quinn/i);
+  assert.doesNotMatch(f[0].detail, /quinn/i);
   return f[0];
 };
 

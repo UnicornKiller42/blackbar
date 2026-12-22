@@ -59,7 +59,7 @@ const leakOf = (r) => {
   const f = fieldFindings(r);
   assert.equal(f.length, 1);
   assert.match(f[0].title, /^Form field value repeats hidden text/);
-  assert.match(f[0].detail, /quinn|arbor/i);
+  assert.doesNotMatch(f[0].detail, /quinn|arbor/i);
   return f[0];
 };
 

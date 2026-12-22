@@ -10,8 +10,9 @@
 
 import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { showBidi } from '../src/bidi.js';
 
 const HELP = `blackbar - check redacted PDFs for leaks before you publish them
 
@@ -27,7 +28,8 @@ Options:
   --format <fmt>     text (default), json (same as --json) or sarif (one
                      SARIF 2.1.0 log for all files, for GitHub code scanning).
   --sarif <file>     Also write a SARIF 2.1.0 log to <file>, next to the
-                     normal output.
+                     normal output. Use --sarif=<file> for a name that
+                     starts with "-".
   --show-recovered   Include the recovered text (in JSON, SARIF and the plain
                      output). Handle the output like the unredacted document.
   --fail-on <level>  leak (default), warn or none. Exit 1 if any finding is at
@@ -71,9 +73,10 @@ process.stdout.on('error', (err) => {
 // Untrusted text (file names, titles and details from the PDF, recovered
 // text, error messages) must not carry control characters to a terminal or a
 // CI log: a newline could start a GitHub workflow command, an ESC a terminal
-// escape sequence. They are shown as \xNN or \uNNNN instead.
+// escape sequence. They are shown as \xNN or \uNNNN instead, and bidi
+// controls, which turn the rest of a line round, as [U+202E].
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
-const clean = (s) => String(s).replace(CONTROL, (c) => {
+const clean = (s) => showBidi(s).replace(CONTROL, (c) => {
   const n = c.charCodeAt(0);
   return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u${n.toString(16).padStart(4, '0')}`;
 });
@@ -134,7 +137,7 @@ function sarifResult(file, f, showRecovered, seen = new Map()) {
   const result = {
     ruleId: f.check,
     level: SARIF_LEVEL[f.severity] ?? 'warning',
-    message: { text: f.detail ? `${f.title}. ${f.detail}` : f.title },
+    message: { text: showBidi(f.detail ? `${f.title}. ${f.detail}` : f.title) },
     locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }],
     // GitHub matches alerts across runs by fingerprint; a PDF has no lines to hash.
     partialFingerprints: { 'blackbarFinding/v2': fingerprint(file, f, page, rect, seen) },
@@ -199,14 +202,15 @@ function parseArgs(argv) {
       opts.format = v;
     } else if (a === '--sarif' || a.startsWith('--sarif=')) {
       const v = value(a);
-      if (!v) usageError('--sarif needs a file name');
+      // "--sarif --json" would otherwise write the log to a file named --json.
+      if (!v || (a === '--sarif' && v.startsWith('-'))) usageError('--sarif needs a file name');
       opts.sarifFile = v;
     }
     else if (a === '--show-recovered') opts.showRecovered = true;
     else if (a === '--quiet' || a === '-q') opts.quiet = true;
     else if (a === '--fail-on' || a.startsWith('--fail-on=')) {
       const v = value(a);
-      if (!(v in LEVELS)) usageError(`--fail-on must be leak, warn or none (got ${v === undefined ? 'nothing' : JSON.stringify(v)})`);
+      if (!Object.hasOwn(LEVELS, v ?? '')) usageError(`--fail-on must be leak, warn or none (got ${v === undefined ? 'nothing' : JSON.stringify(v)})`);
       opts.failOn = v;
     } else if (a.startsWith('-') && a !== '-') usageError(`unknown option ${a}`);
     else opts.paths.push(a);
@@ -217,8 +221,17 @@ function parseArgs(argv) {
 // Expand folders into their *.pdf files (sorted, recursive). Symbolic links
 // are followed; a folder reached twice (a link loop) is walked once. Paths
 // that cannot be listed are returned as-is so reading them reports the error.
+// A path named twice (a.pdf and ./a.pdf, or a file and its folder) is checked
+// once, so its findings are not printed, counted and uploaded twice.
 function expand(paths) {
   const out = [];
+  const listed = new Set();
+  const add = (p) => {
+    const key = resolve(p);
+    if (listed.has(key)) return;
+    listed.add(key);
+    out.push(p);
+  };
   const visited = new Set();
   const walk = (dir) => {
     let real;
@@ -229,7 +242,7 @@ function expand(paths) {
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
-      out.push(dir);
+      add(dir);
       return;
     }
     for (const e of entries) {
@@ -245,30 +258,43 @@ function expand(paths) {
         }
       }
       if (isDir) walk(p);
-      else if (isFile && /\.pdf$/i.test(e.name)) out.push(p);
+      else if (isFile && /\.pdf$/i.test(e.name)) add(p);
     }
   };
   for (const p of paths) {
     let st = null;
     try { st = statSync(p); } catch { /* reported when read */ }
     if (st?.isDirectory()) walk(p);
-    else out.push(p);
+    else add(p);
   }
   return out;
 }
 
-const useColour = process.stdout.isTTY && !('NO_COLOR' in process.env && process.env.NO_COLOR !== '');
+// Colour only on a terminal, decided per stream: "blackbar x.pdf 2> errors.log"
+// must not put escape codes in the log.
+const noColour = 'NO_COLOR' in process.env && process.env.NO_COLOR !== '';
+const useColour = process.stdout.isTTY && !noColour;
 const paint = (code) => (s) => (useColour ? `\x1b[${code}m${s}\x1b[0m` : s);
 const red = paint('31;1'), yellow = paint('33;1'), green = paint('32;1'), dim = paint('2');
+const errorTag = process.stderr.isTTY && !noColour ? '\x1b[31;1merror\x1b[0m' : 'error';
 const TONE = { leak: red, warn: yellow, pass: green };
+
+function dropPage(title, page) {
+  if (page == null) return title;
+  const colon = title.indexOf(': ');
+  const head = colon < 0 ? title : title.slice(0, colon);
+  return head.replace(new RegExp(` on page ${page}\\b`), '') + title.slice(head.length);
+}
 
 function plainSummary(file, report, verdict, showRecovered) {
   const lines = [`${TONE[verdict.tone](clean(verdict.line))}  ${clean(file)}`];
   for (const f of report.findings) {
     const where = (f.page != null ? `p.${f.page}` : 'file').padEnd(5);
     const sev = (f.severity === 'leak' ? red : yellow)(f.severity.padEnd(4));
-    // "on page N" in a title repeats the first column.
-    const title = clean(String(f.title).replace(/ on page \d+\b/, ''));
+    // "on page N" in a title repeats the first column. Not after a colon,
+    // where a title quotes a name from the file: an attachment named
+    // "minutes on page 3.txt" is printed whole.
+    const title = clean(dropPage(String(f.title), f.page));
     lines.push(`  ${where}  ${sev}  ${title}  ${dim(`(fix: ${clean(f.fix)})`)}`);
     if (showRecovered && typeof f.recovered === 'string' && f.recovered) {
       for (const l of f.recovered.split(/\r?\n/)) lines.push(`         ${dim('|')} ${clean(l)}`);
@@ -334,7 +360,7 @@ async function main() {
       unreadable = true;
       const message = err?.code === 'ENOENT' ? 'No such file.' : err?.code === 'EISDIR' ? 'Is a directory.' : err?.message || String(err);
       if (json) process.stdout.write(JSON.stringify({ file, error: message }) + '\n');
-      else process.stderr.write(`${red('error')}  ${clean(file)}: ${clean(message)}\n`);
+      else process.stderr.write(`${errorTag}  ${clean(file)}: ${clean(message)}\n`);
       if (annotate) process.stdout.write(annotation('error', file, 'blackbar could not read this file', message));
       if (sarif) {
         notifications.push({

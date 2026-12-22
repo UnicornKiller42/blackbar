@@ -39,7 +39,7 @@ test('a link description that names the person under the box is a leak', async (
   assert.equal(statuses(r).outside, 'leak');
   assert.equal(f.length, 1);
   assert.equal(f[0].title, 'Link description repeats hidden text on page 1');
-  assert.match(f[0].detail, /quinn/i);
+  assert.doesNotMatch(f[0].detail, /quinn/i);
 });
 
 test('a link description with words no page shows is a warning', async () => {
