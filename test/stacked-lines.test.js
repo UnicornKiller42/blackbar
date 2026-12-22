@@ -135,3 +135,20 @@ test('short lines laid end to end along the line are not joined', async () => {
   const r = await run(LINE + row);
   assert.deepEqual(under(r), [], titles(r).join('; '));
 });
+
+test('a line or block of two lines over 3 pt text hides it from 2.5 pt thick', async () => {
+  // 3 pt text is under 3 pt tall, so 2.4 pt of black over its middle would
+  // hide it, but lines thinner than 2.5 pt count only as thin rules.
+  const S = 3;
+  const small = text(72, 700, S, `Signed by ${NAME} today.`);
+  const sx = f2(72 + textWidth('Signed by ', S));
+  const sxe = f2(sx + textWidth(NAME, S));
+  const one = (w) => small + `q 0 G ${w} w ${sx} 700.76 m ${sxe} 700.76 l S Q\n`;
+  const two = (w) => small + horiz(2, w, w, { y0: f2(700.76 - w / 2), from: sx, to: sxe });
+  const line = await run(one(2.6));
+  assert.deepEqual(under(line).map((f) => [f.title, f.recovered]), [['Text under a black line on page 1', NAME]]);
+  assert.deepEqual(under(await run(one(2.4))), []);
+  const block = await run(two(1.3));
+  assert.deepEqual(under(block).map((f) => [f.title, f.recovered]), [['Text under a black block of lines on page 1', NAME]]);
+  assert.deepEqual(under(await run(two(1.2))), []);
+});

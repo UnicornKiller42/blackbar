@@ -60,6 +60,12 @@ test('batch status line counts files, pages and failures', opts, () => {
   assert.equal(app.batchStatusLine(entries.slice(0, 1), 10), 'Checked 1 file (3 pages) in under 0.1 s');
 });
 
+test('a batch where no file could be checked says so, not "Checked"', opts, () => {
+  const failed = [{ state: 'error', error: "This file isn't a PDF." }, { state: 'error', error: 'This file is empty.' }, { state: 'error' }];
+  assert.equal(app.batchStatusLine(failed, 2140), 'None of the 3 files could be checked. Pick one in the list to see why');
+  assert.doesNotMatch(app.batchStatusLine(failed, 2140), /Checked|0 pages/);
+});
+
 test('only PDFs are picked from a mixed drop', opts, () => {
   assert.ok(app.isPdfFile({ name: 'A.PDF', type: '' }));
   assert.ok(app.isPdfFile({ name: 'scan', type: 'application/pdf' }));

@@ -48,6 +48,18 @@ test('the old content stream left behind with the removed name is a leak', async
   assert.equal(recoveredLabel(f[0]), 'Text found in the unused content:');
 });
 
+test('removed text of 300 characters is kept whole and longer text is cut', async () => {
+  // Six-letter words of capitals only, so no two are the same: n words
+  // joined by spaces are 7n - 1 characters.
+  const words = (n) => Array.from({ length: n }, (_, i) => `QX${String.fromCharCode(65 + Math.floor(i / 26), 65 + (i % 26))}ZW`);
+  const leftover = (ws) => build({ extra: (pdf) => pdf.add(stream('', BODY + ws.map((w, i) => text(72, 500 - 10 * i, 8, w)).join(''))) });
+  const recovered = async (ws) => unused(await run(leftover(ws))).map((x) => x.recovered);
+  const exact = words(43);
+  assert.deepEqual(await recovered(exact), [exact.join(' ')]);
+  const over = [...exact.slice(0, 42), `${exact[42]}Q`];
+  assert.deepEqual(await recovered(over), [`${over.join(' ').slice(0, 299)}…`]);
+});
+
 test('a compressed leftover stream and an unused old page that draws it are found', async () => {
   const data = bin(deflateSync(Buffer.from(BEFORE, 'latin1')));
   const r = await run(
@@ -223,6 +235,18 @@ test('private app data with only the text the page shows raises nothing', async 
   assert.equal(unused(await run(withPieceInfo(undecodable))).length, 0);
 });
 
+// Dicts the private data refers to are followed 8 deep: a name in the
+// 8th object of a chain is found, in the 9th it is not.
+test('private app data is followed through 8 objects and no further', async () => {
+  const chain = (n) => (pdf) => {
+    let top = pdf.add(`<< /Note (${NAME}) >>`);
+    for (let i = 1; i < n; i++) top = pdf.add(`<< /Next ${top} 0 R >>`);
+    return `<< /ADBE_App << /Private ${top} 0 R >> >>`;
+  };
+  assert.deepEqual(unused(await run(withPieceInfo(chain(8)))).map((x) => x.recovered), [NAME]);
+  assert.equal(unused(await run(withPieceInfo(chain(9)))).length, 0);
+});
+
 // Illustrator's /AIPDFPrivateData blocks are its native file, compressed
 // with no /Filter (Apple's Pride22 watch face artwork). By chance the bytes
 // hold "BT", "Tj", "ET" and strings of letters: not page content.
@@ -279,4 +303,19 @@ test('a form a pattern draws under a #-escaped name or from a shaded form is not
   // Not drawn by the pattern at all: still found.
   const unusedForm = (pdf, form) => `/Fo ${pdf.add(stream('/Type /XObject /Subtype /Form /BBox [0 0 612 792]', '0 0 1 1 re f\n'))} 0 R /Fx1 ${form} 0 R`;
   assert.deepEqual(unused(await run(viaPattern(unusedForm))).map((f) => f.recovered), [NAME]);
+});
+
+test('twenty leftover streams are listed one by one, and a twenty-first is counted', async () => {
+  const leftovers = (n) => build({ extra: (pdf) => { for (let i = 0; i < n; i++) pdf.add(stream('', BEFORE)); } });
+  const twenty = await run(leftovers(20));
+  assert.equal(unused(twenty).length, 20);
+  assert.ok(!twenty.findings.some((f) => /more unused/.test(f.title)));
+  const r = await run(leftovers(21));
+  assert.equal(unused(r).length, 20);
+  assert.ok(unused(r).every((f) => f.recovered === NAME));
+  const more = r.findings.filter((f) => /more unused/.test(f.title));
+  assert.deepEqual(more.map((f) => [f.title, f.severity, f.check]), [['1 more unused piece of page content with removed text', 'leak', 'revisions']]);
+  // Every one past the twentieth is counted, not just the first.
+  const two = (await run(leftovers(22))).findings.filter((f) => /more unused/.test(f.title));
+  assert.deepEqual(two.map((f) => f.title), ['2 more unused pieces of page content with removed text']);
 });

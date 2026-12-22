@@ -20,11 +20,14 @@ Usage:
   blackbar [options] <file.pdf | folder> ...
 
 Folders are searched recursively for *.pdf files, following symbolic links.
+A file named more than once (directly and through its folder, say) is
+checked once.
 Everything after -- is read as a path, even if it starts with "-".
 
 Options:
   --json             One JSON object per file (one per line): the engine report
                      plus "file" and "sha256". Recovered text is left out.
+                     A file that can't be read gives {"file", "error"}.
   --format <fmt>     text (default), json (same as --json) or sarif (one
                      SARIF 2.1.0 log for all files, for GitHub code scanning).
   --sarif <file>     Also write a SARIF 2.1.0 log to <file>, next to the
@@ -46,7 +49,11 @@ Exit codes:
   0  no findings at or above --fail-on
   1  findings at or above --fail-on
   2  a file could not be read, no PDF files were found in the given paths,
-     the --sarif file could not be written, or the command line was wrong
+     the --sarif file could not be written, or the command line was wrong.
+     An unreadable file gives 2 even when other files have findings.
+
+A file read only in part ("Check incomplete") has only warnings, so it exits
+0 under the default --fail-on leak. Use --fail-on warn to make it fail.
 
 "No leaks found by these checks" is the strongest result it gives, and it
 never promises more than that.
@@ -91,6 +98,19 @@ const READ_ERRORS = {
   ERR_FS_FILE_TOO_LARGE: 'This file is over 2 GB, too large for blackbar to check.',
 };
 
+// Node's errors from writing the --sarif file, as what went wrong and what to do.
+const WRITE_ERRORS = {
+  ENOENT: 'the folder it would go in does not exist. Create the folder or give another path.',
+  ENOTDIR: 'part of the path is a file, not a folder. Give another path.',
+  EISDIR: 'that is a folder. Give a file name, such as results.sarif.',
+  EACCES: 'permission denied. Give a path you can write to.',
+  EPERM: 'permission denied. Give a path you can write to.',
+  EROFS: 'the disk is read-only. Give a path on a writable disk.',
+  ENOSPC: 'the disk is full. Free some space or give a path on another disk.',
+};
+
+const FOLDER_DENIED = "Permission denied, so blackbar can't list the PDFs in this folder. Give yourself read access to it, or name its PDFs directly.";
+
 const LEVELS = { none: Infinity, warn: 1, leak: 2 };
 const RANK = { warn: 1, leak: 2 };
 const FORMATS = ['text', 'json', 'sarif'];
@@ -100,11 +120,11 @@ const FORMATS = ['text', 'json', 'sarif'];
 const DOCS = 'https://unicornkiller42.github.io/blackbar/how-it-works.html';
 const RULES = [
   ['under-box', 'Text under boxes', 'Text is still in the page under a box, a filled shape, a thick line or a pasted image.', 'error'],
-  ['unapplied', 'Unapplied redactions', 'A redaction mark or a covering annotation was placed over text but never applied.', 'error'],
+  ['unapplied', 'Unapplied redactions', 'A redaction mark was placed over text but never applied, or a dark annotation or form field sits on top of text that is still in the page.', 'error'],
   ['revisions', 'Earlier versions', 'An earlier saved version inside the file, or old page content no page draws any more, still has text the final version removed, an earlier version has an image from before black bars were painted into it, or a page thumbnail shows the page before its boxes went on.', 'error'],
-  ['hidden', 'Hidden text', 'White, invisible, tiny, squeezed, off-page, clipped-out or switched-off text, or a form field value drawn in white, is still in the file.', 'error',
-    'Text is in the file but drawn so that nobody sees it. This covers white or near-white text on the bare page, on a white part of a picture or stencil logo, or on a box in a layer that is switched off, where only the words that sit on white are reported; text that is invisible, smaller than 2 points, squeezed to a smudge, off the page, clipped out or in a switched-off layer; and form field values drawn white or near white with no coloured field background. Anyone can still select, copy or search the text, or read a field value from the form data. Delete the text or clear the field, or use a remove-hidden-information command, then save as a new file.'],
-  ['outside', 'Text outside the page', 'A bookmark, comment, form field, tag, link, page label or named destination holds words no page shows, or words hidden under a box.', 'warning'],
+  ['hidden', 'Hidden text', 'White, invisible, faint, tiny, squeezed, off-page, clipped-out or switched-off text, text in a font whose letters draw nothing, or a form field value drawn in white, is still in the file.', 'error',
+    'Text is in the file but drawn so that nobody sees it. This covers white or near-white text on the bare page, on a white part of a picture or stencil logo, or on a box in a layer that is switched off, where only the words that sit on white are reported; text that is invisible or so faint that nothing shows, smaller than 2 points, squeezed to a smudge, off the page, clipped out or in a switched-off layer; text in a Type3 font whose letters draw nothing; and form field values drawn white or near white with no coloured field background. Anyone can still select, copy or search the text, or read a field value from the form data. Delete the text or clear the field, or use a remove-hidden-information command, then save as a new file.'],
+  ['outside', 'Text outside the page', 'A bookmark, comment, form field, tag, link, script, page label, named destination or document property holds words no page shows, or words hidden under a box.', 'warning'],
   ['metadata', 'Metadata', 'Document properties or XMP metadata name a person or describe the document.', 'warning'],
   ['attachments', 'Attachments', 'Files are embedded in the PDF or pinned to a page.', 'warning'],
   ['widths', 'Box widths', 'A redaction box is sized to its hidden word, so its width tells how many characters it hides.', 'warning'],
@@ -336,7 +356,8 @@ async function main() {
       try {
         writeFileSync(opts.sarifFile, log);
       } catch (err) {
-        process.stderr.write(`blackbar: could not write ${clean(opts.sarifFile)}: ${clean(err?.message || err)}\n`);
+        const why = Object.hasOwn(WRITE_ERRORS, err?.code ?? '') ? WRITE_ERRORS[err.code] : err?.message || String(err);
+        process.stderr.write(`blackbar: could not write ${clean(opts.sarifFile)}: ${clean(why)}\n`);
         return false;
       }
     }
@@ -368,7 +389,13 @@ async function main() {
       report = await audit(bytes, { pdfjs });
     } catch (err) {
       unreadable = true;
-      const message = Object.hasOwn(READ_ERRORS, err?.code ?? '') ? READ_ERRORS[err.code] : err?.message || String(err);
+      let message = Object.hasOwn(READ_ERRORS, err?.code ?? '') ? READ_ERRORS[err.code] : err?.message || String(err);
+      // A folder that can't be listed comes here too (see expand), and is not a file.
+      if (err?.code === 'EACCES' || err?.code === 'EPERM') {
+        let dir = false;
+        try { dir = statSync(path).isDirectory(); } catch { /* keep the file sentence */ }
+        if (dir) message = FOLDER_DENIED;
+      }
       if (json) process.stdout.write(JSON.stringify({ file, error: message }) + '\n');
       else process.stderr.write(`${errorTag}  ${clean(file)}: ${clean(message)}\n`);
       if (annotate) process.stdout.write(annotation('error', file, 'blackbar could not read this file', message));

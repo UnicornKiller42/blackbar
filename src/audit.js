@@ -2465,11 +2465,13 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     return nearStrokes([x, y, x, y], (s) => s.idx < run.idx && !s.annot && !s.ocHidden && paintsColour(s) && contains(s.box, x, y) && paints(s, x, y)).length > 0;
   };
   const add = (cat, run, glyphList = null) => {
-    if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
+    if (!groups.has(cat)) groups.set(cat, { lines: [], box: null, fields: new Set() });
     const gr = groups.get(cat);
     const text = glyphList ? textOf(glyphList, p.runs) : clean(logicalOrder(run.words ?? run.str));
     if (!text) return;
     gr.lines.push(text);
+    // A field's value can be drawn in several lines: count the fields.
+    if (cat === 'field') gr.fields.add(run.annot);
     const box = glyphList ? glyphList.reduce((b, g) => union(b, g.box), null) : run.box;
     if (overlaps(box, p.view)) gr.box = union(gr.box, intersect(box, p.view));
   };
@@ -2704,12 +2706,12 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   const COPY = {
     field: {
       title: `Hidden text in a form field on page ${p.n}`,
-      detail: (n) => `${plural(n, 'form field value')} ${n === 1 ? 'is' : 'are'} drawn white or near white with no coloured field background under ${n === 1 ? 'it' : 'them'}, so nothing shows on the page, but the value is still in the file. Anyone can click into the field, copy it or read it from the form data.`,
+      detail: (n) => `${plural(n, 'form field value')} ${n === 1 ? 'is' : 'are'} drawn white or near white with no coloured field background under ${n === 1 ? 'it' : 'them'}, so nothing shows on the page, but ${n === 1 ? 'the value is' : 'the values are'} still in the file. Anyone can click into ${n === 1 ? 'the field, copy it or read it' : 'the fields, copy them or read them'} from the form data.`,
       fix: 'Clear the field, or flatten the form and remove hidden information (in Acrobat: Remove hidden information), then save as a new file.',
     },
     layer: {
       title: `Text in a hidden layer on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'sits' : 'sit'} in a layer that is switched off, so it is not shown, but it is still in the file. Anyone can switch the layer on or copy the text.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'sits' : 'sit'} in a layer that is switched off, so ${n === 1 ? 'it is not shown, but it is' : 'they are not shown, but they are'} still in the file. Anyone can switch the layer on or copy the text.`,
       fix: "Delete the hidden layer, or flatten the file so only visible content is kept (in Acrobat: Remove hidden information), then save as a new file.",
     },
     invisible: {
@@ -2777,7 +2779,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       page: p.n,
       rect: cat === 'outside' ? null : round2(gr.box),
       title: c.title,
-      detail: c.detail(gr.lines.length),
+      detail: c.detail(cat === 'field' ? gr.fields.size : gr.lines.length),
       fix: c.fix,
       recovered: gr.lines.join('\n'),
     });
@@ -4726,7 +4728,7 @@ async function checkUnusedContent(raw, getFinalText, out) {
         ? `The private editing data that Illustrator, Acrobat or another app keeps with a page or form (its /PieceInfo) holds ${plural(left.length, 'word')} that no page shows. The page was changed but the app's own copy of its content was not, so no viewer shows it, but anyone can read it with a PDF tool or a text editor.`
         : `The file keeps a piece of page content that no page draws, not even in an earlier saved version, and it holds ${plural(left.length, 'word')} that no page shows. The tool that removed them wrote the page anew but left the old content in the file, so no viewer shows it, but anyone can read it with a PDF tool or a text editor.`,
       fix: UNUSED_FIX,
-      recovered: text.length > OUTSIDE_LEN ? `${text.slice(0, OUTSIDE_LEN)}…` : text,
+      recovered: text.length > OUTSIDE_LEN ? `${text.slice(0, OUTSIDE_LEN - 1)}…` : text,
     });
   }
   const more = reported - UNUSED_REPORT;

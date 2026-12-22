@@ -2,7 +2,7 @@
 // matches real files, and the check order matches the engine contract.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -91,6 +91,24 @@ test('sw.js precache list matches files that exist, with a versioned cache name'
   }
 });
 
+test('every sample the page can open is precached, so samples work offline after the first load', () => {
+  const sw = read('sw.js');
+  const entries = [...sw.match(/const PRECACHE = \[([\s\S]*?)\];/)[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  const caseFile = read('src/app.js').match(/export const SAMPLE_CASE_FILE = '([^']+)'/);
+  assert.ok(caseFile, 'SAMPLE_CASE_FILE not found');
+  const samples = [caseFile[1], ...[...read('index.html').matchAll(/data-sample="([^"]+)"/g)].map((m) => m[1])];
+  assert.ok(samples.length >= 2, 'no sample buttons found');
+  let bytes = 0;
+  for (const s of samples) {
+    assert.ok(entries.includes(s), `${s} is not precached`);
+    bytes += statSync(join(root, s)).size;
+  }
+  // Precaching is only worth it while the samples stay small.
+  assert.ok(bytes < 64 * 1024, `samples are ${bytes} bytes; too large to precache`);
+  const v = Number(sw.match(/const CACHE_VERSION = 'v(\d+)';/)[1]);
+  assert.ok(v >= 164, 'cache version bumped for the precached samples');
+});
+
 test('app.js check order matches the contract ids', () => {
   const app = read('src/app.js');
   const m = app.match(/export const CHECK_ORDER = \[([^\]]*)\]/);
@@ -144,6 +162,8 @@ test('several files can be picked, and the report export stays on the device', (
   assert.match(app, /URL\.createObjectURL\(new Blob\(/);
   assert.match(app, /\.download = reportFileName\(/);
   assert.match(app, /navigator\.clipboard/);
+  // The copy is confirmed in the live region, not only on the button.
+  assert.match(app, /el\.statusLive\.textContent = 'Report copied to the clipboard\.'/);
   assert.match(app, /crypto\?\.subtle/);
 });
 
@@ -157,4 +177,44 @@ test('every engine module is precached for offline use', () => {
   for (const m of read('src/audit.js').matchAll(/^import\s[^'"]*['"]\.\/([^'"]+)['"]/gm)) {
     assert.ok(sw.includes(`'src/${m[1]}'`), `src/${m[1]} is not precached`);
   }
+});
+
+test('the page chip of a finding gives screen readers its name as text, not an aria-label', () => {
+  const app = read('src/app.js');
+  const at = app.indexOf("const chip = span('page-chip'");
+  assert.ok(at > 0, 'page chip not found');
+  const block = app.slice(at, app.indexOf("head.append(chip", at));
+  // An aria-label on a plain span is ignored by many screen readers.
+  assert.doesNotMatch(block, /aria-label/);
+  // The short "p.3" is hidden from them, and "Page 3" is said instead.
+  assert.match(block, /short\.setAttribute\('aria-hidden', 'true'\)/);
+  assert.match(block, /span\('visually-hidden', f\.page != null \? `Page \$\{f\.page\}: ` : 'Whole file: '\)/);
+  const v = Number(read('sw.js').match(/const CACHE_VERSION = 'v(\d+)';/)[1]);
+  assert.ok(v >= 158, 'cache version bumped for the page chip');
+});
+
+test('each finding in the list says whether it is a leak or a warning in words', () => {
+  const app = read('src/app.js');
+  const at = app.indexOf("const chip = span('page-chip'");
+  assert.ok(at > 0, 'page chip not found');
+  const block = app.slice(at, app.indexOf("head.append(chip", at));
+  // Only the chip's colour shows the severity, and one check can hold both
+  // leaks and warnings, so screen readers get it as text, as the outlines do.
+  assert.match(block, /const severity = span\('visually-hidden', f\.severity === 'leak' \? 'Leak, ' : 'Warning, '\)/);
+  assert.match(block, /chip\.append\(short, severity, /);
+  assert.match(read('src/viewer.js'), /f\.severity === 'leak' \? 'Leak' : 'Warning'/);
+  const v = Number(read('sw.js').match(/const CACHE_VERSION = 'v(\d+)';/)[1]);
+  assert.ok(v >= 159, 'cache version bumped for the severity text');
+});
+
+test('the page has one level-one heading, visually hidden, at the start of main', () => {
+  const html = read('index.html');
+  // Screen reader users jump by heading; without one there is nothing to land on.
+  const h1s = [...html.matchAll(/<h1\b[^>]*>([^<]*)<\/h1>/g)];
+  assert.equal(h1s.length, 1, 'expected exactly one <h1>');
+  assert.match(h1s[0][0], /class="visually-hidden"/);
+  assert.ok(h1s[0][1].trim().length > 0, 'the heading has text');
+  assert.match(html, /<main class="workspace">\s*<h1 /);
+  const v = Number(read('sw.js').match(/const CACHE_VERSION = 'v(\d+)';/)[1]);
+  assert.ok(v >= 160, 'cache version bumped for the heading');
 });

@@ -1,9 +1,11 @@
 // blackbar service worker: keeps the app shell and pdf.js available offline.
 // It only caches the app's own files. PDFs you open from disk never pass
-// through here; sample PDFs are cached like any other app file.
+// through here. The sample PDFs behind "Try a sample" and the sample buttons
+// are small (about 13 KB together), so they are precached too and work
+// offline after the first load, not only after being opened once.
 // Bump CACHE_VERSION whenever a precached file changes.
 
-const CACHE_VERSION = 'v147';
+const CACHE_VERSION = 'v166';
 const CACHE_NAME = `blackbar-${CACHE_VERSION}`;
 
 const PRECACHE = [
@@ -22,6 +24,12 @@ const PRECACHE = [
   'src/audit-polyfills.js',
   'vendor/pdfjs/pdf.min.mjs',
   'vendor/pdfjs/pdf.worker.min.mjs',
+  'examples/case-file.pdf',
+  'examples/good.pdf',
+  'examples/box-over-text.pdf',
+  'examples/old-revision.pdf',
+  'examples/scanned.pdf',
+  'examples/outside-text.pdf',
 ];
 
 self.addEventListener('install', (event) => {

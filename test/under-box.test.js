@@ -86,3 +86,38 @@ test('a proper redaction passes', async () => {
   assert.equal(statuses(r)['under-box'], 'pass');
   assert.equal(of(r, 'under-box').length, 0);
 });
+
+test('text within 0.05 of a red box in every channel is the same colour, 0.09 off in one is not', async () => {
+  const on = (rgb) => `q 0.8 0 0 rg 70 697 120 14 re f Q\nq ${rgb} rg ${text(72, 700, 12, 'Hidden Name').trim()} Q\n`;
+  const f = of(await run(onePage(on('0.85 0.05 0.05'))), 'under-box');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Text in the same colour as its box on page 1');
+  assert.equal(f[0].recovered, 'Hidden Name');
+  assert.equal(of(await run(onePage(on('0.89 0 0'))), 'under-box').length, 0);
+});
+
+// ---- boundary: how opaque a box must be to hide the text under it
+
+test('a black box at 99.5% opacity hides the name, one at 98% is see-through', async () => {
+  const w = textWidth('Filed by ', 12);
+  const at = (ca) => {
+    const pdf = new Pdf();
+    const font = pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+    const content = text(72, 700, 12, 'Filed by Quinn Arbor today.') + `q /A gs ${box(72 + w - 1, 697, textWidth('Quinn Arbor', 12) + 2, 13)}Q\n`;
+    const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    const pg = pdf.add(`<< /Type /Page /Parent 4 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /A << /ca ${ca} >> >> >> /Contents ${c} 0 R >>`);
+    pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
+    const cat = pdf.add('<< /Type /Catalog /Pages 4 0 R >>');
+    return run(pdf.bytes(`/Root ${cat} 0 R`));
+  };
+  const solid = of(await at(0.995), 'under-box');
+  assert.equal(solid.length, 1);
+  assert.equal(solid[0].title, 'Text under a black box on page 1');
+  assert.equal(solid[0].recovered, 'Quinn Arbor');
+  const thin = of(await at(0.98), 'under-box');
+  assert.equal(thin.length, 1);
+  assert.equal(thin[0].title, 'Text under a see-through box on page 1');
+  assert.match(thin[0].detail, /\(98% opaque\)/);
+  assert.equal(thin[0].recovered, 'Quinn Arbor');
+});

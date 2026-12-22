@@ -15,7 +15,7 @@ function onePage(content) {
   const gs = pdf.add('<< /Type /ExtGState /ca 0.4 >>');
   const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
   const pg = pdf.add(
-    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R >> >> /Contents ${c} 0 R >>`,
+    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R /Solid << /ca 0.995 >> /Thin << /ca 0.98 >> >> >> /Contents ${c} 0 R >>`,
   );
   pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
   const cat = pdf.add('<< /Type /Catalog /Pages 5 0 R >>');
@@ -175,4 +175,18 @@ test('a slightly tilted black box over text is a leak', async () => {
   const f = under(await run(text(72, 700, 12, LINE) + fill(quad)));
   assert.equal(f.length, 1);
   assert.equal(f[0].recovered, NAME);
+});
+
+// ---- boundary: how opaque a shape must be to hide the text under it
+
+test('a rounded black box at 99.5% opacity hides the name, one at 98% is see-through', async () => {
+  const at = (gs) => run(text(72, 700, 12, LINE) + `q /${gs} gs 0 g ${roundPath(nameX - 4, 694, nameW + 8, 18, 5)} f Q\n`);
+  const solid = under(await at('Solid'));
+  assert.equal(solid.length, 1);
+  assert.equal(solid[0].title, 'Text under a black shape on page 1');
+  assert.equal(solid[0].recovered, NAME);
+  const thin = under(await at('Thin'));
+  assert.equal(thin.length, 1);
+  assert.equal(thin[0].title, 'Text under a see-through shape on page 1');
+  assert.match(thin[0].detail, /\(98% opaque\)/);
 });

@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { audit } from '../src/audit.js';
+import { recoveredLabel } from '../src/app.js';
 import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
 
 const SECRET = 'Quinn Arbor';
@@ -43,6 +44,7 @@ test('a black push button over a name is a leak', async () => {
   assert.equal(f[0].recovered, SECRET);
   assert.equal(f[0].title, 'Black form field over text on page 1');
   assert.match(f[0].detail, /form field/);
+  assert.equal(recoveredLabel(f[0]), 'Text found under the form field:');
 });
 
 test('a text field with a black background over a name is a leak', async () => {

@@ -116,3 +116,14 @@ test('a file without embedded files still passes', async () => {
   const r = await run(onePage().bytes());
   assert.equal(statuses(r).attachments, 'pass');
 });
+
+test('twenty unlisted files are named one by one, and a twenty-first is counted', async () => {
+  const orphans = (n) => onePage({ catalog: (pdf) => { for (let i = 0; i < n; i++) embedded(pdf); return ''; } }).bytes();
+  const twenty = of(await run(orphans(20)), 'attachments').map((f) => f.title);
+  assert.equal(twenty.length, 20);
+  assert.ok(twenty.every((t) => t === 'Embedded file not in the attachment list: an unnamed embedded file'));
+  const more = of(await run(orphans(21)), 'attachments').map((f) => f.title);
+  assert.equal(more.length, 21);
+  assert.equal(more.filter((t) => /an unnamed embedded file$/.test(t)).length, 20);
+  assert.equal(more[20], '1 more embedded file not in the attachment list');
+});

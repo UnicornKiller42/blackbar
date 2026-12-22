@@ -20,7 +20,7 @@ function onePage(content, { w = 8, h = 8, decode = '', bytes = '\x00'.repeat(8) 
   const im = pdf.add(`<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ImageMask true /BitsPerComponent 1 ${decode} /Length ${bytes.length} >>\nstream\n${bytes}\nendstream`);
   const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
   const pagesNum = pdf.next + 1;
-  const pg = pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /XObject << /Im1 ${im} 0 R >> /ExtGState << /Half << /ca 0.5 >> >> >> /Contents ${c} 0 R >>`);
+  const pg = pdf.add(`<< /Type /Page /Parent ${pagesNum} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /XObject << /Im1 ${im} 0 R >> /ExtGState << /Half << /ca 0.5 >> /Solid << /ca 0.995 >> /Thin << /ca 0.98 >> >> >> /Contents ${c} 0 R >>`);
   pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
   const cat = pdf.add(`<< /Type /Catalog /Pages ${pagesNum} 0 R >>`);
   return pdf.bytes(`/Root ${cat} 0 R`);
@@ -98,4 +98,21 @@ test('a white stencil mask over text on white paper is white-out', async () => {
 test('a stencil mask turned at a slant is left alone', async () => {
   const r = await run(onePage(line + `q 0 g ${w} 10 -10 15 75 692 cm /Im1 Do Q\n`));
   assert.equal(statuses(r)['under-box'], 'pass');
+});
+
+// ---- boundary: how opaque a stencil mask must be to hide the text under it
+
+test('a black stencil mask at 99.5% opacity hides the name, one at 98% is see-through', async () => {
+  // An 8 x 8 mask stays an image mask; pdf.js turns a 1 x 1 one into a
+  // filled box of the fill colour. Both need the same opacity as a box.
+  for (const size of [{}, { w: 1, h: 1, bytes: '\x00' }]) {
+    const solid = of(await run(onePage(line + place('/Solid gs /Im1 Do'), size)), 'under-box');
+    assert.equal(solid.length, 1, JSON.stringify(size));
+    assert.equal(solid[0].title, 'Text under a black box on page 1');
+    assert.equal(solid[0].recovered, NAME);
+    const thin = of(await run(onePage(line + place('/Thin gs /Im1 Do'), size)), 'under-box');
+    assert.equal(thin.length, 1, JSON.stringify(size));
+    assert.equal(thin[0].title, 'Text under a see-through box on page 1');
+    assert.match(thin[0].detail, /\(98% opaque\)/);
+  }
 });

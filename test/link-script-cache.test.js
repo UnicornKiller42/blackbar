@@ -10,7 +10,7 @@ import { audit } from '../src/audit.js';
 import { Pdf, text, textWidth } from '../scripts/make-samples.mjs';
 
 const NAME = 'Quinn Arbor';
-const leaks = (r, re) => r.findings.filter((f) => f.check === 'outside' && re.test(f.title));
+const leaks = (r, re) => r.findings.filter((f) => f.check === 'outside' && f.severity === 'leak' && re.test(f.title));
 const ACTION = /^Action script repeats hidden text/;
 const DOCUMENT = /^Document script repeats hidden text/;
 

@@ -136,10 +136,94 @@ test('docs say a placeholder title such as Untitled is not reported', () => {
   }
 });
 
+test('every README sentence about exit code 2 names a --sarif file that could not be written', () => {
+  // bin/blackbar.mjs returns 2 when writing the --sarif log fails.
+  const lines = readme.split('\n').filter((l) => /\b2 when\b/.test(l));
+  assert.ok(lines.length >= 2, 'expected the short and the full exit code sentences');
+  for (const l of lines) assert.match(l, /`--sarif` file couldn't be written/, l);
+});
+
 test('README lists little-endian UTF-16 among the text string encodings', () => {
   assert.ok(/little-endian/.test(readme), 'README says text strings are decoded from UTF-16BE only');
 });
 
 test('README says how control characters in recovered text are shown', () => {
   assert.ok(/`\[U\+0001\]`/.test(readme), 'README names only bidi controls, not control characters shown as [U+0001]');
+});
+
+test('docs say which letters of clip text count as painted, and how 4 Tr and self-coloured Type3 text are judged', () => {
+  for (const [name, text] of [['README.md', readme], ['how-it-works.html', html]]) {
+    assert.ok(/letters (?:of it )?that nothing paints through/i.test(text), `${name} says clip text is judged as a whole line`);
+    assert.ok(/stroke paints only along its path/.test(text), `${name} does not say a stroke paints only along its path`);
+    assert.ok(/4 Tr/.test(text), `${name} does not say how fill-and-clip (4 Tr) text is judged`);
+    assert.ok(/Type3 font[^.]*(?:own dark colour|colour of their own)/.test(text), `${name} does not say self-coloured Type3 glyphs are not white text`);
+  }
+});
+
+test('docs say an image drawn at opacity 0 is not a cover', () => {
+  for (const [name, text] of [['README.md', readme], ['how-it-works.html', html]]) {
+    assert.ok(/drawn at opacity 0 paints nothing/.test(text), `${name} says every see-through image over text gives a warning`);
+  }
+});
+
+test('docs say box widths count stroked bars and measure along sideways lines', () => {
+  const sections = [
+    ['README.md', readme.match(/\*\*Box widths\.\*\*.*/)[0]],
+    ['how-it-works.html', html.match(/<section[^>]*\bid="widths"[\s\S]*?<\/section>/)[0]],
+  ];
+  for (const [name, text] of sections) {
+    assert.ok(/thick (?:straight )?line/.test(text), `${name} says only filled boxes get a width`);
+    assert.ok(/runs up or down/.test(text), `${name} does not say sideways text is measured along its line`);
+  }
+});
+
+test('README says a "Check incomplete" result exits 0 unless --fail-on warn', () => {
+  // A file read only in part gets warn findings, and bin/blackbar.mjs fails
+  // only on findings at or above --fail-on, whose default is leak.
+  const full = readme.match(/^Folders are searched recursively.*$/m)[0];
+  assert.match(full, /Check incomplete"[^.]*exits 0 under the default `--fail-on leak`/);
+  assert.match(full, /`--fail-on warn`/);
+  assert.match(full, /both unreadable and have findings, the exit code is 2/);
+  const input = readme.match(/^\| `fail-on` \|.*$/m)[0];
+  assert.match(input, /Check incomplete[^|]*only `warn` fails the step/);
+});
+
+test('README names the fields of a --json line and of SARIF result properties', () => {
+  // The JSON line is the report from audit() in src/audit.js plus file and
+  // sha256; sarifResult in bin/blackbar.mjs fills the SARIF properties.
+  const json = readme.match(/^Each `--json` line has.*$/m)?.[0];
+  assert.ok(json, 'README does not describe the fields of a --json line');
+  for (const field of ['pageCount', 'pages', 'checks', 'findings', 'stats', 'skipped', 'status', 'na', 'severity', 'page', 'rect', 'rects', 'recovered']) {
+    assert.ok(json.includes(`\`${field}`), `--json fields leave out ${field}`);
+  }
+  assert.match(json, /no verdict field/);
+  const sarif = readme.match(/^`--format sarif` prints one.*$/m)[0];
+  for (const prop of ['severity', 'fix', 'page', 'rect', 'recovered']) {
+    assert.ok(sarif.includes(`\`${prop}\``), `SARIF properties leave out ${prop}`);
+  }
+});
+
+test('docs say a straight stroke needs only half a character along it', () => {
+  // bandCovers in src/audit.js: a level or upright band hides a glyph when it
+  // covers STROKE_SHARE (80%) of it across the band and more than half of it
+  // along the band; the 5 x 5 grid is for slanted, freehand and joined bands.
+  const readmeText = readme.match(/\*\*Text under boxes\.\*\*.*/)[0];
+  assert.match(readmeText, /one straight piece[^.]*at least 80% of the character across the piece and more than half of it along the piece/);
+  assert.match(readmeText, /pieces together hide at least 80% of a 5 x 5 grid/);
+  const page = html.replace(/<[^>]*>/g, '');
+  assert.match(page, /80% of their height and more than half of their width/);
+  assert.match(page, /pieces together hide at least 80% of a grid of 25 points/);
+});
+
+test('docs say an image pdf.js decodes in over 3 seconds counts as unread', () => {
+  // imagePixels in src/audit.js gives up after IMAGE_WAIT_MS; the image is
+  // then unread (a warning, not a leak) and scanOf never looks for bars.
+  const wait = Number(read('src/audit.js').match(/const IMAGE_WAIT_MS = (\d+);/)[1]);
+  assert.equal(wait, 3000, 'update the docs: the image decode wait changed');
+  const readmeText = readme.match(/\*\*Text under boxes\.\*\*.*/)[0];
+  const page = html.replace(/<[^>]*>/g, '');
+  for (const [name, text] of [['README.md', readmeText], ['how-it-works.html', page]]) {
+    assert.match(text, /3 seconds to decode each image[^.]*counts as unread/, `${name} leaves out the image decode wait`);
+    assert.match(text, /instead of a leak, and no black or grey bars are looked for in it/, `${name} does not say a slow scan loses its bar check`);
+  }
 });

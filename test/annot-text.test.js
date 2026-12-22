@@ -538,3 +538,25 @@ test('annotation bands count against the whole file budget', async () => {
     await task.destroy();
   }
 });
+
+// ---- boundaries: share of a glyph under a border band, and the opacity of a fill
+
+test('a border band over four of the five rows of the glyph grid hides the name, over three it does not', async () => {
+  // The glyph boxes run from 397.6 to 409.6, so the rows of the 5 x 5 grid lie
+  // at 398.8, 401.2, 403.6, 406 and 408.4. An 18 pt bottom border from 399.4
+  // holds the upper four (80%), one from 402 the upper three (60%).
+  const square = (y) => `<< /Type /Annot /Subtype /Square /C [0 0 0] /BS << /W 18 >> /Rect [${NAME_X0 - 2} ${y} ${NAME_X1 + 2} ${y + 50}] /F 4 >>`;
+  const f = of(await run(page(NAME_LINE, [square(399.4)])), 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].recovered, 'Dana Whitlock');
+  assert.deepEqual((await run(page(NAME_LINE, [square(402)]))).findings, []);
+});
+
+test('a Square filled at 90% opacity is not a filled cover, at 99.5% it is', async () => {
+  assert.deepEqual(of(await run(page(NAME_LINE, [apOver('Square', NAME_RECT, yellowFill, ' /CA 0.9')])), 'unapplied'), []);
+  const f = of(await run(page(NAME_LINE, [apOver('Square', NAME_RECT, yellowFill, ' /CA 0.995')])), 'unapplied');
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].title, 'Filled square annotation over text on page 1');
+});

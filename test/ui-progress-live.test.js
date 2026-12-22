@@ -154,3 +154,35 @@ test('progress text for one file and for a file of a batch', async () => {
   assert.equal(progressText(4, 11, 'File 2 of 3'), 'File 2 of 3: checking page 4 of 10…');
   assert.equal(progressText(11, 11, 'File 2 of 3'), 'File 2 of 3: checking the rest of the file…');
 });
+
+// The verdict area is itself a polite status region, so when a file can't be
+// checked it already says "This file couldn't be checked" and the reason.
+// The bar still shows the reason, but the hidden live region no longer
+// repeats it, so a screen reader hears it once.
+test('a file that can not be checked is announced once, by the verdict', async () => {
+  const doc = fakeDocument();
+  globalThis.document = doc;
+  globalThis.window = { addEventListener() {} };
+  globalThis.CSS = { escape: (s) => s };
+  const bytes = new TextEncoder().encode('not a pdf at all');
+  globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => bytes.slice().buffer });
+  try {
+    await import('../src/app.js?ui-error-once');
+    const shown = doc.byId.status;
+    const live = liveRegion(doc);
+    const reason = "This file isn't a PDF.";
+    doc.chips[0].click();
+    for (let i = 0; i < 500 && shown.textContent !== reason; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(shown.textContent, reason, 'the bar shows the reason');
+    assert.equal(shown.dataset.tone, 'error');
+    assert.equal(doc.byId['verdict-line'].textContent, "This file couldn't be checked");
+    assert.equal(doc.byId['verdict-sub'].textContent, reason);
+    assert.match(html, /<div role="status" aria-live="polite">\s*<p class="verdict-line" id="verdict-line"><\/p>\s*<p class="verdict-sub" id="verdict-sub"><\/p>/);
+    assert.ok(!live.said.includes(reason), `the live region repeated it: ${live.said.join(' | ')}`);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.fetch;
+    delete globalThis.CSS;
+  }
+});

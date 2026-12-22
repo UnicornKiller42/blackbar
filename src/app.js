@@ -21,9 +21,9 @@ const CHECK_INFO = {
   unapplied: { name: 'Unapplied redactions', about: 'Redaction marks that were drawn but never applied, and dark annotations or form fields laid over text.' },
   revisions: { name: 'Earlier versions', about: 'Earlier saved versions of the file kept after the redaction, with their words and images, old page content no page draws any more, page thumbnails drawn before it, and files cut off or damaged at the end.' },
   hidden: { name: 'Hidden text', about: 'White, invisible, faint, tiny, squeezed, clipped, off-page or hidden-layer text, white text on white pictures, text in fonts that draw nothing, and form field values drawn in white.' },
-  outside: { name: 'Text outside the page', about: 'Bookmarks, comments, form fields, tags, links, scripts, page labels and named destinations that hold words no page shows.' },
-  metadata: { name: 'Metadata', about: 'Author, title, comments and other document properties.' },
-  attachments: { name: 'Attachments', about: 'Files embedded inside the PDF.' },
+  outside: { name: 'Text outside the page', about: 'Bookmarks, comments, form fields, tags, links, scripts, page labels, named destinations and document properties that hold words no page shows.' },
+  metadata: { name: 'Metadata', about: 'Author, title, subject, keywords and other document properties, and the XMP metadata copy of them.' },
+  attachments: { name: 'Attachments', about: 'Files embedded in the PDF or pinned to a page, and embedded files the attachment list leaves out.' },
   widths: { name: 'Box widths', about: 'How many characters each box could hide. It never guesses words.' },
 };
 
@@ -99,11 +99,13 @@ export function verdictFor(report) {
 export function recoveredLabel(f) {
   const many = Array.isArray(f?.rects) && f.rects.length > 1;
   if (f?.check === 'under-box') {
+    if (/\bblock of lines\b/i.test(f.title || '')) return 'Text found under the lines:';
     if (/\blines?\b/i.test(f.title || '')) return 'Text found under the line:';
     if (/\bbars?\b/i.test(f.title || '') || Array.isArray(f.rects)) return `Text found under the ${many ? 'bars' : 'bar'}:`;
     return 'Text found under the box:';
   }
   if (f?.check === 'unapplied') {
+    if (/form field over text/i.test(f.title || '')) return 'Text found under the form field:';
     return /annotation over text/i.test(f.title || '') ? 'Text found under the annotation:' : 'Text found under the redaction mark:';
   }
   if (f?.check === 'revisions') return /^Unused page content/.test(f.title || '') ? 'Text found in the unused content:' : 'Text found in the earlier version:';
@@ -147,12 +149,29 @@ export function statusLine(report, ms) {
 
 /** Turn whatever went wrong into one plain sentence. */
 export function plainError(err) {
+  // pdf.js's worker could not be fetched, such as offline before the page
+  // was stored for offline use. The file itself was never read.
+  if (readerMissing(err)) {
+    return "blackbar's PDF reader didn't load, so the file wasn't read. Check your connection, reload the page and open the file again.";
+  }
   const name = err?.name || '';
   if (name === 'PasswordException') return 'This PDF is password-protected. Check an unlocked copy instead.';
   if (name === 'InvalidPDFException') return "This file couldn't be read as a PDF. It may be damaged.";
   const msg = typeof err?.message === 'string' ? err.message.trim() : '';
   if (msg && msg.length < 200 && !/^[A-Za-z]+Error\b|undefined|null|\bat\b.*:\d+/.test(msg)) return msg;
   return "This file couldn't be checked. It may be damaged or use a feature blackbar can't read.";
+}
+
+// What browsers say when a module can't be fetched (Chrome, Firefox, Safari),
+// and pdf.js's wrapper when its worker script is missing.
+const READER_MISSING = /Setting up fake worker failed|dynamically imported module|Importing a module script failed/i;
+
+/** Whether err, or an error it was made from, is pdf.js's worker failing to load. */
+function readerMissing(err) {
+  for (let e = err, i = 0; e && i < 5; e = e.cause, i++) {
+    if (READER_MISSING.test(typeof e.message === 'string' ? e.message : '')) return true;
+  }
+  return false;
 }
 
 export function looksLikePdf(bytes) {
@@ -249,6 +268,7 @@ export function orderFiles(entries) {
 export function batchStatusLine(entries, ms) {
   const done = entries.filter((e) => e.state === 'done' && e.report);
   const failed = entries.length - done.length;
+  if (!done.length && failed) return `None of the ${plural(failed, 'file')} could be checked. Pick one in the list to see why`;
   const pages = done.reduce((sum, e) => sum + (e.report.pageCount ?? (e.report.pages || []).length), 0);
   const time = ms < 50 ? 'under 0.1 s' : `${(ms / 1000).toFixed(1)} s`;
   let line = `Checked ${plural(entries.length, 'file')} (${plural(pages, 'page')}) in ${time}`;
@@ -593,6 +613,9 @@ function init() {
       if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
       await navigator.clipboard.writeText(text);
       el.copyBtn.textContent = 'Copied';
+      // A screen reader does not reliably read out a focused button's new
+      // label, so say it in the live region too, leaving the bar as it is.
+      if (el.statusLive) el.statusLive.textContent = 'Report copied to the clipboard.';
       clearTimeout(copyTimer);
       copyTimer = setTimeout(() => { el.copyBtn.textContent = 'Copy as text'; }, 1500);
     } catch {
@@ -648,7 +671,8 @@ function init() {
   function showError(name, message) {
     showWorkspace(name);
     clearPanel('none', "This file couldn't be checked", message);
-    setStatus(message, 'error');
+    // The verdict area is a live region and already says this, in full.
+    setStatus(message, 'error', { announce: false });
   }
 
   /** Read, fingerprint and audit one file's bytes. Throws a plain sentence. */
@@ -806,7 +830,7 @@ function init() {
     if (entry.state === 'error') {
       clearPanel('none', "This file couldn't be checked", entry.error);
       el.checksHead.hidden = true;
-      if (!keepStatus) setStatus(entry.error, 'error');
+      if (!keepStatus) setStatus(entry.error, 'error', { announce: false });
       return;
     }
 
@@ -905,8 +929,15 @@ function init() {
     const head = document.createElement(f.page != null ? 'button' : 'div');
     head.className = 'finding-head';
     head.dataset.index = String(index);
-    const chip = span('page-chip', f.page != null ? `p.${f.page}` : 'file');
-    chip.setAttribute('aria-label', f.page != null ? `Page ${f.page}` : 'Whole file');
+    // Screen readers skip an aria-label on a plain span, so the chip reads
+    // its name from visually hidden text and hides the short "p.3" instead.
+    // The chip's colour is all that tells a leak from a warning in the list,
+    // and one check can hold both, so the severity is said in words too.
+    const chip = span('page-chip');
+    const short = span(null, f.page != null ? `p.${f.page}` : 'file');
+    short.setAttribute('aria-hidden', 'true');
+    const severity = span('visually-hidden', f.severity === 'leak' ? 'Leak, ' : 'Warning, ');
+    chip.append(short, severity, span('visually-hidden', f.page != null ? `Page ${f.page}: ` : 'Whole file: '));
     head.append(chip, span('finding-title', f.title || ''));
     if (f.page != null) {
       head.type = 'button';

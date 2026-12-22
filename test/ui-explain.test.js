@@ -58,6 +58,9 @@ test('recovered text is labelled with where it was found', () => {
   assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Scanned page: nothing readable under 2 black bars on page 1', rects: [[0, 0, 1, 1], [2, 2, 3, 3]] }), 'Text found under the bars:');
   assert.equal(app.recoveredLabel({ check: 'unapplied', title: 'x' }), 'Text found under the redaction mark:');
   assert.equal(app.recoveredLabel({ check: 'unapplied', title: 'Black square annotation over text on page 1' }), 'Text found under the annotation:');
+  assert.equal(app.recoveredLabel({ check: 'unapplied', title: 'Black form field over text on page 1' }), 'Text found under the form field:');
+  assert.equal(app.recoveredLabel({ check: 'unapplied', title: 'Dark grey form field over text on page 1' }), 'Text found under the form field:');
+  assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a black block of lines on page 1', rects: [[0, 0, 1, 1]] }), 'Text found under the lines:');
   assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a black line on page 1', rects: [[0, 0, 1, 1]] }), 'Text found under the line:');
   assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a filled line on page 1' }), 'Text found under the line:');
   assert.equal(app.recoveredLabel({ check: 'under-box', title: 'Text under a white line on page 1' }), 'Text found under the line:');
@@ -73,6 +76,23 @@ test('the Hidden text check names layers, pictures and form fields in its one-li
   assert.match(about, /hidden-layer/);
   assert.match(about, /pictures/);
   assert.match(about, /form field/);
+  assert.ok(!/\bsafe/i.test(about));
+});
+
+test('the Attachments check names pinned and unlisted files in its one-line summary', () => {
+  const js = read('src/app.js');
+  const about = js.match(/attachments: \{ name: 'Attachments', about: '([^']+)' \}/)[1];
+  assert.match(about, /pinned to a page/);
+  assert.match(about, /attachment list leaves out/);
+  assert.ok(!/\bsafe/i.test(about));
+});
+
+test('the Metadata check names XMP, not comments, in its one-line summary', () => {
+  const js = read('src/app.js');
+  const about = js.match(/metadata: \{ name: 'Metadata', about: '([^']+)' \}/)[1];
+  assert.match(about, /XMP/);
+  assert.match(about, /keywords/);
+  assert.ok(!/comments/i.test(about), 'comments are reported under Text outside the page');
   assert.ok(!/\bsafe/i.test(about));
 });
 

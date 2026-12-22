@@ -312,6 +312,25 @@ test('the list is capped and long strings are cut', async () => {
   assert.equal(f[1].severity, 'warn');
 });
 
+test('a text of 300 characters is kept whole and one of 301 is cut', async () => {
+  const long = 'Kestrel '.repeat(40);
+  const recovered = async (s) => of(await run(build({ catalog: outline([`(${s})`]) })))[0].recovered;
+  assert.equal(await recovered(long.slice(0, 300)), long.slice(0, 300));
+  assert.equal(await recovered(long.slice(0, 301)), `${long.slice(0, 299)}…`);
+});
+
+test('200 texts outside the page are all listed and the 201st is counted', async () => {
+  const titles = (n) => Array.from({ length: n }, (_, i) => `(Witness ${1000 + i})`);
+  const all = of(await run(build({ catalog: outline(titles(200)) })));
+  assert.equal(all.length, 1);
+  assert.equal(all[0].title, '200 bookmark titles on page 1 with words not printed on any page');
+  assert.equal(all[0].recovered.split('\n').length, 200);
+  const over = of(await run(build({ catalog: outline(titles(201)) })));
+  assert.equal(over.length, 2);
+  assert.equal(over[0].title, '200 bookmark titles on page 1 with words not printed on any page');
+  assert.equal(over[1].title, '1 more text outside the page not listed');
+});
+
 // ---- regressions from a sweep over macOS and app PDFs
 
 // A Type0 font with no glyphs but a ToUnicode map, so any Unicode text can

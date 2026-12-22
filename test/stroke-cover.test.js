@@ -20,7 +20,7 @@ function onePage(content) {
   const dash = pdf.add('<< /Type /ExtGState /D [[3 3] 0] >>');
   const c = pdf.add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
   const pg = pdf.add(
-    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R /Dash ${dash} 0 R /Faint << /CA 0.05 >> /Mul << /BM /Multiply >> >> >> /Contents ${c} 0 R >>`,
+    `<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${font} 0 R >> /ExtGState << /Half ${gs} 0 R /Dash ${dash} 0 R /Faint << /CA 0.05 >> /Solid << /CA 0.995 >> /Thin << /CA 0.98 >> /Mul << /BM /Multiply >> >> >> /Contents ${c} 0 R >>`,
   );
   pdf.add(`<< /Type /Pages /Kids [${pg} 0 R] /Count 1 >>`);
   const cat = pdf.add('<< /Type /Catalog /Pages 5 0 R >>');
@@ -508,4 +508,76 @@ test('a faint or Multiply white outline on black-on-black text does not make it 
   smithLeak(await run(BOX + 'BT /F1 10 Tf 2 Tr 0 g 1 G 1.5 w /Mul gs 110 700 Td (J. Smith) Tj ET\n'), 'Multiply outline');
   // An opaque white outline still does.
   assert.deepEqual(under(await run(BOX + 'BT /F1 10 Tf 2 Tr 0 g 1 G 1.5 w 110 700 Td (J. Smith) Tj ET\n')), []);
+});
+
+// ---- boundaries: share of a glyph a single band must hide
+
+test('a marker line hiding just over 80% of the glyph height is a leak, one hiding 75% is not', async () => {
+  // The glyph boxes are about 12 pt tall: a 10 pt line through their middle
+  // hides about 83% of each, a 9 pt line 75%.
+  const thick = await run(LINE + through(10));
+  const f = under(thick);
+  assert.equal(f.length, 1, titles(thick).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].recovered, NAME);
+  assert.deepEqual(under(await run(LINE + through(9))), []);
+});
+
+test('a marker line over 60% of the width of the last letter hides it, one over 40% does not', async () => {
+  // The k is 6 pt wide: the line stops 2.4 pt or 3.6 pt short of its right edge.
+  const end = (short) => LINE + `q 0 G 14 w ${X} 703 m ${f2(XE - short)} 703 l S Q\n`;
+  assert.deepEqual(under(await run(end(2.4))).map((f) => f.recovered), [NAME]);
+  assert.deepEqual(under(await run(end(3.6))).map((f) => f.recovered), ['Dana Whitloc']);
+});
+
+// ---- boundary: how thick a band must be against the font size
+
+test('a vertical line through the narrow l hides it from 0.6 of the font size thick', async () => {
+  // The l is under 3 pt wide, so any upright line over it covers its whole
+  // width; only one at least 7.2 pt thick (0.6 x 12 pt) hides it.
+  const lx = f2(X + textWidth('Dana Whit', 12) + textWidth('l', 12) / 2);
+  const rule = (w) => LINE + `q 0 G ${w} w ${lx} 694 m ${lx} 712 l S Q\n`;
+  const thick = await run(rule(7.5));
+  const f = under(thick);
+  assert.equal(f.length, 1, titles(thick).join('; '));
+  assert.equal(f[0].severity, 'leak');
+  assert.equal(f[0].recovered, 'l');
+  assert.deepEqual(under(await run(rule(6.9))), []);
+  assert.deepEqual(under(await run(rule(4))), []);
+});
+
+test('light bars between a black box and black text clear it from 0.4 of the text height thick', async () => {
+  // Two white bars over the lower and upper parts of the 10 pt line (whose
+  // glyphs are 10 pt tall) together hide more than half of each letter;
+  // they count only when each is at least 4 pt thick.
+  const bars = (t) => `1 g 100 ${f2(699.8 - t / 2)} 200 ${t} re 100 ${f2(705.3 - t / 2)} 200 ${t} re f\n`;
+  smithLeak(await run(BOX + bars(3.6) + SMITH), '3.6 pt bars');
+  assert.deepEqual(under(await run(BOX + bars(4.4) + SMITH)), []);
+});
+
+// ---- a stroke painted through a clip
+
+test('a thick line through a clip is as thick as the clip lets through', async () => {
+  // A 14 pt upright line over the l, through a clip that keeps a strip of it
+  // centred on the l: 8 pt of it hides the l, 5 pt (under 0.6 x 12 pt) does
+  // not, and a clip beside the name lets none of it over the text.
+  const lx = f2(X + textWidth('Dana Whit', 12) + textWidth('l', 12) / 2);
+  const clipped = (x, w) => LINE + `q ${f2(x - w / 2)} 680 ${w} 40 re W n 0 G 14 w ${lx} 694 m ${lx} 712 l S Q\n`;
+  const wide = await run(clipped(lx, 8));
+  const f = under(wide);
+  assert.equal(f.length, 1, titles(wide).join('; '));
+  assert.equal(f[0].recovered, 'l');
+  assert.deepEqual(under(await run(clipped(lx, 5))), []);
+  assert.deepEqual(under(await run(clipped(f2(XE + 20), 8))), []);
+});
+
+// ---- boundary: how opaque a line must be to hide the text under it
+
+test('a marker line at 99.5% opacity hides the name, one at 98% does not', async () => {
+  const solid = await run(LINE + through(14, '/Solid gs'));
+  const f = under(solid);
+  assert.equal(f.length, 1, titles(solid).join('; '));
+  assert.equal(f[0].title, 'Text under a black line on page 1');
+  assert.equal(f[0].recovered, NAME);
+  assert.deepEqual(under(await run(LINE + through(14, '/Thin gs'))), []);
 });

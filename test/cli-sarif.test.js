@@ -196,10 +196,19 @@ test('the SARIF rule list covers every check the audit can emit', async () => {
     assert.ok(rule.help.text.startsWith(rule.fullDescription.text));
     for (const t of [rule.shortDescription.text, rule.fullDescription.text]) assert.ok(!/\bsafe/i.test(t), `${rule.id} says safe`);
   }
+  // The rules name what their findings are about, as the page and README do:
+  // a black form field is an Unapplied redaction, a script or document
+  // property that repeats hidden text is Text outside the page.
+  assert.match(rules.find((x) => x.id === 'unapplied').shortDescription.text, /form field/);
+  const outside = rules.find((x) => x.id === 'outside').shortDescription.text;
+  assert.match(outside, /\bscript\b/);
+  assert.match(outside, /document property/);
   // Hidden text explains its newer kinds: layers, pictures and form fields.
   const hidden = rules.find((x) => x.id === 'hidden');
   assert.match(hidden.shortDescription.text, /form field/);
-  for (const word of [/switched off/, /picture/, /stencil/, /form field values? drawn white/, /form data/]) {
+  assert.match(hidden.shortDescription.text, /faint/);
+  assert.match(hidden.shortDescription.text, /letters draw nothing/);
+  for (const word of [/switched off/, /picture/, /stencil/, /form field values? drawn white/, /form data/, /faint/, /Type3 font whose letters draw nothing/]) {
     assert.match(hidden.fullDescription.text, word);
   }
 });

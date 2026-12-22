@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, copyFileSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -134,6 +134,8 @@ test('--quiet prints only files with findings', async () => {
     assert.equal(quiet.code, 1);
     assert.ok(!quiet.stdout.includes('blank.pdf'));
     assert.match(quiet.stdout, /examples\/unapplied\.pdf/);
+    const q = await run(['-q', join(dir, 'blank.pdf'), ex('unapplied.pdf')]);
+    assert.deepEqual([q.code, q.stdout, q.stderr], [quiet.code, quiet.stdout, quiet.stderr], '-q is --quiet');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -151,6 +153,50 @@ test('an unreadable file exits 2, other files are still checked', async () => {
   assert.deepEqual(jsonLines(j.stdout), [{ file: 'does-not-exist.pdf', error: 'No such file.' }]);
 });
 
+test('a --sarif file that can\'t be written says why in words, not an errno code', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blackbar-cli-'));
+  try {
+    const missing = await run(['--sarif', join(dir, 'nowhere', 'out.sarif'), ex('good.pdf')]);
+    assert.equal(missing.code, 2);
+    assert.match(missing.stderr, /could not write .*out\.sarif: the folder it would go in does not exist\. Create the folder or give another path\.\n$/);
+    const folder = await run(['--sarif', dir, ex('good.pdf')]);
+    assert.equal(folder.code, 2);
+    assert.match(folder.stderr, /: that is a folder\. Give a file name, such as results\.sarif\.\n$/);
+    for (const r of [missing, folder]) {
+      assert.doesNotMatch(r.stderr, /ENOENT|EISDIR|open '/);
+      assert.match(r.stdout, /examples\/good\.pdf/, 'the files are still checked and printed');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a folder blackbar may not list is called a folder, not a file', {
+  skip: (process.getuid?.() === 0 && 'root lists every folder') || (process.platform === 'win32' && 'chmod does not lock folders on Windows'),
+}, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blackbar-cli-'));
+  const shut = join(dir, 'shut');
+  try {
+    mkdirSync(shut);
+    copyFileSync(ex('good.pdf'), join(shut, 'a.pdf'));
+    copyFileSync(ex('good.pdf'), join(dir, 'b.pdf'));
+    chmodSync(shut, 0o000);
+    const sentence = "Permission denied, so blackbar can't list the PDFs in this folder. Give yourself read access to it, or name its PDFs directly.";
+    // Named directly, and reached while walking its parent.
+    const direct = await run([shut]);
+    assert.equal(direct.code, 2);
+    assert.match(direct.stderr, new RegExp(`shut: ${sentence.replace(/[.()]/g, '\\$&')}\\n$`));
+    const walked = await run(['--json', dir]);
+    assert.equal(walked.code, 2);
+    const lines = jsonLines(walked.stdout);
+    assert.deepEqual(lines.filter((l) => 'error' in l).map((l) => l.error), [sentence]);
+    assert.ok(lines.some((l) => l.file?.endsWith('b.pdf') && l.sha256), 'the readable PDF is still checked');
+  } finally {
+    chmodSync(shut, 0o755);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('--help, --version and bad usage', async () => {
   const h = await run(['--help']);
   assert.equal(h.code, 0);
@@ -158,9 +204,41 @@ test('--help, --version and bad usage', async () => {
   const v = await run(['--version']);
   assert.equal(v.code, 0);
   assert.equal(v.stdout.trim(), JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);
+  const hShort = await run(['-h']);
+  assert.deepEqual([hShort.code, hShort.stdout], [0, h.stdout], '-h is --help');
+  const vShort = await run(['-v']);
+  assert.deepEqual([vShort.code, vShort.stdout], [0, v.stdout], '-v is --version');
   assert.equal((await run([])).code, 2);
   assert.equal((await run(['--fail-on', 'maybe', ex('good.pdf')])).code, 2);
   assert.equal((await run(['--frobnicate', ex('good.pdf')])).code, 2);
+});
+
+test('an unreadable file and a leak exit 2, as --help and the README say', async () => {
+  const r = await run([ex('box-over-text.pdf'), 'does-not-exist.pdf']);
+  assert.equal(r.code, 2);
+  const h = await run(['--help']);
+  assert.match(h.stdout.replace(/\s+/g, ' '), /An unreadable file gives 2 even when other files have findings/);
+});
+
+test('--help says a "Check incomplete" result exits 0 unless --fail-on warn', async () => {
+  // Same as the README: a file read only in part gets warn findings, and the
+  // exit code is 1 only for findings at or above --fail-on (default leak).
+  const h = await run(['--help']);
+  const text = h.stdout.replace(/\s+/g, ' ');
+  assert.match(text, /read only in part \("Check incomplete"\) has only warnings, so it exits 0 under the default --fail-on leak/);
+  assert.match(text, /Use --fail-on warn to make it fail/);
+});
+
+test('--help says what --json gives for an unreadable file and that a file named twice is checked once', async () => {
+  // Both were only in the README. Check the behaviour too, so the help stays true.
+  const h = await run(['--help']);
+  const text = h.stdout.replace(/\s+/g, ' ');
+  assert.match(text, /A file that can't be read gives \{"file", "error"\}/);
+  assert.match(text, /A file named more than once \(directly and through its folder, say\) is checked once/);
+  const r = await run(['--json', ex('good.pdf'), './examples/good.pdf', 'does-not-exist.pdf']);
+  const lines = jsonLines(r.stdout);
+  assert.equal(lines.filter((l) => l.file === 'examples/good.pdf').length, 1);
+  assert.deepEqual(lines.filter((l) => 'error' in l), [{ file: 'does-not-exist.pdf', error: 'No such file.' }]);
 });
 
 test('package.json exposes the CLI as a bin', () => {

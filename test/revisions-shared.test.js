@@ -108,3 +108,15 @@ test('pages swapped and a word removed: found on the page it moved to', async ()
   const { found } = await run(build([first, [[2, '<< /Type /Pages /Kids [5 0 R 4 0 R] /Count 2 >>'], [7, text('Delta Foxtrot')]]]));
   assert.deepEqual(found, [[1, 'Echo']]);
 });
+
+// Only the last 12 earlier versions are read: a word removed in the first
+// of 13 saves is found, in the first of 14 it is not.
+test('only the last 12 earlier versions are compared', async () => {
+  const saves = (n) => [first, [[7, text('Delta Foxtrot')]], ...Array.from({ length: n - 2 }, () => [[1, '<< /Type /Catalog /Pages 2 0 R /PageMode /UseOutlines >>']])];
+  const twelve = await run(build(saves(13)));
+  assert.equal(twelve.r.stats.revisions, 13);
+  assert.deepEqual(twelve.found, [[2, 'Echo']]);
+  const thirteen = await run(build(saves(14)));
+  assert.equal(thirteen.r.stats.revisions, 13);
+  assert.deepEqual(thirteen.found, []);
+});
