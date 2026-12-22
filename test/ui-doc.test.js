@@ -125,3 +125,21 @@ test('the explainer is precached for offline use', () => {
   const block = sw.match(/const PRECACHE = \[([\s\S]*?)\];/)[1];
   for (const f of ['how-it-works.html', 'doc.css']) assert.ok(block.includes(`'${f}'`), `${f} is not precached`);
 });
+
+// The README and this page describe the same checks; these lines pin the
+// details that changed in the engine and are easy to leave behind in either.
+const readme = read('README.md');
+
+test('docs say a placeholder title such as Untitled is not reported', () => {
+  for (const [name, text] of [['README.md', readme], ['how-it-works.html', html]]) {
+    assert.ok(/"Untitled"/.test(text), `${name} says every filled-in title is reported`);
+  }
+});
+
+test('README lists little-endian UTF-16 among the text string encodings', () => {
+  assert.ok(/little-endian/.test(readme), 'README says text strings are decoded from UTF-16BE only');
+});
+
+test('README says how control characters in recovered text are shown', () => {
+  assert.ok(/`\[U\+0001\]`/.test(readme), 'README names only bidi controls, not control characters shown as [U+0001]');
+});

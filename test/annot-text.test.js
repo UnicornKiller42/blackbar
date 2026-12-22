@@ -283,6 +283,11 @@ test('a black Square, FreeText or Ink annotation over a name is a leak', async (
   }
 });
 
+test('a black FreeText annotation over a name is called a text box, as elsewhere', async () => {
+  const r = await run(page(NAME_LINE, [`<< /Type /Annot /Subtype /FreeText /C [0 0 0] /Contents () /DA (/Helv 12 Tf 0 g) ${RECT} /F 4 >>`]));
+  assert.deepEqual(of(r, 'unapplied').map((f) => f.title), ['Black text box annotation over text on page 1']);
+});
+
 test('an unapplied Redact annotation over a name is reported as never applied', async () => {
   const r = await run(page(NAME_LINE, [`<< /Type /Annot /Subtype /Redact /IC [0 0 0] ${QUADS} ${RECT} /F 4 >>`]));
   const f = of(r, 'unapplied');

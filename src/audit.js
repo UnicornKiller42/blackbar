@@ -169,10 +169,35 @@ function logicalOrder(s) {
   return chars.join('');
 }
 
+// Whether a word break or a new line falls between glyph a and glyph b, the
+// next one drawn, of another text run: a writer that places each word or
+// line with its own Td or BT draws no space glyph between them. The glyphs
+// are measured along b's line (its run's matrix, so sideways text works
+// too): b more than half a line off a's line, or more than 0.15 of the line
+// height past it (as pdf.js getTextContent spaces words), starts a new word.
+function breakBetween(a, b, runs) {
+  if (!runs || a.run === b.run || a.space || b.space) return false;
+  const m = runs[b.run]?.m;
+  if (!m) return false;
+  const lu = Math.hypot(m[0], m[1]), lv = Math.hypot(m[2], m[3]);
+  if (!(lu > 0 && lv > 0)) return false;
+  const ux = m[0] / lu, uy = m[1] / lu, vx = m[2] / lv, vy = m[3] / lv;
+  const w = (g) => g.box[2] - g.box[0], h = (g) => g.box[3] - g.box[1];
+  const along = (g) => Math.abs(ux) * w(g) + Math.abs(uy) * h(g);
+  const across = (g) => Math.abs(vx) * w(g) + Math.abs(vy) * h(g);
+  const line = Math.max(across(a), across(b));
+  if (!(line > 0)) return false;
+  const dx = (b.box[0] + b.box[2] - a.box[0] - a.box[2]) / 2, dy = (b.box[1] + b.box[3] - a.box[1] - a.box[3]) / 2;
+  if (Math.abs(dx * vx + dy * vy) > 0.5 * line) return true;
+  return Math.abs(dx * ux + dy * uy) - (along(a) + along(b)) / 2 > 0.15 * line;
+}
+
 // Join glyphs in reading order into text: line by line, right-to-left text
-// turned from the order it is drawn in into the order it is read in.
-function textOf(glyphList) {
-  const drawn = glyphList.map((g, i) => (g.gap && i ? ` ${g.ch}` : g.ch));
+// turned from the order it is drawn in into the order it is read in. With
+// runs (the page's text runs), words and lines drawn as runs of their own
+// are kept apart by a space.
+function textOf(glyphList, runs = null) {
+  const drawn = glyphList.map((g, i) => ((g.gap && i) || (i && breakBetween(glyphList[i - 1], g, runs)) ? ` ${g.ch}` : g.ch));
   const plain = drawn.join('');
   if (!RTL_CHAR.test(plain)) return clean(plain);
   // A new line starts at a glyph that shares less than half its height
@@ -236,7 +261,11 @@ function plainError(err, fallback = 'This PDF could not be read. It may be damag
   const name = err?.name || '';
   let message = fallback;
   if (name === 'PasswordException') message = 'This PDF is password-protected. Remove the password and try again.';
-  else if (name === 'InvalidPDFException') message = 'This file is not a PDF, or it is too damaged to read.';
+  // pdf.js opens only the standard password security. Certificate security
+  // (for named recipients) or a vendor's own handler is not damage.
+  else if (/^(?:unknown encryption method|unsupported encryption algorithm)$/.test(err?.message || '')) {
+    message = "This PDF is encrypted in a way blackbar can't open, such as certificate security for named recipients. Save an unencrypted copy and check that.";
+  } else if (name === 'InvalidPDFException') message = 'This file is not a PDF, or it is too damaged to read.';
   return Object.assign(new Error(message, { cause: err }), { plain: true });
 }
 
@@ -981,6 +1010,8 @@ function slimPage(p) {
   p.slim = true;
   p.glyphs = [];
   for (const r of p.runs) {
+    // Whether its line runs up or down the page, which barLine still needs.
+    r.side = runsSideways(r);
     r.glyphs = null;
     r.m = null;
   }
@@ -1475,8 +1506,9 @@ function checkUnderBox(p, out) {
     const L = r.shadeLum;
     rects.push({ ...r, box, rgb: [L, L, L], lum: L, opaque: true, alpha: 1, gradient: true, path: null });
   }
-  // A scan with black bars in it is checked bar by bar (checkScan).
-  for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
+  // A scan with black bars in it is checked bar by bar (checkScan). An image
+  // drawn at fill opacity 0 paints nothing, as a box drawn so does not.
+  for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !(im.alpha <= 0) && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
   if (!rects.length) return new Set();
   const covered = new Map(); // rect -> glyphs
   const coveredGlyphs = new Set();
@@ -1589,7 +1621,7 @@ function checkUnderBox(p, out) {
       list = kept;
     }
     if (list.every((g) => g.space)) continue;
-    const recovered = textOf(list);
+    const recovered = textOf(list, p.runs);
     const chars = list.filter((g) => !g.space).length;
     if (r.image) {
       out.push(imageFinding(p, r, chars, recovered));
@@ -1671,7 +1703,7 @@ function checkUnderBox(p, out) {
           : `Text in the same colour as its ${what} on page ${p.n}`,
       detail: `The text is printed in the same colour as the ${what}, so it cannot be seen, but it is still in the file. Anyone can select it, copy it or search for it.`,
       fix: FIX_REMOVE,
-      recovered: textOf(list),
+      recovered: textOf(list, p.runs),
     });
   }
   return coveredGlyphs;
@@ -2183,7 +2215,7 @@ function checkUnapplied(p, out) {
               title: `Redaction marked but not applied on page ${p.n}`,
               detail: `This area is marked for redaction, but the mark was never applied. The ${plural(chars, 'character')} underneath ${chars === 1 ? 'is' : 'are'} still in the file, and many viewers show ${chars === 1 ? 'it' : 'them'}.`,
               fix: "Apply the redactions (in Acrobat: Redact > Apply), then save as a new file and check again.",
-              recovered: textOf(list),
+              recovered: textOf(list, p.runs),
             }
           : {
               check: 'unapplied',
@@ -2283,7 +2315,7 @@ function checkUnapplied(p, out) {
       }
     }
     const chars = list.filter((g) => !g.space).length;
-    const kind = field ? 'form field' : a.subtype === 'Square' ? 'square' : a.subtype === 'Highlight' ? 'highlight' : a.subtype === 'Ink' ? 'ink drawing' : a.subtype.toLowerCase();
+    const kind = field ? 'form field' : a.subtype === 'Square' ? 'square' : a.subtype === 'Highlight' ? 'highlight' : a.subtype === 'Ink' ? 'ink drawing' : a.subtype === 'FreeText' ? 'text box' : a.subtype.toLowerCase();
     out.push({
       check: 'unapplied',
       severity: 'leak',
@@ -2297,7 +2329,7 @@ function checkUnapplied(p, out) {
       fix: field
         ? "Delete the form field and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file."
         : "Delete the annotation and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file.",
-      recovered: textOf(list),
+      recovered: textOf(list, p.runs),
     });
   }
 }
@@ -2435,7 +2467,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
     const gr = groups.get(cat);
-    const text = glyphList ? textOf(glyphList) : clean(logicalOrder(run.words ?? run.str));
+    const text = glyphList ? textOf(glyphList, p.runs) : clean(logicalOrder(run.words ?? run.str));
     if (!text) return;
     gr.lines.push(text);
     const box = glyphList ? glyphList.reduce((b, g) => union(b, g.box), null) : run.box;
@@ -2509,7 +2541,32 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       add('blank', run);
       continue;
     }
+    // Text set as a clip (7 Tr) shows only where something is painted
+    // through it: a fill over the first word leaves the rest of the line
+    // invisible.
+    if (run.paintBoxes && !run.paintBoxes.includes(null)) {
+      const bare = (gi) => {
+        const [x, y] = center(p.glyphs[gi].box);
+        return !p.glyphs[gi].space && !underGlyphs.has(gi) && !run.paintBoxes.some((b) => contains(b, x, y));
+      };
+      const hid = new Set(run.glyphs.filter(bare));
+      if (hid.size) {
+        // The unpainted letters, with the spaces between neighbouring ones.
+        const list = [];
+        let last = false;
+        run.glyphs.forEach((gi, k) => {
+          if (hid.has(gi)) list.push(p.glyphs[gi]), (last = true);
+          else if (!p.glyphs[gi].space) last = false;
+          else if (last && hid.has(run.glyphs.slice(k + 1).find((j) => !p.glyphs[j].space))) list.push(p.glyphs[gi]);
+        });
+        add('invisible', run, list);
+        if (hid.size === visibleGlyphs.length) continue;
+      }
+    }
     const fills = mode === 0 || mode === 2 || mode === 4 || mode === 6;
+    // Type3 glyphs that paint themselves in a colour that shows on white
+    // paper: the text colour does not reach them.
+    if (fills && run.alpha > 0 && visibleGlyphs.every((g) => g.ownLum <= LIGHT)) continue;
     // Drawn over a fill, shape or image painted before it. Not one in a
     // layer that is switched off (it is not shown), and not an image that is
     // near white where this text sits (whiteUnderText), and not a stencil
@@ -2729,19 +2786,26 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
 
 // ---------------------------------------------------------------- check: box widths
 
+// A box with x and y swapped, for text drawn up or down the page.
+const swapAxes = ([x0, y0, x1, y1]) => [y0, x0, y1, x1];
+
 // A dark rectangle that is part of a drawing, not a box laid over words:
 // the stem of a letter drawn as outlines (narrow, or beside curved letters
 // in the same ink), or a key cap or logo tile with a symbol drawn on it.
-function partOfDrawing(p, r) {
-  const [x0, y0, x1, y1] = r.box;
+// sideways: the box sits in a line of text drawn up or down the page, so
+// the tests run with x and y swapped.
+function partOfDrawing(p, r, sideways = false) {
+  const turn = sideways ? swapAxes : (b) => b;
+  const [x0, y0, x1, y1] = turn(r.box);
   const w = x1 - x0, h = y1 - y0;
   if (w < 0.35 * h) return true;
   const gap = 0.6 * h;
   const letter = (s) => {
     if (s.annot || s.pattern || !(s.lum < DARK) || colourDiff(s.rgb, r.rgb) > 0.06) return false;
-    const sh = s.box[3] - s.box[1];
-    const ov = Math.min(s.box[3], y1) - Math.max(s.box[1], y0);
-    return ov > 0.5 * Math.min(sh, h) && sh >= 0.5 * h && sh <= 2 * h && s.box[0] < x1 + gap && s.box[2] > x0 - gap;
+    const sb = turn(s.box);
+    const sh = sb[3] - sb[1];
+    const ov = Math.min(sb[3], y1) - Math.max(sb[1], y0);
+    return ov > 0.5 * Math.min(sh, h) && sh >= 0.5 * h && sh <= 2 * h && sb[0] < x1 + gap && sb[2] > x0 - gap;
   };
   if (p.shapes.some(letter)) return true;
   // The stem of an exclamation mark or an i: a dot in the same colour (a
@@ -2749,7 +2813,7 @@ function partOfDrawing(p, r) {
   // it, centred on it.
   const dot = (s) => {
     if (s === r || s.annot || s.pattern || !(s.lum < DARK) || colourDiff(s.rgb, r.rgb) > 0.06) return false;
-    const [sx0, sy0, sx1, sy1] = s.box;
+    const [sx0, sy0, sx1, sy1] = turn(s.box);
     const below = y0 - sy1, above = sy0 - y1;
     return sy1 - sy0 < 0.6 * h && sx1 - sx0 < 1.5 * w && sy1 - sy0 >= 0.5 * (sx1 - sx0) && Math.abs((sx0 + sx1) / 2 - (x0 + x1) / 2) < 0.25 * w &&
       ((below >= 0 && below < 0.5 * h) || (above >= 0 && above < 0.5 * h));
@@ -2773,6 +2837,67 @@ function lineRunsOf(textRuns, [, y0, , y1]) {
   });
 }
 
+// Whether a text run's line runs up or down the page (kept as run.side once
+// the page is slimmed and run.m dropped).
+function runsSideways(run) {
+  return run.side ?? (!!run.m && Math.abs(run.m[1]) > Math.abs(run.m[0]));
+}
+
+// Text runs split by the way their lines run: across the page (upright,
+// upside down, or vertical writing, as measured before) or up or down it
+// (text turned a quarter, as on a landscape table drawn sideways), whose
+// boxes are kept with x and y swapped.
+function splitRuns(textRuns) {
+  const across = [], side = [];
+  for (const run of textRuns) {
+    if (runsSideways(run)) side.push({ ...run, box: swapAxes(run.box) });
+    else across.push(run);
+  }
+  return { across, side };
+}
+
+// The line of text a box sits in: its runs, and whether it runs up or down
+// the page. A box on a sideways line is not matched with an upright line
+// it happens to share a stretch of height with.
+function barLine(split, box) {
+  const runs = lineRunsOf(split.across, box);
+  if (runs.length) return { runs, sideways: false };
+  const side = lineRunsOf(split.side, swapAxes(box));
+  return { runs: side, sideways: side.length > 0 };
+}
+
+// The bar a thick stroke paints, or null: a straight line level or upright
+// on the page (20 w ... m ... l S), or a rectangle stroked with a line wide
+// enough to leave no hole inside it. Its bands (see strokeBands in
+// audit-ops.js), the discs of round caps and joins counted by their boxes,
+// must cover their union but for slivers at its edges (the corners a bevel
+// join leaves out, the round of a cap). Curves, slanted lines, frames with
+// a hole, open shapes such as an L, and blocks of thin lines are no bar.
+function strokeBar(s) {
+  if (s.curved || s.stacked || !s.bands?.length || s.bands.length > 12) return null;
+  // A slanted band has a quad of 4 corners, a disc one of 12.
+  if (s.bands.some((b) => b.quad && b.quad.length !== 24) || s.bands.every((b) => b.quad)) return null;
+  const boxes = s.bands.map((b) => b.box);
+  const u = boxes.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
+  if (!(area(u) > 0)) return null;
+  // The union cut at every band edge: a cell no band covers is a gap, and
+  // one away from the union's edges a hole.
+  const cuts = (i, j) => [...new Set(boxes.flatMap((b) => [b[i], b[j]]))].sort((a, b) => a - b);
+  const xs = cuts(0, 2), ys = cuts(1, 3);
+  let gaps = 0;
+  for (let i = 0; i + 1 < xs.length; i++) {
+    for (let j = 0; j + 1 < ys.length; j++) {
+      const cell = (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]);
+      if (!(cell > 1e-6)) continue;
+      const cx = (xs[i] + xs[i + 1]) / 2, cy = (ys[j] + ys[j + 1]) / 2;
+      if (boxes.some((b) => contains(b, cx, cy))) continue;
+      if (i > 0 && i + 2 < xs.length && j > 0 && j + 2 < ys.length) return null;
+      gaps += cell;
+    }
+  }
+  return gaps <= 0.05 * area(u) ? u : null;
+}
+
 function checkWidths(p, out, pageMedianOf) {
   let pageMedian = null;
   const dark = p.rects.filter((r) => r.opaque && !r.ocHidden && !r.annot && !r.shaped && r.lum < DARK);
@@ -2781,27 +2906,76 @@ function checkWidths(p, out, pageMedianOf) {
   for (const r of dark) {
     if (!boxes.some((b) => b.box.every((v, i) => Math.abs(v - r.box[i]) < 0.5))) boxes.push(r);
   }
+  let textRuns = null;
+  let split = null;
+  const lineText = () => (textRuns ??= p.runs.filter((run) => !(run.ocHidden || run.annot || run.size < 2 || !clean(run.str))));
+  // Bars drawn as thick dark strokes, unless a filled box already stands
+  // for them (a box filled and outlined in one, re B), or they overlap
+  // each other that much. A stroke bar on no line of text is passed over
+  // below, so on a page with no text there is nothing to look for.
+  if (p.strokes?.length && lineText().length) {
+    // The boxes so far in a grid of BAND-sized cells: only those that
+    // overlap a bar can cover half of it or be half covered by it.
+    const cells = new Map();
+    const wide = []; // boxes over many cells, or with an odd box
+    const span = (b) => {
+      const ys = bandsOf(b), xs = bandsOf(b && [0, b[0], 0, b[2]]);
+      return ys && xs ? [xs[0], ys[0], xs[1], ys[1]] : null;
+    };
+    const add = (b) => {
+      const r = span(b.box);
+      if (!r || r[2] - r[0] > 8 || r[3] - r[1] > 8) return void wide.push(b);
+      for (let i = r[0]; i <= r[2]; i++) {
+        for (let k = r[1]; k <= r[3]; k++) {
+          const key = `${i},${k}`;
+          if (!cells.has(key)) cells.set(key, []);
+          cells.get(key).push(b);
+        }
+      }
+    };
+    boxes.forEach(add);
+    const covered = (box) => {
+      const hit = (b) => overlaps(b.box, box) && (coverage(b.box, box) > 0.5 || coverage(box, b.box) > 0.5);
+      const r = span(box);
+      if (!r || r[2] - r[0] > 64 || r[3] - r[1] > 64) return boxes.some(hit);
+      if (wide.some(hit)) return true;
+      for (let i = r[0]; i <= r[2]; i++) for (let k = r[1]; k <= r[3]; k++) if (cells.get(`${i},${k}`)?.some(hit)) return true;
+      return false;
+    };
+    for (const s of p.strokes) {
+      if (!s.opaque || s.ocHidden || s.annot || !(s.lum < DARK)) continue;
+      const box = strokeBar(s);
+      if (!box || covered(box)) continue;
+      const bar = { ...s, box, stroke: true };
+      boxes.push(bar);
+      add(bar);
+    }
+  }
   let reported = 0;
   let empty = 0;
   // Computed once per page, not once per box.
   const inkGlyphs = boxes.length ? p.glyphs.filter((g) => !g.space && !p.runs[g.run].ocHidden) : [];
-  let textRuns = null;
   for (const r of boxes) {
     const [x0, y0, x1, y1] = r.box;
     const h = y1 - y0;
     const w = x1 - x0;
     // Proper redaction: nothing readable underneath.
     const under = inkGlyphs.some((g) => overlaps(g.box, r.box) && coverage(g.box, r.box) > 0.5);
-    if (under || partOfDrawing(p, r)) continue;
-    empty++;
+    if (under) continue;
     // Text on the same line, of a similar height.
-    textRuns ??= p.runs.filter((run) => !(run.ocHidden || run.annot || run.size < 2 || !clean(run.str)));
-    const lineRuns = lineRunsOf(textRuns, r.box);
+    split ??= splitRuns(lineText());
+    const { runs: lineRuns, sideways } = barLine(split, r.box);
+    // A thick line in no line of text is a rule, not a bar.
+    if (r.stroke && !lineRuns.length) continue;
+    if (partOfDrawing(p, r, sideways)) continue;
+    empty++;
+    const len = sideways ? h : w;
+    const along = sideways ? (g) => Math.abs(g.box[3] - g.box[1]) : (g) => g.adv;
     if (!lineRuns.length) continue;
-    const widths = lineRuns.flatMap((run) => run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space).map((g) => g.adv));
+    const widths = lineRuns.flatMap((run) => run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space).map(along));
     const m = widths.length >= 3 ? median(widths) : (pageMedian ??= pageMedianOf());
-    if (!(m > 0) || w < m * 0.5) continue;
-    const chars = Math.max(1, Math.round(w / m));
+    if (!(m > 0) || len < m * 0.5) continue;
+    const chars = Math.max(1, Math.round(len / m));
     reported++;
     out.push({
       check: 'widths',
@@ -2809,7 +2983,7 @@ function checkWidths(p, out, pageMedianOf) {
       page: p.n,
       rect: round2(r.box),
       title: `Box on page ${p.n} fits about ${plural(chars, 'character')}`,
-      detail: `The box is ${Math.round(w)} pt wide. In the text around it, that is room for about ${plural(chars, 'character')}, spaces included. Someone who knows the context can use the length to narrow down what was removed.`,
+      detail: `The box is ${Math.round(len)} pt ${sideways ? 'long' : 'wide'}. In the text around it, that is room for about ${plural(chars, 'character')}, spaces included. Someone who knows the context can use the length to narrow down what was removed.`,
       fix: 'If the length itself gives something away, make the boxes a fixed width or cover the whole line.',
       chars,
     });
@@ -5733,12 +5907,17 @@ function coverSequences(p) {
   const out = { seqs: new Set(), mcids: new Set() };
   if (!p.marked?.length) return out;
   const textRuns = p.runs.filter((run) => !(run.ocHidden || run.annot || run.size < 2 || !run.box || !clean(run.str)));
+  let split = null;
   const covers = [];
   const others = [];
   for (const r of p.rects) {
     if (r.annot || r.ocHidden) continue;
     if (!(r.opaque && !r.shaped && r.lum < DARK)) others.push(r.idx);
-    else if (coverage(p.view, r.box) < 0.9 && lineRunsOf(textRuns, r.box).length && !partOfDrawing(p, r)) covers.push(r.idx);
+    else if (coverage(p.view, r.box) < 0.9) {
+      split ??= splitRuns(textRuns);
+      const line = barLine(split, r.box);
+      if (line.runs.length && !partOfDrawing(p, r, line.sideways)) covers.push(r.idx);
+    }
   }
   if (!covers.length) return out;
   for (const x of [...p.shapes, ...p.images]) if (!x.annot && !x.ocHidden) others.push(x.idx);
@@ -8034,6 +8213,46 @@ function checkCutOff(raw, out) {
   });
 }
 
+// pdf.js takes the page count from /Count at the top of the page tree and
+// opens only that many pages, while other readers, Chrome's among them,
+// walk the tree when /Count is 0. A damaged file whose /Count is too low
+// shows pages blackbar never read. The pages the tree of the catalog the
+// file opens with holds, read straight from the bytes, are counted, and a
+// tree that holds more than pdf.js opened is named. A page object no tree
+// lists (left over from an earlier save) is not counted.
+async function checkPageCount(raw, numPages, out) {
+  const objs = await raw.objs();
+  const max = MAX_PAGES + 1;
+  const top = entry(objs, rootCatalog(raw.src(), objs), 'Pages', max);
+  if (!(top instanceof Map)) return;
+  const seen = new Set();
+  let held = 0;
+  const walk = (node, depth) => {
+    const kids = entry(objs, node, 'Kids', max);
+    if (!Array.isArray(kids) || depth > 64) return;
+    for (const k of kids) {
+      if (held > max || k?.ref == null || seen.has(k.ref)) continue;
+      seen.add(k.ref);
+      const d = deref(objs, k, 0, max);
+      if (!(d instanceof Map)) continue;
+      const type = nameOf(entry(objs, d, 'Type'));
+      if (type === 'Pages' || (type !== 'Page' && d.has('Kids'))) walk(d, depth + 1);
+      else held++;
+    }
+  };
+  walk(top, 0);
+  if (held <= numPages) return;
+  out.push({
+    check: 'under-box',
+    severity: 'warn',
+    page: null,
+    rect: null,
+    title: 'Pages left out of the page count',
+    detail: `This file's page list holds ${plural(held, 'page')}, but it says it has ${numPages}. pdf.js, which blackbar and many browsers use to read PDFs, opens only ${numPages ? `the first ${plural(numPages, 'page')}` : 'none of them'}, so the rest were not checked, in this or any other check. Other PDF readers may show them.`,
+    fix: DAMAGE_FIX,
+  });
+}
+
 // ---------------------------------------------------------------- main
 
 // The file's text and its objects read straight from `bytes`, shared by the
@@ -8228,6 +8447,7 @@ export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
     await checkThumbnails(pdfjs, pages, rawFile, by.revisions).catch(() => null);
     await checkUnreadableContent(pages, rawFile, by['under-box']).catch(() => null);
     await checkDeepForms(pages, rawFile, by['under-box']).catch(() => null);
+    await checkPageCount(rawFile, doc.numPages, by['under-box']).catch(() => null);
     checkCutOff(rawFile, by.revisions);
     tick();
 

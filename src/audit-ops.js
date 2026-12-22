@@ -373,6 +373,17 @@ export const MAX_PAGE_BANDS = 50000;
 export const MAX_ANNOT_BANDS = 5000;
 export const MAX_DOC_BANDS = 400000;
 
+// True when DrawOPS path data has a curve in it (or data it can't walk).
+function hasCurve(data) {
+  for (let i = 0; i < data.length; ) {
+    const op = data[i++];
+    if (op === 0 || op === 1) i += 2;
+    else if (op === 4) continue;
+    else return true;
+  }
+  return false;
+}
+
 function strokeBands(data, ctm, { width, cap, join, closeLast, minBand = 0, maxBands = 50000, miterLimit = 10 }) {
   const out = [];
   if (!data || !(width > 0)) return out;
@@ -643,6 +654,31 @@ function blankProcs(procs, opName) {
   return out;
 }
 
+// The Type3 glyph procedures (by name) that start with d0 and set their own
+// fill colour before they paint: their letters show in that colour, not in
+// the text colour (a d1 procedure's colour operators are ignored). Each
+// maps to the luminance of the darkest colour it paints in. null when none.
+function ownColourProcs(procs, opName) {
+  if (!procs || typeof procs !== 'object') return null;
+  let out = null;
+  for (const [key, list] of procs instanceof Map ? procs.entries() : Object.entries(procs)) {
+    const fns = list?.fnArray;
+    if (!fns?.length || opName[fns[0]] !== 'setCharWidth') continue;
+    let rgb = null, lum = Infinity;
+    for (let k = 1; k < fns.length; k++) {
+      const op = opName[fns[k]];
+      if (/^setFill(RGB|Gray|CMYK)?Color(N)?$/.test(op)) rgb = parseColor(list.argsArray?.[k]);
+      else if (op === 'constructPath' ? opName[list.argsArray?.[k]?.[0]] !== 'endPath' : PAINTS.test(op ?? '')) {
+        // Something painted in the text colour, or in a pattern: not proven.
+        if (!rgb) { lum = Infinity; break; }
+        lum = Math.min(lum, luminance(rgb));
+      }
+    }
+    if (lum !== Infinity) (out ||= new Map()).set(key, lum);
+  }
+  return out;
+}
+
 function fontInfo(page, id, cache, opName) {
   if (cache.has(id)) return cache.get(id);
   let info = { fm: 0.001, ascent: 0.8, descent: -0.2, vertical: false };
@@ -659,6 +695,7 @@ function fontInfo(page, id, cache, opName) {
         // negative d) hangs them below the baseline.
         flipped: Array.isArray(f?.fontMatrix) && f.fontMatrix[3] < 0,
         blank: f?.isType3Font ? blankProcs(f.charProcOperatorList, opName) : null,
+        ownColour: f?.isType3Font ? ownColourProcs(f.charProcOperatorList, opName) : null,
       };
     }
   } catch {
@@ -680,7 +717,8 @@ function fontInfo(page, id, cache, opName) {
  *           clip: bounding box of the active clipping path, or null;
  *           annotRect: in an annotation's appearance, the /Rect it is clipped to;
  *           clipPaint: set as a clip (7 Tr) and painted through, { lum, alpha, rgb }:
- *           mode is then 4 and rgb, alpha or fillPattern what was painted)
+ *           mode is then 4 and rgb, alpha or fillPattern what was painted;
+ *           ownFill: set as fill and clip (4 Tr) and painted through all over)
  *   rect:  { box, idx, rgb, lum, opaque, alpha, masked, blend, ocHidden, annot, shaped, shapeBox, path, clip }
  *          (alpha: fill opacity, 0 for patterns / soft masks;
  *           shaped: filled through a non-rectangular clip that it spans;
@@ -712,13 +750,14 @@ function fontInfo(page, id, cache, opName) {
  *   marked: { n, mcid, from, to } per marked-content sequence (BMC or BDC)
  *          of the page's own content, in order: mcid from a BDC dict, or
  *          null; from / to: the operator indexes of its BMC/BDC and EMC.
- *   stroke: { box, bands, idx, rgb, lum, opaque, alpha, blend, ocHidden, annot }
+ *   stroke: { box, bands, idx, rgb, lum, opaque, alpha, blend, ocHidden, annot, curved }
  *          (a stroked path with a solid, undashed colour: bands are the
  *           axis-aligned boxes its straight segments paint, each
  *           { box, thick, horizontal }, or { box, thick, quad, clip } for a
  *           slanted one, at least MIN_BAND thick; box is
  *           their union. opaque: stroke opacity 1, no soft mask, no shaped
- *           clip. See strokeBands. stacked: a block of thin lines laid
+ *           clip. See strokeBands. curved: its path has a curve in
+ *           it (or data that cannot be walked). stacked: a block of thin lines laid
  *           edge to edge, with one band { box, thick, horizontal, parts,
  *           cells } whose parts are its lines' boxes; idx is its first
  *           line's. See stackThin.)
@@ -818,14 +857,34 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   // and clip): in a solid colour (rgb), or as for a pattern fill, by the
   // darkest colour of a gradient (lum, null when it can't be read, as for
   // an image). An opaque paint replaces what showed before;
-  // a see-through one keeps the darker of the two. Returns true when the
-  // paint went through text, so it is not kept as a box or a backdrop.
-  const paintLetters = (box, lum, alpha, rgb = null) => {
+  // a see-through one keeps the darker of the two. Text that fills itself
+  // and clips (4 Tr) starts out in its own fill colour, and only a paint
+  // over all of the line changes it (one over part of it changes only
+  // those letters, which is not kept). Returns true when the paint went
+  // through text, so it is not kept as a box or a backdrop. parts, when
+  // given, are the boxes the paint really lands in inside box (the bands of
+  // a stroke, which paints only along its path): letters outside all of
+  // them are not painted.
+  const paintLetters = (box, lum, alpha, rgb = null, parts = null) => {
     if (!g.textClip || inMask) return false;
+    const meets = (b, rb) => b[0] < rb[2] && rb[0] < b[2] && b[1] < rb[3] && rb[1] < b[3];
+    const holds = (b, rb) => b[0] <= rb[0] + 0.5 && b[1] <= rb[1] + 0.5 && b[2] >= rb[2] - 0.5 && b[3] >= rb[3] - 0.5;
     for (const r of g.textClip) {
-      // Letters that fill or outline themselves (modes 4 to 6) show already.
-      if (!(r.mode % 8 === 7 || r.clipPaint)) continue;
-      if (!r.box || (box && !(box[0] < r.box[2] && r.box[0] < box[2] && box[1] < r.box[3] && r.box[1] < box[3]))) continue;
+      // Letters that outline themselves (modes 5 and 6) show already.
+      const own = r.ownFill || (r.mode % 8 === 4 && !r.clipPaint);
+      if (!(r.mode % 8 === 7 || own || r.clipPaint)) continue;
+      if (!r.box || (box && !meets(box, r.box))) continue;
+      const hit = box && parts ? parts.filter((b) => meets(b, r.box)) : null;
+      if (hit && !hit.length) continue;
+      if (own && box && !(hit ? hit.some((b) => holds(b, r.box)) : holds(box, r.box))) continue;
+      if (own && !r.ownFill) {
+        r.ownFill = true;
+        r.clipPaint = r.fillPattern ? { lum: r.fillPattern.lum, alpha: r.fillPattern.alpha, rgb: null } : { lum: r.lum, alpha: r.alpha, rgb: r.rgb };
+      }
+      // Where it painted: letters outside every paint stay invisible. null
+      // for a paint with no known box (it is taken to cover them all).
+      // Letters that fill themselves show wherever nothing is painted.
+      if (!r.ownFill) (r.paintBoxes ||= []).push(...(hit ? hit.map((b) => [...b]) : [box ? [...box] : null]));
       const was = r.clipPaint;
       const replace = !was || (alpha >= 0.99 && lum != null) || (alpha > 0 && (was.lum ?? 0) > (lum ?? 0));
       if (replace) r.clipPaint = { lum, alpha, rgb };
@@ -953,6 +1012,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       const glyph = { ch, box, idx, run: runIndex, space, adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) };
       // A Type3 glyph whose procedure paints nothing.
       if (fi.blank?.has(gl.operatorListId)) glyph.blank = true;
+      // A Type3 glyph that paints in its own colour: the luminance of it.
+      if (fi.ownColour?.has(gl.operatorListId)) glyph.ownLum = fi.ownColour.get(gl.operatorListId);
       // gap: a word break before this glyph that no space glyph shows.
       if (!fi.vertical && kern > 0.15 && !space && !lastSpace && GAP_SCRIPT.test(lastCh) && GAP_SCRIPT.test(ch)) {
         glyph.gap = true;
@@ -1298,7 +1359,24 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
           if (STROKE_OPS.has(paintOp)) {
             const w = (g.lineWidth || 1) * Math.hypot(g.ctm[0], g.ctm[1]);
             const sb = pb && [pb[0] - w, pb[1] - w, pb[2] + w, pb[3] + w];
-            paintLetters(sb, g.strokePattern ? g.strokePatternDark : g.strokeOk ? luminance(g.strokeRgb) : 1, g.smask || !(g.strokeOk || g.strokePattern) ? 0 : g.strokeAlpha, g.strokeOk && !g.strokePattern ? g.strokeRgb : null);
+            // A stroke paints only along its path: the bands of its straight
+            // segments (a slanted one by its bounding box). A path with
+            // curves, or more segments than are worth it, counts as its box.
+            const sd = Array.isArray(args[1]) ? args[1][0] : args[1];
+            const curved = !sd || hasCurve(sd);
+            let parts = null;
+            if (sb && !curved) {
+              const bands = strokeBands(sd, g.ctm, {
+                width: g.lineWidth || 1,
+                cap: 2, // the most a cap can paint
+                join: 0,
+                closeLast: paintOp.startsWith('close'),
+                maxBands: 200,
+                miterLimit: g.miterLimit,
+              });
+              if (bands.length && !bands.cut) parts = bands.map((b) => b.box);
+            }
+            paintLetters(sb, g.strokePattern ? g.strokePatternDark : g.strokeOk ? luminance(g.strokeRgb) : 1, g.smask || !(g.strokeOk || g.strokePattern) ? 0 : g.strokeAlpha, g.strokeOk && !g.strokePattern ? g.strokeRgb : null, parts);
           }
           break;
         }
@@ -1349,6 +1427,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
               blend: g.blend,
               ocHidden: ocHidden(),
               annot,
+              // A path with a curve in it: not a bar, however thick (Box widths).
+              curved: !sd || hasCurve(sd),
             });
           }
           // A thin stroke of the page's own content in a dark, solid,

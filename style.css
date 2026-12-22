@@ -438,7 +438,7 @@ body.show-recovered .recovered-reveal { display: none; }
 /* The finding whose outline is highlighted on the page. */
 .finding.is-current { margin: 0 -8px; padding-left: 6px; padding-right: 8px; border-left: 2px solid var(--ink-3); background: var(--paper); }
 .finding.is-current[data-severity="leak"] { border-left-color: var(--leak); }
-.finding.is-current[data-severity="warn"] { border-left-color: var(--warn); }
+.finding.is-current[data-severity="warn"] { border-left-color: var(--warn); border-left-style: dashed; }
 
 /* ---------- Viewer ---------- */
 
@@ -497,7 +497,8 @@ body.show-recovered .recovered-reveal { display: none; }
   min-width: 4px;
   min-height: 4px;
 }
-.mark[data-severity="warn"] { outline-color: var(--warn); background: var(--warn-wash); }
+/* Warnings are dashed, so they differ from leaks without relying on colour. */
+.mark[data-severity="warn"] { outline-color: var(--warn); outline-style: dashed; background: var(--warn-wash); }
 .mark:focus-visible { outline-width: 3px; outline-offset: 2px; }
 .mark.is-current { outline-width: 3px; outline-offset: 2px; background: rgba(217, 45, 32, 0.28); }
 .mark[data-severity="warn"].is-current { background: rgba(181, 71, 8, 0.22); }
@@ -596,4 +597,14 @@ body.is-dragging .drop-veil { display: flex; }
 @media (prefers-reduced-motion: reduce) {
   .btn, .chip { transition: none; }
   .btn:active, .chip:active { transform: none; }
+}
+
+/* Forced colors paint every background as Canvas, which would hide the
+   switch's knob and its filled track: draw them in system colours. */
+@media (forced-colors: active) {
+  .toggle-track { forced-color-adjust: none; background: Canvas; border-color: CanvasText; }
+  .toggle-track::after { forced-color-adjust: none; background: CanvasText; }
+  .toggle input:checked + .toggle-track { background: Highlight; border-color: Highlight; }
+  .toggle input:checked + .toggle-track::after { background: HighlightText; }
+  .toggle input:focus-visible + .toggle-track { outline-color: CanvasText; }
 }

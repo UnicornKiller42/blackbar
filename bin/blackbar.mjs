@@ -81,6 +81,16 @@ const clean = (s) => showBidi(s).replace(CONTROL, (c) => {
   return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u${n.toString(16).padStart(4, '0')}`;
 });
 
+// Node's errors from reading a file, as plain sentences. Node reads at most
+// 2 GB into memory at once.
+const READ_ERRORS = {
+  ENOENT: 'No such file.',
+  EISDIR: 'Is a directory.',
+  EACCES: "Permission denied, so blackbar can't read this file.",
+  EPERM: "Permission denied, so blackbar can't read this file.",
+  ERR_FS_FILE_TOO_LARGE: 'This file is over 2 GB, too large for blackbar to check.',
+};
+
 const LEVELS = { none: Infinity, warn: 1, leak: 2 };
 const RANK = { warn: 1, leak: 2 };
 const FORMATS = ['text', 'json', 'sarif'];
@@ -358,7 +368,7 @@ async function main() {
       report = await audit(bytes, { pdfjs });
     } catch (err) {
       unreadable = true;
-      const message = err?.code === 'ENOENT' ? 'No such file.' : err?.code === 'EISDIR' ? 'Is a directory.' : err?.message || String(err);
+      const message = Object.hasOwn(READ_ERRORS, err?.code ?? '') ? READ_ERRORS[err.code] : err?.message || String(err);
       if (json) process.stdout.write(JSON.stringify({ file, error: message }) + '\n');
       else process.stderr.write(`${errorTag}  ${clean(file)}: ${clean(message)}\n`);
       if (annotate) process.stdout.write(annotation('error', file, 'blackbar could not read this file', message));

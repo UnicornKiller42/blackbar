@@ -65,7 +65,7 @@ const isScanLeak = (f) => /black bar in a scanned page/i.test(f.title || '');
 const isScanNoise = (f) => /^Scanned page: nothing readable/i.test(f.title || '');
 // Findings that say part of the file was never read, so a clean result
 // covers only the rest of it.
-const isUnread = (f) => /^File is cut off or damaged at the end$|^Page \d+ is damaged and could only be read in part$|^Page \d+ nests content too deep to read in full$|^Page \d+ has too many drawing instructions to read$/.test(f.title || '');
+const isUnread = (f) => /^File is cut off or damaged at the end$|^Page \d+ is damaged and could only be read in part$|^Page \d+ nests content too deep to read in full$|^Page \d+ has too many drawing instructions to read$|^Pages left out of the page count$/.test(f.title || '');
 
 // The one-line verdict. The strongest positive is "No leaks found by these checks".
 export function verdictFor(report) {
@@ -109,6 +109,33 @@ export function recoveredLabel(f) {
   if (f?.check === 'revisions') return /^Unused page content/.test(f.title || '') ? 'Text found in the unused content:' : 'Text found in the earlier version:';
   if (f?.check === 'hidden' && /\bform field\b/i.test(f.title || '')) return 'Text found in the form field:';
   return 'Text found in the file:';
+}
+
+/**
+ * Says when page progress is due to be read out: on the first page, then at
+ * most once every `every` ms. A polite live region reads every change, so a
+ * message per page would queue hundreds of page numbers on a long file.
+ */
+export function progressAnnouncer(now = () => performance.now(), every = 5000) {
+  let last = -Infinity;
+  return () => {
+    const t = now();
+    if (t - last < every) return false;
+    last = t;
+    return true;
+  };
+}
+
+/**
+ * The status text for audit progress. The engine counts one step per page
+ * and a last one for the checks of the whole file (earlier versions,
+ * metadata, attachments), so `total` is one more than the page count.
+ * `prefix` names the file of a batch ("File 2 of 3").
+ */
+export function progressText(done, total, prefix = '') {
+  const pages = total - 1;
+  const text = done < pages ? `checking page ${done} of ${pages}…` : 'checking the rest of the file…';
+  return prefix ? `${prefix}: ${text}` : text[0].toUpperCase() + text.slice(1);
 }
 
 export function statusLine(report, ms) {
@@ -414,6 +441,7 @@ function init() {
     viewerEl: $('viewer'),
     pages: $('pages'),
     status: $('status'),
+    statusLive: $('status-live'),
   };
 
   const viewer = new Viewer(el.pages, el.viewerEl, { onMarkClick: focusFinding });
@@ -435,10 +463,13 @@ function init() {
   }
 
   // ---- status -------------------------------------------------------------
-  function setStatus(text, tone = '') {
+  // The bar shows every message; screen readers hear the live region, which
+  // gets every message but the page progress held back by progressAnnouncer.
+  function setStatus(text, tone = '', { announce = true } = {}) {
     el.status.textContent = text;
     if (tone) el.status.dataset.tone = tone;
     else delete el.status.dataset.tone;
+    if (announce && el.statusLive) el.statusLive.textContent = text;
   }
 
   // ---- opening files ------------------------------------------------------
@@ -642,9 +673,10 @@ function init() {
     endBatch();
     showBusy(name, 'Reading file…');
     let res;
+    const due = progressAnnouncer();
     try {
       res = await auditBytes(bytes, (done, total) => {
-        if (mine === run && total) setStatus(`Checking page ${Math.min(done, total)} of ${total}…`);
+        if (mine === run && total) setStatus(progressText(done, total), '', { announce: done === total - 1 || due() });
       });
     } catch (err) {
       if (mine === run) showError(name, err.message);
@@ -711,8 +743,9 @@ function init() {
       }
       if (mine !== run) return;
       try {
+        const due = progressAnnouncer();
         const res = await auditBytes(bytes, (done, total) => {
-          if (mine === run && total) setStatus(`${prefix}: checking page ${Math.min(done, total)} of ${total}…`);
+          if (mine === run && total) setStatus(progressText(done, total, prefix), '', { announce: done === total - 1 || due() });
         });
         Object.assign(entry, { state: 'done', ...res });
       } catch (err) {
