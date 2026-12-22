@@ -209,12 +209,34 @@ export class Viewer {
         if (!this.doc) return;
         const w = this.scrollEl.clientWidth;
         if (Math.abs(w - this.lastWidth) < 24) return;
-        const keep = this.firstVisiblePage();
-        this.layout();
-        if (keep) this.slots[keep - 1]?.el.scrollIntoView({ block: 'start' });
+        this.relayout().catch(() => {});
       }, 150);
     });
     this.resizeObserver.observe(this.scrollEl);
+  }
+
+  /**
+   * Lay the pages out again at the new width, keeping the reader's place.
+   * This removes every outline, so one that had keyboard focus would drop
+   * it to the top of the page: focus that finding's outline again instead.
+   */
+  async relayout() {
+    const keep = this.firstVisiblePage();
+    const active = document.activeElement;
+    const focused = active && this.pagesEl.contains(active) && active.classList.contains('mark') ? Number(active.dataset.index) : -1;
+    this.layout();
+    const slot = focused >= 0 ? this.slots[this.findings[focused]?.page - 1] : null;
+    if (!slot) {
+      if (keep) this.slots[keep - 1]?.el.scrollIntoView({ block: 'start' });
+      return;
+    }
+    await this.preparePage(slot);
+    // Not if the pages were laid out again since, or focus went elsewhere.
+    if (this.slots[slot.n - 1] !== slot || (document.activeElement && document.activeElement !== document.body)) return;
+    const mark = slot.el.querySelector(`.mark[data-index="${focused}"]`);
+    if (!mark) return;
+    mark.focus({ preventScroll: true });
+    mark.scrollIntoView({ block: 'center', inline: 'nearest' });
   }
 
   firstVisiblePage() {

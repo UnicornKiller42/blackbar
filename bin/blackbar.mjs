@@ -365,7 +365,7 @@ async function main() {
       if (sarif) {
         notifications.push({
           level: 'error',
-          message: { text: `${file}: ${message}` },
+          message: { text: showBidi(`${file}: ${message}`) },
           locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }],
         });
       }

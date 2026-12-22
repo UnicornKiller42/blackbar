@@ -139,6 +139,23 @@ export function isPdfFile(file) {
 }
 
 /**
+ * The PDFs among several files: those named or typed as PDF, and any other
+ * file whose first bytes hold the PDF header, such as a PDF saved with no
+ * extension, which a browser gives no type.
+ */
+export async function pickPdfs(files) {
+  const keep = await Promise.all(files.map(async (file) => {
+    if (isPdfFile(file)) return true;
+    try {
+      return looksLikePdf(new Uint8Array(await file.slice(0, 1024).arrayBuffer()));
+    } catch {
+      return false;
+    }
+  }));
+  return files.filter((_, i) => keep[i]);
+}
+
+/**
  * Open one picked file. The open is claimed before the file is read, so a
  * big file that finishes reading after a newer open is dropped, not shown.
  */
@@ -231,9 +248,12 @@ export function reportFileName(name) {
   return `blackbar-report-${base || 'file'}.md`;
 }
 
-/** Escape text for one Markdown line. */
+/**
+ * Escape text for one Markdown line. A ~ is escaped too: ~~text~~ is struck
+ * through; and a $: GitHub draws $...$ as math.
+ */
 function md(text) {
-  return showBidi(text).replace(/\s*[\r\n]\s*/g, ' ').replace(/[\\`*_[\]<>|#&]/g, '\\$&').trim();
+  return showBidi(text).replace(/\s*[\r\n]\s*/g, ' ').replace(/[\\`*_[\]<>|#&~$]/g, '\\$&').trim();
 }
 
 function longestRun(text, ch) {
@@ -254,9 +274,21 @@ function codeSpan(text) {
   return `${fence}${pad}${s}${pad}${fence}`;
 }
 
+/**
+ * Recovered text as shown: bidi controls by name, as showBidi does, and
+ * control characters too. A font with no ToUnicode map whose glyph names
+ * say nothing (a Type3 font with glyphs /g1, /g2 ...) gives each glyph its
+ * raw code, which draws nothing, so text recovered in such a font looked
+ * empty. Tabs and line breaks are left alone.
+ */
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+export function showRecovered(text) {
+  return showBidi(text).replace(CONTROL, (c) => `[U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+}
+
 /** A fenced code block that survives backtick fences in the text. */
 function codeBlock(text) {
-  const s = showBidi(text);
+  const s = showRecovered(text);
   const fence = '`'.repeat(Math.max(3, longestRun(s, '`') + 1));
   return [`${fence}text`, s, fence];
 }
@@ -386,6 +418,7 @@ function init() {
 
   const viewer = new Viewer(el.pages, el.viewerEl, { onMarkClick: focusFinding });
   let run = 0;          // generation counter: a newer file cancels the older UI work
+  let stopper = null;   // stops the audit of the older file
   let view = 0;         // generation counter for switching between files of a batch
   let report = null;    // report shown in the panel
   let current = null;   // { name, sha, report } of the shown file, for export
@@ -393,6 +426,13 @@ function init() {
   let selectedId = null;
   let userPicked = false;
   let quietFocus = -1;  // a finding focused from its outline: don't scroll the page again
+
+  /** A newer open: older UI work is dropped and an audit still running stops. */
+  function nextRun() {
+    stopper?.abort();
+    stopper = new AbortController();
+    return ++run;
+  }
 
   // ---- status -------------------------------------------------------------
   function setStatus(text, tone = '') {
@@ -416,16 +456,20 @@ function init() {
   }
 
   /** One PDF opens as before; two or more PDFs are checked one after another. */
-  function openFiles(files) {
+  let picks = 0;
+  async function openFiles(files) {
     if (!files.length) return;
-    const pdfs = files.filter(isPdfFile);
+    const pick = ++picks;
+    const at = run;
+    const pdfs = files.length > 1 ? await pickPdfs(files) : files;
+    if (pick !== picks || at !== run) return;   // a newer open came first
     if (pdfs.length > 1) checkMany(pdfs);
     else openFile(pdfs[0] || files[0]);
   }
 
   function openFile(file) {
     return openPicked(file, {
-      claim: () => { const mine = ++run; endBatch(); return mine; },
+      claim: () => { const mine = nextRun(); endBatch(); return mine; },
       isCurrent: (mine) => mine === run,
       busy: () => showBusy(file.name, 'Reading file…'),
       fail: () => showError(file.name, "This file couldn't be opened."),
@@ -435,7 +479,7 @@ function init() {
 
   async function openSample(path) {
     const name = path.split('/').pop();
-    const mine = ++run;
+    const mine = nextRun();
     endBatch();
     showBusy(name, 'Loading sample…');
     let bytes;
@@ -580,11 +624,12 @@ function init() {
   async function auditBytes(bytes, onProgress) {
     // An empty file gets its own message from audit().
     if (bytes.length && !looksLikePdf(bytes)) throw new Error("This file isn't a PDF.");
+    const signal = stopper?.signal;
     const sha = await sha256Hex(bytes);
     const t0 = performance.now();
     let result;
     try {
-      result = await audit(bytes, { pdfjs, onProgress });
+      result = await audit(bytes, { pdfjs, onProgress, signal });
     } catch (err) {
       throw new Error(plainError(err));
     }
@@ -593,7 +638,7 @@ function init() {
   }
 
   async function check(bytes, name) {
-    const mine = ++run;
+    const mine = nextRun();
     endBatch();
     showBusy(name, 'Reading file…');
     let res;
@@ -634,7 +679,7 @@ function init() {
   }
 
   async function checkMany(files) {
-    const mine = ++run;
+    const mine = nextRun();
     view++;
     const list = files.map((file, index) => ({ id: index, index, name: file.name, file, state: 'queued', report: null, sha: '', ms: 0, error: '' }));
     entries = list;
@@ -888,7 +933,7 @@ function init() {
       pre.id = textId;
       pre.tabIndex = -1;
       pre.setAttribute('aria-labelledby', label.id);
-      pre.textContent = showBidi(f.recovered);
+      pre.textContent = showRecovered(f.recovered);
       box.append(label, reveal, pre);
       li.append(box);
     }

@@ -1,7 +1,7 @@
 // blackbar analysis engine. Runs entirely on this device with pdf.js.
 //
 //   import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
-//   const report = await audit(bytes, { pdfjs, onProgress });
+//   const report = await audit(bytes, { pdfjs, onProgress, signal });
 //
 // See the contract in the README for the Report shape.
 
@@ -88,9 +88,107 @@ const pluralOf = (w) => (/(?:s|x|z|ch|sh)$/i.test(w) ? `${w}es` : /[^aeiou]y$/i.
 const plural = (n, word, many = pluralOf(word)) => `${n} ${n === 1 ? word : many}`;
 const colourWord = (lum) => (lum < DARK ? 'black' : lum > 0.9 ? 'white' : 'filled');
 
-// Join glyphs in reading order into text.
+// Right-to-left text (Hebrew, Arabic) is mostly drawn in visual order, the
+// letter furthest left first, so read as drawn a name comes out backwards.
+// pdf.js turns each piece of text back into reading order with the Unicode
+// bidi algorithm, taking it as right to left when at least 30% of it is
+// right-to-left letters or Arabic digits, or it is 4 characters or less;
+// this does the same, without embeddings and mirrored brackets. Text with
+// no right-to-left letter is returned as it is.
+const RTL_CHAR = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+const bidiType = (c) => {
+  if (/\p{M}/u.test(c)) return 'NSM';
+  if (/[\u0660-\u0669\u066b\u066c]/.test(c)) return 'AN';
+  if (/[0-9\u06f0-\u06f9]/.test(c)) return 'EN';
+  if (RTL_CHAR.test(c)) return 'R';
+  if (/[+-]/.test(c)) return 'ES';
+  if (/[,.\/:\u00a0]/.test(c)) return 'CS';
+  if (/[#$%\u00a2-\u00a5\u00b0\u00b1\u2030-\u2034\u20a0-\u20cf]/.test(c)) return 'ET';
+  if (/\s/.test(c)) return 'WS';
+  return /\p{L}/u.test(c) ? 'L' : 'ON';
+};
+function logicalOrder(s) {
+  if (!RTL_CHAR.test(s)) return s;
+  const chars = [...s];
+  const n = chars.length;
+  const t = chars.map(bidiType);
+  const rtl = t.filter((x) => x === 'R' || x === 'AN').length;
+  const e = rtl / n < 0.3 && n > 4 ? 0 : 1;
+  const sos = e ? 'R' : 'L';
+  // W1: a mark takes the type of what it is on.
+  for (let i = 0; i < n; i++) if (t[i] === 'NSM') t[i] = i ? t[i - 1] : sos;
+  // W4: one separator between two numbers of a kind joins them.
+  for (let i = 1; i < n - 1; i++) {
+    if (t[i] === 'ES' && t[i - 1] === 'EN' && t[i + 1] === 'EN') t[i] = 'EN';
+    else if (t[i] === 'CS' && (t[i - 1] === 'EN' || t[i - 1] === 'AN') && t[i + 1] === t[i - 1]) t[i] = t[i - 1];
+  }
+  // W5: currency and percent signs next to a number go with it.
+  for (let i = 0; i < n; i++) {
+    if (t[i] !== 'ET') continue;
+    let j = i;
+    while (j < n && t[j] === 'ET') j++;
+    if ((i > 0 && t[i - 1] === 'EN') || (j < n && t[j] === 'EN')) for (let k = i; k < j; k++) t[k] = 'EN';
+    i = j - 1;
+  }
+  // W6, W7: other separators are neutral; a number after Latin is Latin.
+  let strong = sos;
+  for (let i = 0; i < n; i++) {
+    if (t[i] === 'ES' || t[i] === 'CS' || t[i] === 'ET') t[i] = 'ON';
+    if (t[i] === 'L' || t[i] === 'R') strong = t[i];
+    else if (t[i] === 'EN' && strong === 'L') t[i] = 'L';
+  }
+  // N1, N2: spaces and punctuation between two of one direction take it
+  // (numbers count as right to left), others the paragraph's.
+  const dir = (x) => (x === 'L' ? 'L' : 'R');
+  for (let i = 0; i < n; i++) {
+    if (t[i] !== 'WS' && t[i] !== 'ON') continue;
+    let j = i;
+    while (j < n && (t[j] === 'WS' || t[j] === 'ON')) j++;
+    const before = i ? dir(t[i - 1]) : sos;
+    const after = j < n ? dir(t[j]) : sos;
+    const d = before === after ? before : sos;
+    for (let k = i; k < j; k++) t[k] = d;
+    i = j - 1;
+  }
+  // I1, I2: levels; L2: reverse every run at each level from the highest down.
+  const level = t.map((x) => (e ? (x === 'R' ? 1 : 2) : x === 'L' ? 0 : x === 'R' ? 1 : 2));
+  const swap = (a, i, j) => {
+    const x = a[i];
+    a[i] = a[j];
+    a[j] = x;
+  };
+  for (let lv = level.reduce((a, b) => Math.max(a, b), 0); lv >= 1; lv--) {
+    for (let i = 0; i < n; i++) {
+      if (level[i] < lv) continue;
+      let j = i;
+      while (j < n && level[j] >= lv) j++;
+      for (let a = i, b = j - 1; a < b; a++, b--) swap(chars, a, b), swap(level, a, b);
+      i = j;
+    }
+  }
+  return chars.join('');
+}
+
+// Join glyphs in reading order into text: line by line, right-to-left text
+// turned from the order it is drawn in into the order it is read in.
 function textOf(glyphList) {
-  return clean(glyphList.map((g, i) => (g.gap && i ? ` ${g.ch}` : g.ch)).join(''));
+  const drawn = glyphList.map((g, i) => (g.gap && i ? ` ${g.ch}` : g.ch));
+  const plain = drawn.join('');
+  if (!RTL_CHAR.test(plain)) return clean(plain);
+  // A new line starts at a glyph that shares less than half its height
+  // with the glyph before it.
+  const lines = [];
+  let line = '';
+  for (const [i, g] of glyphList.entries()) {
+    const prev = glyphList[i - 1];
+    if (prev) {
+      const shared = Math.min(prev.box[3], g.box[3]) - Math.max(prev.box[1], g.box[1]);
+      if (!(shared >= 0.5 * Math.min(prev.box[3] - prev.box[1], g.box[3] - g.box[1]))) lines.push(line), (line = '');
+    }
+    line += drawn[i];
+  }
+  lines.push(line);
+  return clean(lines.map(logicalOrder).join(''));
 }
 
 // ---------------------------------------------------------------- pdf.js setup
@@ -2242,6 +2340,12 @@ const TRADEMARK = /^(?:TM|SM|MR|MD|MC|®|™|℠|©)$/;
 
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
+// The area a clip's box shows, widened by half a point for rounding at its
+// edges, or null for a clip with no area (a rectangle 0 points high or
+// wide, or two clips that do not meet), which shows nothing at all: half a
+// point either side of a line through the text would show every letter.
+const clipShown = ([x0, y0, x1, y1]) => (x1 > x0 && y1 > y0 ? [x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5] : null);
+
 function checkHidden(p, out, underGlyphs, neighbours = []) {
   // Paginating printers (AppKit's text system, for one) draw a whole block on
   // every page it touches and clip it to the page: the lines past the edge
@@ -2331,7 +2435,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null });
     const gr = groups.get(cat);
-    const text = glyphList ? textOf(glyphList) : clean(run.words ?? run.str);
+    const text = glyphList ? textOf(glyphList) : clean(logicalOrder(run.words ?? run.str));
     if (!text) return;
     gr.lines.push(text);
     const box = glyphList ? glyphList.reduce((b, g) => union(b, g.box), null) : run.box;
@@ -2367,9 +2471,9 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       const a = (p.annotations || []).find((x) => x.id === run.annot);
       if (!a || a.subtype === 'Widget') continue;
       const [x0, y0, x1, y1] = run.clip ? intersect(run.clip, run.annotRect) : run.annotRect;
-      const clip = [x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5];
+      const clip = clipShown([x0, y0, x1, y1]);
       const inRects = (b) => !run.clipRects || run.clipRects.some((r) => overlaps(b, [r[0] - 0.5, r[1] - 0.5, r[2] + 0.5, r[3] + 0.5]));
-      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !(overlaps(p.glyphs[i].box, clip) && inRects(p.glyphs[i].box)));
+      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !(clip && overlaps(p.glyphs[i].box, clip) && inRects(p.glyphs[i].box)));
       if (!cut.some((i) => !p.glyphs[i].space)) continue;
       const own = annotText(a)?.text;
       const words = textOf(cut.map((i) => p.glyphs[i]));
@@ -2528,11 +2632,10 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     }
     // Clipped out: on the page, not under a box, fully outside the clip's box.
     if (run.clip) {
-      const [a, b, c, d] = run.clip;
-      const clip = [a - 0.5, b - 0.5, c + 0.5, d + 0.5];
+      const clip = clipShown(run.clip);
       // A clip made of several rectangles shows only what falls in one of them.
       const inRects = (b) => !run.clipRects || run.clipRects.some((r) => overlaps(b, [r[0] - 0.5, r[1] - 0.5, r[2] + 0.5, r[3] + 0.5]));
-      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !(overlaps(p.glyphs[i].box, clip) && inRects(p.glyphs[i].box)));
+      const cut = run.glyphs.filter((i) => !underGlyphs.has(i) && overlaps(p.glyphs[i].box, p.view) && !(clip && overlaps(p.glyphs[i].box, clip) && inRects(p.glyphs[i].box)));
       if (cut.some((i) => !p.glyphs[i].space) && !overflow(run)) add('clipped', run, cut.map((i) => p.glyphs[i]));
     }
     const outside = visibleGlyphs.filter((g) => !overlaps(g.box, p.view));
@@ -3492,6 +3595,38 @@ async function annotOpacity(p, rawIndex) {
       }
       if (v != null) a[prop] = Math.min(1, Math.max(0, +v));
     }
+  }
+}
+
+// A layer's /Usage /View /ViewState takes effect only through an /AS entry
+// of the default configuration (/D) for the View event with View among its
+// categories: then it sets the layer on or off whatever /ON and /OFF say,
+// and viewers such as Acrobat do so when they open the file. pdf.js applies
+// the ViewState with or without such an entry, and never lets it switch a
+// layer on, so a black box in a layer with ViewState /OFF that no /AS
+// entry names was taken for hidden. Each layer with a ViewState is set
+// here the way those viewers show it. Left to pdf.js if the raw catalog
+// can't be read.
+async function viewUsage(ocConfig, rawFile) {
+  if (!ocConfig?.[Symbol.iterator]) return;
+  const groups = [...ocConfig].filter(([, g]) => g?.usage?.view?.viewState);
+  if (!groups.length) return;
+  const objs = await rawFile.objs();
+  const props = entry(objs, rootCatalog(rawFile.src(), objs), 'OCProperties');
+  const as = entry(objs, entry(objs, props, 'D'), 'AS');
+  const applied = new Set();
+  for (const x of Array.isArray(as) ? as : []) {
+    const u = deref(objs, x);
+    if (!(u instanceof Map) || nameOf(entry(objs, u, 'Event')) !== 'View') continue;
+    const cats = entry(objs, u, 'Category');
+    if (!(Array.isArray(cats) ? cats : [cats]).some((c) => nameOf(deref(objs, c)) === 'View')) continue;
+    const list = entry(objs, u, 'OCGs');
+    for (const r of Array.isArray(list) ? list : [u.get('OCGs')]) if (r?.ref != null) applied.add(r.ref);
+  }
+  for (const [id, g] of groups) {
+    const num = /^(\d+)R/.exec(id);
+    const on = num && applied.has(+num[1]) ? g.usage.view.viewState === 'ON' : g.serializable?.visible;
+    if (typeof on === 'boolean' && on !== g.visible) ocConfig.setVisibility(id, on, false);
   }
 }
 
@@ -4757,6 +4892,23 @@ const XMP_FIELDS = {
 // address or a "by Name" credit.
 const looksPersonal = (v) => /[\\/](users|home|documents and settings)[\\/]/i.test(v) || /\S+@\S+\.\w+/.test(v) || /\bby\s+[A-Z][a-z]+/.test(v);
 
+// XMP may write a simple property as an attribute of rdf:Description
+// (pdf:Keywords="..."), as Adobe's XMP toolkit does, and pdf.js reads only
+// the elements. [key, value] for each such attribute, key lowercased.
+function xmpAttributes(raw) {
+  const out = [];
+  if (typeof raw !== 'string') return out;
+  for (const tag of raw.matchAll(/<rdf:description\b([^<>]*)>/gi)) {
+    for (const a of tag[1].matchAll(/([\w.-]+:[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+      const value = (a[2] ?? a[3]).replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos));/gi, (m, d, h, n) =>
+        n ? ENTITIES[n.toLowerCase()] : String.fromCodePoint(Math.min(parseInt(d ?? h, d ? 10 : 16), 0x10ffff)),
+      );
+      out.push([a[1].toLowerCase(), value.trim()]);
+    }
+  }
+  return out;
+}
+
 function textValue(v) {
   if (v == null) return '';
   if (Array.isArray(v)) return v.map(textValue).filter(Boolean).join(', ');
@@ -4813,11 +4965,18 @@ async function checkMetadata(doc, out, props = null) {
   const xmp = meta?.metadata;
   if (xmp && typeof xmp[Symbol.iterator] === 'function') {
     const xf = [];
-    for (const [key, value] of xmp) {
+    const entries = [...xmp];
+    const named = new Set(entries.map(([key]) => String(key).toLowerCase()));
+    let raw = null;
+    try { raw = xmp.getRaw?.(); } catch {}
+    for (const [key, value] of xmpAttributes(raw)) {
+      if (!named.has(key)) named.add(key), entries.push([key, value]);
+    }
+    for (const [key, value] of entries) {
       const label = XMP_FIELDS[String(key).toLowerCase()];
       if (!label) continue;
       const v = textValue(value);
-      if (!v) continue;
+      if (!v || PLACEHOLDER.test(v)) continue;
       const appField = /creatortool|producer/.test(String(key).toLowerCase());
       if (appField && !looksPersonal(v)) continue;
       xf.push([label, v]);
@@ -5531,7 +5690,8 @@ async function rawObjects(src, bytes) {
 }
 
 // Text a content stream shows (Tj, TJ, ' and "), with its bytes read as
-// single-byte text. The pieces of one TJ array are joined without a space.
+// single-byte text. The pieces of one TJ array are joined without a space,
+// and inline image data is skipped.
 function shownStrings(data) {
   const out = [];
   let arr = null;
@@ -5547,7 +5707,15 @@ function shownStrings(data) {
       else out.push(t);
       i = s.end - 1;
     } else if (c === '<') i++;
-    else if (c === '[') arr = [];
+    else if (c === 'I' && data[i + 1] === 'D' && /\s/.test(data[i - 1] ?? ' ') && /\s/.test(data[i + 2] ?? '')) {
+      // Inline image data runs to an EI on its own, as in markedTags: its
+      // bytes are no strings, and a "(" in them must not swallow the text.
+      const m = /\sEI(?=[\s%/[<(]|$)/g;
+      m.lastIndex = i + 2;
+      const e = m.exec(data);
+      if (!e) break;
+      i = e.index + 2;
+    } else if (c === '[') arr = [];
     else if (c === ']' && arr) {
       out.push(arr.join(''));
       arr = null;
@@ -6179,13 +6347,14 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     }
     const all = parts.join('');
     const page = new Map();
-    for (const text of [all, plain.join(' '), joins.join(' ')]) {
+    // Read in reading order, as recovered text and properties are.
+    for (const text of [all, plain.join(' '), joins.join(' ')].map(logicalOrder)) {
       const m = new Map();
       countInto(m, text);
       for (const [k, n] of m) if (n > (page.get(k) || 0)) page.set(k, n);
     }
     for (const [k, n] of page) visible.set(k, (visible.get(k) || 0) + n);
-    shownParts.push(squash(all));
+    shownParts.push(squash(logicalOrder(all)));
   }
   const shownText = shownParts.join('\n');
   // loose: any word may be found inside the squashed page text. Used for
@@ -6349,7 +6518,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') continue;
         const vals = [a.fieldValue, a.defaultFieldValue].map((v) => (Array.isArray(v) ? v.join(' ') : v));
         for (const v of vals) add('field', p.n, v, rect);
-        const drawn = clean(p.runs.filter((r) => r.annot === a.id).map((r) => r.str).join(' '));
+        const drawn = clean(p.runs.filter((r) => r.annot === a.id).map((r) => logicalOrder(r.str)).join(' '));
         const said = vals.filter((v) => typeof v === 'string').map(clean);
         if (drawn && !said.includes(drawn)) add('appearance', p.n, drawn, rect);
         const num = /^(\d+)R/.exec(a.id || '');
@@ -6384,7 +6553,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // one is not drawn at all, so its appearance is read from the raw file.
         const said = [a.contentsObj?.str, a.richText?.str].filter((v) => typeof v === 'string').map(clean);
         const own = p.runs.filter((r) => r.annot === a.id);
-        const off = clean(own.filter((r) => r.ocHidden).map((r) => r.str).join(' '));
+        const off = clean(own.filter((r) => r.ocHidden).map((r) => logicalOrder(r.str)).join(' '));
         if (off && !own.some((r) => !r.ocHidden && clean(r.str)) && !repeats(off, said)) add('hiddenAnnot', p.n, off, rect);
         const num = /^(\d+)R/.exec(a.id || '');
         if (!own.length && num && (a.annotationFlags || 0) & HIDDEN_ANNOT) {
@@ -6846,8 +7015,11 @@ function pixelsToLum(img) {
   return { w, h, lum };
 }
 
-// ASCII85 and ASCIIHex data decoded; null if malformed.
-function ascii85(d) {
+// ASCII85 and ASCIIHex data decoded. A character out of range (past "u",
+// or a "z" inside a group) is read into its group as pdf.js reads it, so
+// only those 4 bytes come out wrong; with `strict` it gives null instead,
+// for the check that names damaged pages.
+function ascii85(d, strict = false) {
   const out = [];
   let group = 0, n = 0;
   for (let i = 0; i < d.length; i++) {
@@ -6858,7 +7030,7 @@ function ascii85(d) {
       out.push(0, 0, 0, 0);
       continue;
     }
-    if (c < 0x21 || c > 0x75) return null;
+    if (c > 0x75 && strict) return null;
     group = group * 85 + (c - 0x21);
     if (++n === 5) {
       out.push((group >>> 24) & 255, (group >>> 16) & 255, (group >>> 8) & 255, group & 255);
@@ -6866,8 +7038,8 @@ function ascii85(d) {
       n = 0;
     }
   }
-  if (n === 1) return null;
-  if (n) {
+  if (n === 1 && strict) return null;
+  if (n > 1) {
     for (let k = n; k < 5; k++) group = group * 85 + 84;
     const tail = [(group >>> 24) & 255, (group >>> 16) & 255, (group >>> 8) & 255, group & 255];
     out.push(...tail.slice(0, n - 1));
@@ -6875,9 +7047,10 @@ function ascii85(d) {
   return Uint8Array.from(out);
 }
 
+// Bytes that are not hex digits (NUL padding, a stray letter) are skipped,
+// as pdf.js skips them when it draws the page.
 function asciiHex(d) {
-  const hex = latin1(d).split('>')[0].replace(/\s+/g, '');
-  if (/[^0-9a-f]/i.test(hex)) return null;
+  const hex = latin1(d).split('>')[0].replace(/[^0-9a-f]+/gi, '');
   const out = new Uint8Array(Math.ceil(hex.length / 2));
   for (let i = 0; i < out.length; i++) out[i] = parseInt((hex.slice(2 * i, 2 * i + 2) + '0').slice(0, 2), 16);
   return out;
@@ -7224,7 +7397,7 @@ async function chainReads(names, data) {
     if (f === 'FlateDecode') data = await inflates(data);
     else if (f === 'LZWDecode') data = lzwDecode(data, 1);
     else if (f === 'RunLengthDecode') data = runLengthDecode(data);
-    else if (f === 'ASCII85Decode') data = ascii85(data);
+    else if (f === 'ASCII85Decode') data = ascii85(data, true);
     else if (f === 'ASCIIHexDecode') data = asciiHex(data);
     if (data === true) return true; // can't tell
     if (!data) return false;
@@ -7877,8 +8050,13 @@ function rawView(bytes) {
   return raw;
 }
 
-export async function audit(bytes, { pdfjs, onProgress } = {}) {
+export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
   if (!pdfjs) throw new Error('audit() needs the pdf.js module as options.pdfjs.');
+  // A stopped check (a newer file was opened) ends before its next page.
+  const stopIfAsked = () => {
+    if (signal?.aborted) throw Object.assign(new Error('The check was stopped.'), { name: 'AbortError', plain: true });
+  };
+  stopIfAsked();
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (!input.length) throw Object.assign(new Error('This file is empty.'), { plain: true });
@@ -7911,6 +8089,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
     let ocConfig = null;
     try {
       ocConfig = await doc.getOptionalContentConfig();
+      await viewUsage(ocConfig, rawFile).catch(() => null);
     } catch {
       ocConfig = null;
     }
@@ -7997,6 +8176,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
       if (k >= 0 && !deferred.includes(k)) slimPage(pages[k]);
     };
     for (let n = 1; n <= doc.numPages; n++) {
+      stopIfAsked();
       let p;
       try {
         p = await loadPage(pdfjs, doc, n, ocConfig, docBands, rawFile);
@@ -8023,6 +8203,7 @@ export async function audit(bytes, { pdfjs, onProgress } = {}) {
         slim(n - 3);
       }
     }
+    stopIfAsked();
     if (pages.length) {
       await checkPage(pages.length - 1);
       slim(pages.length - 2);

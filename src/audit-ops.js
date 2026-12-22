@@ -927,17 +927,26 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       }
       if (!gl) continue;
       const spacing = g.cs + (gl.isSpace ? g.ws : 0);
-      const adv = (gl.width || 0) * size * fi.fm + spacing;
+      // In vertical writing the pen steps down by the glyph's vertical
+      // advance (pdf.js: -vmetric[0], from /W2 or /DW2, one em by default),
+      // not by its width across, and spacing shortens the step (pdf.js and
+      // the spec's ty = w1y * Tfs + Tc + Tw).
+      const vm = fi.vertical && Array.isArray(gl.vmetric) && gl.vmetric.every(Number.isFinite) ? gl.vmetric : null;
+      const adv = fi.vertical
+        ? (vm ? -vm[0] : 1000) * size * fi.fm - spacing * Math.sign(size)
+        : (gl.width || 0) * size * fi.fm + spacing;
       const x0 = tx + M * g.hs;
       const x1 = x0 + ((gl.width || 0) * size * fi.fm) * g.hs;
       // Vertical writing (Identity-V and other -V encodings): each glyph
-      // hangs below the pen, centred on it, one em tall: the default DW2
-      // position vector [880 -1000], with the glyph's width across.
+      // hangs below the pen, one em tall: the default DW2 position vector
+      // [880 -1000], with the glyph's width across, its origin vmetric[1]
+      // (half its width by default) left of the pen.
       // Turned a half turn (down), it stands above the pen instead.
       const w = Math.abs((gl.width || 0) * size * fi.fm);
+      const vx = vm ? Math.abs(vm[1] * size * fi.fm) : w / 2;
       const vLo = ty - M - (down ? 0 : Math.abs(size));
       const box = fi.vertical
-        ? bboxOf(m, tx - w / 2, vLo, tx + w / 2, vLo + Math.abs(size))
+        ? bboxOf(m, tx - vx, vLo, tx - vx + w, vLo + Math.abs(size))
         : bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
       const ch = gl.unicode ?? '';
       const space = !!gl.isSpace || /^\s*$/.test(ch);
