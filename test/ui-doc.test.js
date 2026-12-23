@@ -299,3 +299,19 @@ test('README says a JSON finding with rects has rect too, and rect can be null o
   assert.match(json, /as `rect`, with `rects` as well, one box per piece, for a finding in several pieces/);
   assert.match(json, /`rect` is `null` when a finding has no one place on the page, and a "Too many stroked lines to check" warning, or a page thumbnail warning that marks no box, has no `rect` at all/);
 });
+
+test('docs name the limits on texts read outside the page and on XMP custom properties', () => {
+  // src/audit.js reads at most OUTSIDE_SCAN texts outside the page, and as
+  // many field names, tooltips and scripts on a budget of their own; texts
+  // past them are not read and raise nothing. XMP_CUSTOM_MAX custom
+  // properties from XMP are named, the rest counted.
+  const audit = read('src/audit.js');
+  assert.match(audit, /const OUTSIDE_SCAN = 5000;/);
+  assert.match(audit, /const XMP_CUSTOM_MAX = 40;/);
+  for (const [name, text] of [['README.md', readme], ['how-it-works.html', html]]) {
+    assert.match(text, /5,000 texts per file/, `${name} does not name the 5,000 texts read outside the page`);
+    assert.match(text, /past (?:either limit|those limits) are not read/, `${name} does not say texts past the limit are not read`);
+    assert.match(text, /most 40 custom properties/, `${name} does not name the 40 XMP custom properties`);
+  }
+  assert.match(html, /against the typical character width/);
+});

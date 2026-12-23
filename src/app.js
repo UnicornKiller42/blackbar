@@ -61,7 +61,7 @@ export const VERDICT_TEXT = {
   warnScan: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the bars, but it is still in the file, so read the warning below before you publish.",
   warnScanMany: "No leak was found: the scan's text layer (the searchable text a scanner adds) holds only stray characters under the bars, but it is still in the file, so read the warnings below before you publish.",
   incomplete: "Part of this file couldn't be read, so blackbar checked only the rest and found no leak there; open the warnings below, then get a complete copy of the file and check that before you publish.",
-  pass: "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, text outside the page, metadata or attachments; in scanned images these checks only look for black bars, and they can't judge what the visible words give away.",
+  pass: "No hidden text could be copied out from under boxes or lines, earlier versions, hidden text, text outside the page, metadata or attachments; in scanned images they only look for black or grey bars and white-out, and can't judge what the visible words give away.",
 };
 
 const isScanLeak = (f) => /^Words under a black bar in a scanned page/i.test(f.title || '');

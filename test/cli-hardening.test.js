@@ -230,6 +230,14 @@ test('a closed pipe (| head -c 1) exits quietly with the real exit code', async 
   assert.equal(r.code, 1, 'examples has leaks');
 });
 
+test('a closed pipe for stdout and stderr (2>&1 | head -c 1) still exits 2 for an unreadable file', async () => {
+  // The second file takes long enough to check that head has gone before the
+  // read error goes to stderr.
+  const files = [ex('good.pdf'), ex('case-file.pdf'), 'no-such-file.pdf'].map((f) => `"${f}"`).join(' ');
+  const r = await spawnRun('bash', ['-c', `set -o pipefail; "${process.execPath}" "${cli}" ${files} 2>&1 | head -c 1 >/dev/null`]);
+  assert.equal(r.code, 2);
+});
+
 test('--sarif followed by an option is a usage error, not a file named after it', async () => {
   const dir = tmp();
   try {

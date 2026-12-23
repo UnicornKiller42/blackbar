@@ -21,7 +21,8 @@ Usage:
 
 Folders are searched recursively for *.pdf files, following symbolic links.
 A file named more than once (directly and through its folder, say) is
-checked once.
+checked once. A folder given that holds no PDF gives a warning, which
+doesn't change the exit code unless no path given holds a PDF.
 Everything after -- is read as a path, even if it starts with "-".
 
 Options:
@@ -80,10 +81,13 @@ if (!process.env.BLACKBAR_DEBUG) {
 
 // A reader closing the pipe early (blackbar dir | head -1) is not an error:
 // stop printing, but keep checking so the exit code still tells the truth.
-process.stdout.on('error', (err) => {
-  if (err?.code !== 'EPIPE') throw err;
-  process.stdout.write = () => true;
-});
+// The same for stderr, which shares the pipe in "blackbar dir 2>&1 | head".
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on('error', (err) => {
+    if (err?.code !== 'EPIPE') throw err;
+    stream.write = () => true;
+  });
+}
 
 // Untrusted text (file names, titles and details from the PDF, recovered
 // text, error messages) must not carry control characters to a terminal or a
@@ -140,6 +144,8 @@ function isPdfFile(file) {
     if (fd !== undefined) closeSync(fd);
   }
 }
+
+const NO_PDF = 'No PDF files in this folder, so nothing in it was checked.';
 
 const FOLDER_DENIED = "Permission denied, so blackbar can't list the PDFs in this folder. Give yourself read access to it, or name its PDFs directly.";
 
@@ -244,7 +250,8 @@ function sarifLog(version, results, notifications) {
           rules: RULES,
         },
       },
-      invocations: [{ executionSuccessful: notifications.length === 0, toolExecutionNotifications: notifications }],
+      // A warning (a folder with no PDF) leaves the run successful.
+      invocations: [{ executionSuccessful: !notifications.some((n) => n.level === 'error'), toolExecutionNotifications: notifications }],
       results,
     }],
   };
@@ -302,8 +309,11 @@ function parseArgs(argv) {
 // holds through symbolic links too (a.pdf and link-to-its-folder/a.pdf), and
 // for letter case on a disk that ignores it (Docs/a.pdf and docs/A.pdf): the
 // native realpath gives the name as the disk stores it.
+// A folder named in paths that holds no PDF at any depth is returned too, in
+// its place, and listed in `empty`, so it is reported rather than skipped.
 function expand(paths) {
   const out = [];
+  const empty = new Set();
   const listed = new Set();
   const add = (p) => {
     let key;
@@ -312,19 +322,23 @@ function expand(paths) {
     listed.add(key);
     out.push(p);
   };
-  const visited = new Set();
+  // The PDFs (and unlistable folders) found under each folder walked, so a
+  // folder reached again (named twice, or through a link) is not called empty.
+  const found = new Map();
   const walk = (dir) => {
     let real;
     try { real = realpathSync(dir); } catch { real = dir; }
-    if (visited.has(real)) return;
-    visited.add(real);
+    if (found.has(real)) return found.get(real);
+    found.set(real, 0);
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
       add(dir);
-      return;
+      found.set(real, 1);
+      return 1;
     }
+    let n = 0;
     for (const e of entries) {
       const p = join(dir, e.name);
       let isDir = e.isDirectory(), isFile = e.isFile();
@@ -337,17 +351,23 @@ function expand(paths) {
           isFile = true; // a dangling link named *.pdf is reported when read
         }
       }
-      if (isDir) walk(p);
-      else if (isFile && /\.pdf$/i.test(e.name)) add(p);
+      if (isDir) n += walk(p);
+      else if (isFile && /\.pdf$/i.test(e.name)) { add(p); n++; }
     }
+    found.set(real, n);
+    return n;
   };
   for (const p of paths) {
     let st = null;
     try { st = statSync(p); } catch { /* reported when read */ }
-    if (st?.isDirectory()) walk(p);
-    else add(p);
+    if (!st?.isDirectory()) add(p);
+    else if (!walk(p)) {
+      const before = out.length;
+      add(p);
+      if (out.length > before) empty.add(p);
+    }
   }
-  return out;
+  return { files: out, empty };
 }
 
 // Colour only on a terminal, decided per stream: "blackbar x.pdf 2> errors.log"
@@ -357,6 +377,7 @@ const useColour = process.stdout.isTTY && !noColour;
 const paint = (code) => (s) => (useColour ? `\x1b[${code}m${s}\x1b[0m` : s);
 const red = paint('31;1'), yellow = paint('33;1'), green = paint('32;1'), dim = paint('2');
 const errorTag = process.stderr.isTTY && !noColour ? '\x1b[31;1merror\x1b[0m' : 'error';
+const warningTag = process.stderr.isTTY && !noColour ? '\x1b[33;1mwarning\x1b[0m' : 'warning';
 const TONE = { leak: red, warn: yellow, pass: green };
 
 function dropPage(title, page) {
@@ -432,8 +453,8 @@ async function main() {
     return 2;
   }
 
-  const files = expand(opts.paths);
-  if (!files.length) {
+  const { files, empty } = expand(opts.paths);
+  if (files.length === empty.size) {
     process.stderr.write('blackbar: no PDF files found in the given paths.\n');
     // Still a valid log, so a following upload-sarif step finds its file.
     if (sarif) emitSarif([], [{ level: 'error', message: { text: 'No PDF files were found in the given paths.' } }]);
@@ -451,6 +472,20 @@ async function main() {
 
   for (const path of files) {
     const file = displayPath(path);
+    if (empty.has(path)) {
+      // A warning, not an error: a glob such as docs/* can list a folder of
+      // images next to the PDFs, and that must not fail the run.
+      process.stderr.write(`${warningTag}  ${clean(file)}: ${NO_PDF}\n`);
+      if (annotate) process.stdout.write(annotation('warning', file, 'blackbar found no PDF in this folder', NO_PDF));
+      if (sarif) {
+        notifications.push({
+          level: 'warning',
+          message: { text: showBidi(`${file}: ${NO_PDF}`) },
+          locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }],
+        });
+      }
+      continue;
+    }
     let bytes, report;
     try {
       bytes = new Uint8Array(readFileSync(path));

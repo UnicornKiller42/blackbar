@@ -3304,15 +3304,22 @@ function byteSink() {
 // ASCIIHexDecode (ReportLab writes ASCII85 over Flate, older tools LZW),
 // with an optional PNG predictor after the last Flate or LZW. null for
 // image codecs (DCT, CCITT, JBIG2, JPX), Crypt and anything unknown.
+// With `objs`, a /Filter written as a reference is followed (see
+// filterNames).
 const STREAM_FILTERS = { Fl: 'FlateDecode', LZW: 'LZWDecode', RL: 'RunLengthDecode', A85: 'ASCII85Decode', AHx: 'ASCIIHexDecode' };
-async function readStream(src, bytes, at, num) {
+async function readStream(src, bytes, at, num, objs) {
   const s = streamBytes(src, bytes, at, num);
   if (!s) return null;
   const { dict } = s;
   let { data } = s;
-  const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(dict);
-  const names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[m[1]] || m[1]) : [];
-  if (filter && !names.length) return null;
+  let names;
+  if (objs) names = filterNames(objs, num, dict);
+  else {
+    const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(dict);
+    names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[unescName(m[1])] || unescName(m[1])) : [];
+    if (filter && !names.length) return null;
+  }
+  if (!names) return null;
   const early = /\/EarlyChange\s+0(?![\d.])/.test(dict) ? 0 : 1;
   for (const f of names) {
     if (f === 'FlateDecode') data = await inflate(data);
@@ -4515,10 +4522,11 @@ const refNums = (text, add) => {
 };
 
 // A stream dict that can be page content: no type, or a form XObject.
-const contentLike = (dict) =>
+// /Type and /Subtype may be references to the name (followed in `objs`).
+const contentLike = (dict, objs) =>
   !/\/(?:Length[123]|Width|Height|N|FunctionType|ShadingType|PatternType)(?![\w#.+-])/.test(dict) &&
-  (!/\/Subtype(?![\w#.+-])/.test(dict) || /\/Subtype\s*\/Form(?![\w#.+-])/.test(dict)) &&
-  (!/\/Type(?![\w#.+-])/.test(dict) || /\/Type\s*\/XObject(?![\w#.+-])/.test(dict));
+  (!/\/Subtype(?![\w#.+-])/.test(dict) || isForm(objs, dict)) &&
+  (!/\/Type(?![\w#.+-])/.test(dict) || nameIs(objs, dict, 'Type', 'XObject'));
 
 // Strings a content stream shows, or null when it shows none.
 const shownText = (data) => (/\bBT\b/.test(data) && /\bET\b/.test(data) && /(?:Tj|TJ|'|")/.test(data) ? shownStrings(data) : null);
@@ -4567,7 +4575,7 @@ async function undrawnForms(objs, reached, stream) {
       refNums(b.replace(/\/XObject\s+\d+\s+\d+\s+R\b/g, ' '), (n) => elsewhere.add(n));
     }
   }
-  const forms = [...listed].filter(([n]) => !elsewhere.has(n) && /\/Subtype\s*\/Form(?![\w#.+-])/.test(objs.get(n)?.body ?? '') && objs.get(n).stream != null);
+  const forms = [...listed].filter(([n]) => !elsewhere.has(n) && isForm(objs, objs.get(n)?.body) && objs.get(n).stream != null);
   if (!forms.length) return none;
   const drawn = new Set();
   let n = 0;
@@ -4575,7 +4583,7 @@ async function undrawnForms(objs, reached, stream) {
     const o = objs.get(num);
     // A form with an inline shading or function in its resources is not
     // contentLike, but it still draws.
-    if (o?.stream == null || !(contentLike(o.body) || /\/(?:PatternType|Subtype\s*\/Form)(?![\w#.+-])/.test(o.body))) continue;
+    if (o?.stream == null || !(contentLike(o.body, objs) || /\/PatternType(?![\w#.+-])/.test(o.body) || isForm(objs, o.body))) continue;
     if (++n > UNUSED_DRAWN) return none;
     const data = await stream(num);
     if (data == null) return none;
@@ -4651,7 +4659,7 @@ async function pieceInfoText(objs, reached, stream, limit) {
   for (const num of reached) {
     const body = objs.get(num)?.body;
     if (!body || !/\/PieceInfo(?![\w#.+-])/.test(body)) continue;
-    if (!/\/Type\s*\/Page(?![\w#.+-])|\/Subtype\s*\/Form(?![\w#.+-])/.test(body)) continue;
+    if (!/\/Type\s*\/Page(?![\w#.+-])/.test(body) && !isForm(objs, body)) continue;
     const d = dictEntry(objs, body, 'PieceInfo');
     if (d) await walk(d, 0);
   }
@@ -4697,7 +4705,7 @@ async function checkUnusedContent(raw, getFinalText, out) {
 
   const stream = async (num) => {
     const o = objs.get(num);
-    const s = o?.stream != null ? await readStream(src, raw.bytes, o.stream, num).catch(() => null) : null;
+    const s = o?.stream != null ? await readStream(src, raw.bytes, o.stream, num, objs).catch(() => null) : null;
     return s ? latin1(s.data) : null;
   };
   const words = (strs) => strs.flatMap((t) => t.split(/\s+/)).filter(Boolean).map((w) => ({ w }));
@@ -4706,7 +4714,7 @@ async function checkUnusedContent(raw, getFinalText, out) {
   const found = [];
   let finalWords = null;
   for (const [num, o] of objs) {
-    if (o.stream == null || (reached.has(num) && !listedOnly.has(num)) || !contentLike(o.body)) continue;
+    if (o.stream == null || (reached.has(num) && !listedOnly.has(num)) || !contentLike(o.body, objs)) continue;
     if (++read > UNUSED_STREAMS) break;
     const data = await stream(num);
     const shown = data && shownText(data);
@@ -4737,7 +4745,7 @@ async function checkUnusedContent(raw, getFinalText, out) {
   let n = 0;
   for (const num of reached) {
     const o = objs.get(num);
-    if (o?.stream == null || listedOnly.has(num) || pieces.streams.has(num) || !contentLike(o.body)) continue;
+    if (o?.stream == null || listedOnly.has(num) || pieces.streams.has(num) || !contentLike(o.body, objs)) continue;
     if (++n > UNUSED_DRAWN) break;
     const data = await stream(num);
     const shown = data && shownText(data);
@@ -4846,7 +4854,7 @@ function drawsChanged(objs, ref, changed) {
       if (depth >= REVIMG_FORMS || v?.ref == null || seenForms.has(v.ref)) continue;
       seenForms.add(v.ref);
       const d = deref(objs, v);
-      if (d instanceof Map && nameOf(entry(objs, d, 'Subtype')) === 'Form') {
+      if (isForm(objs, d)) {
         const fr = entry(objs, d, 'Resources');
         if (fr instanceof Map && walk(fr, depth + 1)) return true;
       }
@@ -5116,6 +5124,51 @@ function xmpAttributes(raw) {
   return out;
 }
 
+// Custom document properties that name no one: tool keys, tool versions
+// ("21.0.0") and dates. GTS_PDFXConformance ("PDF/X-1a:2001") is the PDF/X
+// standard a print export meets, written by InDesign and Acrobat.
+const TOOL_KEY = /^(?:SourceModified|PTEX\.Fullbanner|AAPL:\w+|GTS_PDFXConformance)$|Version$/i;
+const toolValue = (v) => /^v?\d+(?:[.\-_]\d+)*$/i.test(v.trim()) || /^D:\d{4}/.test(v);
+
+// Acrobat keeps custom document properties in the XMP block too, in the
+// pdfx namespace, with _x0020_ for a space in the name. XMP may bind that
+// namespace to a prefix other than pdfx (xmlns:cp="http://ns.adobe.com/pdfx/1.3/"),
+// so every prefix bound to it counts. pdf.js gives the key in lower case,
+// so the names are taken as written from the raw XMP, in one pass:
+// lower-case key -> name as written.
+const XMP_CUSTOM_MAX = 40; // custom properties listed from XMP per file
+const XMP_NAME_LEN = 64; // characters kept of a custom property's name
+// A date in XMP's own form (2024-03-11T10:15:00+01:00) names no one either.
+const XMP_DATE = /^\d{4}-\d{2}(?:-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?)?$/;
+function xmpCustomPrefixes(raw) {
+  const prefixes = new Set(['pdfx']);
+  if (typeof raw !== 'string') return prefixes;
+  for (const m of raw.matchAll(/xmlns:([\w.-]+)\s*=\s*["']\s*http:\/\/ns\.adobe\.com\/pdfx\/1\.3\/?\s*["']/gi)) prefixes.add(m[1].toLowerCase());
+  return prefixes;
+}
+function xmpCustomNames(raw, prefixes) {
+  const names = new Map();
+  if (typeof raw !== 'string') return names;
+  for (const m of raw.matchAll(/(?<![\w.-])([\w.-]+):([\w.-]+)/g)) {
+    if (!prefixes.has(m[1].toLowerCase())) continue;
+    const lower = `${m[1]}:${m[2]}`.toLowerCase();
+    if (!names.has(lower)) names.set(lower, m[2]);
+  }
+  return names;
+}
+// An escape is decoded only to a printable character: one that would give a
+// control character or half a surrogate pair stays as written.
+function xmpCustomName(key, names) {
+  return (names.get(key) ?? key.slice(key.indexOf(':') + 1)).replace(/_x([0-9a-f]{4})_/gi, (m, h) => {
+    const c = parseInt(h, 16);
+    return c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0xd800 && c < 0xe000) ? m : String.fromCharCode(c);
+  });
+}
+
+// Values of the same property in the Info dictionary and XMP are compared
+// with runs of white space as one space: XMP may wrap a long value.
+const sameValue = (v) => v.replace(/\s+/g, ' ').trim();
+
 function textValue(v) {
   if (v == null) return '';
   if (Array.isArray(v)) return v.map(textValue).filter(Boolean).join(', ');
@@ -5147,14 +5200,19 @@ async function checkMetadata(doc, out, props = null) {
   // Manager, Department...). pdf.js hands them over as a Map (older
   // versions: a plain object).
   const custom = info.Custom instanceof Map ? [...info.Custom] : Object.entries(info.Custom || {});
+  // Acrobat writes each custom property to XMP as well: name (lower case)
+  // -> its values here, and whether it is listed, so a copy in XMP with the
+  // same value is not listed twice.
+  const infoCustom = new Map();
   for (const [k, raw] of custom) {
-    // GTS_PDFXConformance ("PDF/X-1a:2001") is the PDF/X standard a print
-    // export meets, written by InDesign and Acrobat; it names no one.
-    if (/^(?:SourceModified|PTEX\.Fullbanner|AAPL:\w+|GTS_PDFXConformance)$|Version$/i.test(k)) continue;
     const v = textValue(raw);
-    // Tool versions ("21.0.0") and dates name no one.
-    if (/^v?\d+(?:[.\-_]\d+)*$/i.test(v?.trim() || '') || /^D:\d{4}/.test(v || '')) continue;
-    if (v && typeof raw !== 'number' && typeof raw !== 'boolean' && !PLACEHOLDER.test(v)) fields.push([k, v]);
+    const at = String(k).toLowerCase();
+    if (!infoCustom.has(at)) infoCustom.set(at, { values: new Set(), listed: false });
+    const known = infoCustom.get(at);
+    known.values.add(sameValue(v));
+    if (TOOL_KEY.test(k)) continue;
+    if (toolValue(v || '')) continue;
+    if (v && typeof raw !== 'number' && typeof raw !== 'boolean' && !PLACEHOLDER.test(v)) fields.push([k, v]), (known.listed = true);
   }
   props?.push(...fields);
   if (fields.length) {
@@ -5179,26 +5237,44 @@ async function checkMetadata(doc, out, props = null) {
     for (const [key, value] of xmpAttributes(raw)) {
       if (!named.has(key)) named.add(key), entries.push([key, value]);
     }
+    const prefixes = xmpCustomPrefixes(raw);
+    const names = xmpCustomNames(raw, prefixes);
+    let customs = 0;
+    let moreCustoms = 0;
     for (const [key, value] of entries) {
-      const label = XMP_FIELDS[String(key).toLowerCase()];
+      const lower = String(key).toLowerCase();
+      const custom = lower.includes(':') && prefixes.has(lower.slice(0, lower.indexOf(':'))) ? xmpCustomName(lower, names) : null;
+      const shown = custom && custom.length > XMP_NAME_LEN ? `${custom.slice(0, XMP_NAME_LEN - 1)}…` : custom;
+      const label = custom ? `XMP ${shown}` : XMP_FIELDS[lower];
       if (!label) continue;
       const v = textValue(value);
       if (!v || PLACEHOLDER.test(v)) continue;
+      if (custom && (TOOL_KEY.test(custom) || toolValue(v) || XMP_DATE.test(v))) continue;
+      const inInfo = custom ? infoCustom.get(custom.toLowerCase()) : null;
+      if (inInfo?.values.has(sameValue(v))) continue;
+      if (custom && ++customs > XMP_CUSTOM_MAX) {
+        // Only counted under Metadata, but still compared with hidden words,
+        // so a Client property past the first 40 that names a hidden person
+        // is a leak all the same.
+        moreCustoms++;
+        props?.push([label, v]);
+        continue;
+      }
       const appField = /creatortool|producer/.test(String(key).toLowerCase());
       if (appField && !looksPersonal(v)) continue;
-      xf.push([label, v]);
+      xf.push([label, v, inInfo?.listed ? ' (differs from the document properties)' : '']);
     }
-    props?.push(...xf);
+    props?.push(...xf.map(([k, v]) => [k, v]));
     if (xf.length) {
       out.push({
         check: 'metadata',
         severity: 'warn',
         page: null,
         rect: null,
-        title: `XMP metadata names ${xf.map(([k]) => k.replace(/^XMP /, '')).join(', ')}`,
+        title: `XMP metadata names ${xf.map(([k]) => k.replace(/^XMP /, '')).join(', ')}${moreCustoms ? ` and ${moreCustoms} more` : ''}`,
         detail: 'The file carries an XMP metadata block, a second copy of the document properties that many tools forget to clear. It names the people or places below.',
         fix: "Use Acrobat's Remove hidden information (or a tool that strips XMP metadata), then save as a new file.",
-        recovered: xf.map(([k, v]) => `${k}: ${v}`).join('\n'),
+        recovered: xf.map(([k, v, note]) => `${k}: ${v}${note}`).join('\n'),
       });
     }
   }
@@ -6064,7 +6140,7 @@ async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, field
   const stream = async (num) => {
     const o = objs.get(num);
     if (o?.stream == null) return null;
-    const s = await readStream(src, bytes, o.stream, num).catch(() => null);
+    const s = await readStream(src, bytes, o.stream, num, objs).catch(() => null);
     return s ? latin1(s.data) : null;
   };
   // A text string, or a text stream (a /V or /RV may be one), as Unicode.
@@ -6239,7 +6315,7 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
   const stream = async (num) => {
     const o = objs.get(num);
     if (o?.stream == null) return null;
-    const s = await readStream(src, bytes, o.stream, num).catch(() => null);
+    const s = await readStream(src, bytes, o.stream, num, objs).catch(() => null);
     return s ? latin1(s.data) : null;
   };
   const contentsOf = (p) => {
@@ -6344,13 +6420,13 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
     const xobjs = dictEntry(objs, resources, 'XObject');
     if (!xobjs) return true;
     const refs = new Map();
-    for (const m of xobjs.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R\b/g)) refs.set(m[1], +m[2]);
+    for (const m of xobjs.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R\b/g)) refs.set(unescName(m[1]), +m[2]);
     for (const m of data.matchAll(/\/([^\s/<>[\]()]+)\s*Do\b/g)) {
-      const num = refs.get(m[1]);
+      const num = refs.get(unescName(m[1]));
       if (num == null || formsSeen.has(num) || formsLeft <= 0) continue;
       formsSeen.add(num);
       const body = objs.get(num)?.body;
-      if (!body || !/\/Subtype\s*\/Form\b/.test(body)) continue;
+      if (!body || !isForm(objs, body)) continue;
       formsLeft--;
       const inner = await stream(num);
       if (!inner) continue;
@@ -6982,8 +7058,8 @@ const encrypted = (src) => /\/Encrypt\s*(?:\d+\s+\d+\s+R|<<)/.test(src);
 
 // One PDF object written at text[at]: a name ('/Name'), number, string
 // ({ str }), array, dict (a Map), reference ({ ref }) or keyword. Returns
-// { v, end }, or null where the syntax is not understood. An array of
-// more than max entries is not understood either.
+// { v, end }, or null where the syntax is not understood. An array or dict
+// of more than max entries is not understood either.
 function parseValue(t, i, depth = 0, max = 256) {
   if (depth > 16) return null;
   for (;;) {
@@ -6994,7 +7070,7 @@ function parseValue(t, i, depth = 0, max = 256) {
   const c = t[i];
   if (c === '/') {
     const m = /^\/[^\s/<>[\]()%{}]*/.exec(t.slice(i, i + 128));
-    return { v: m[0], end: i + m[0].length };
+    return { v: unescName(m[0]), end: i + m[0].length };
   }
   if (c === '[') {
     const arr = [];
@@ -7012,7 +7088,7 @@ function parseValue(t, i, depth = 0, max = 256) {
     const map = new Map();
     for (i += 2; ; ) {
       while (i < t.length && /\s/.test(t[i])) i++;
-      if (i >= t.length || map.size > 256) return null;
+      if (i >= t.length || map.size > max) return null;
       if (t[i] === '>' && t[i + 1] === '>') return { v: map, end: i + 2 };
       const k = parseValue(t, i, depth + 1, max);
       if (!k || typeof k.v !== 'string' || k.v[0] !== '/') return null;
@@ -7041,15 +7117,90 @@ function deref(objs, v, depth = 0, max = 256) {
   if (!v || v.ref == null) return v;
   const o = depth < 8 ? objs.get(v.ref) : null;
   if (!o) return null;
-  const x = parseValue(o.body, 0, 0, max);
+  const x = parseObject(o, max);
   if (!x) return null;
   if (o.stream != null && x.v instanceof Map) return Object.assign(x.v, { stream: o.stream, num: v.ref });
   return deref(objs, x.v, depth + 1, max);
 }
 
+// Resources a page or form lists (its /XObject dict, say) are read up to
+// RES_MAX entries. A long dict is read once per object and kept, so
+// thousands of pages sharing one stay fast.
+const RES_MAX = 100000;
+const PARSE_KEEP = 1024; // shorter object texts are read again each time
+const parsed = new WeakMap(); // object -> Map(max -> parseValue result)
+function parseObject(o, max) {
+  if (o.body.length < PARSE_KEEP) return parseValue(o.body, 0, 0, max);
+  let byMax = parsed.get(o);
+  if (!byMax) parsed.set(o, (byMax = new Map()));
+  if (!byMax.has(max)) byMax.set(max, parseValue(o.body, 0, 0, max));
+  return byMax.get(max);
+}
+
 const objDict = (objs, num, max) => deref(objs, { ref: num }, 0, max);
 const entry = (objs, dict, key, max) => (dict instanceof Map ? deref(objs, dict.get(key), 0, max) : undefined);
 const nameOf = (v) => (typeof v === 'string' && v[0] === '/' ? v.slice(1) : null);
+
+// Page `num`'s dict and its resources, inherited from the page tree when
+// the page has none: { page, resources }. resources is null when the page
+// or the resources it names can't be read, undefined when there are none.
+function pageAndResources(objs, num) {
+  const page = objDict(objs, num, RES_MAX);
+  let resources = page === null && objs.has(num) ? null : undefined;
+  let node = page;
+  for (let up = 0; node instanceof Map && up < 32; up++) {
+    resources = entry(objs, node, 'Resources', RES_MAX);
+    if (resources instanceof Map || resources === null) break;
+    node = entry(objs, node, 'Parent', RES_MAX);
+    if (node === null) resources = null;
+  }
+  return { page, resources };
+}
+
+// A name as pdf.js reads it: `#` and two hex digits stand for that byte
+// (`/Fl#61teDecode` is /FlateDecode).
+function unescName(s) {
+  return s.includes('#') ? s.replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))) : s;
+}
+
+// Whether some `key` in dict text `text` is the name `name`, written as it
+// is, with `#` escapes, or as a reference to it (`/Subtype 12 0 R`, object
+// 12 being /Form), which pdf.js follows. References are followed in `objs`.
+function nameIs(objs, text, key, name) {
+  const re = new RegExp(`/${key}(?![\\w#.+-])\\s*(?:/([^\\s/[\\]<>(){}%]+)|(\\d+)\\s+\\d+\\s+R(?![\\w#]))`, 'g');
+  for (const m of text.matchAll(re)) {
+    if (m[1] != null ? unescName(m[1]) === name : objs != null && nameOf(deref(objs, { ref: +m[2] })) === name) return true;
+  }
+  return false;
+}
+
+// Whether `d`, a parsed dict or the text of one, is a form XObject, with a
+// /Subtype written as a reference followed in `objs`. An image or
+// PostScript XObject is not a form.
+const isForm = (objs, d) =>
+  d instanceof Map ? nameOf(entry(objs, d, 'Subtype')) === 'Form' : typeof d === 'string' && nameIs(objs, d, 'Subtype', 'Form');
+
+// The filters of stream object `num` with dict text `dict`, by full name, as
+// pdf.js reads them: /Filter may be a name, an array of names, or a
+// reference to either, and an array may hold references. Names may be
+// written with `#` escapes, the key /Filter too. null if a filter can't be
+// read.
+function filterNames(objs, num, dict) {
+  const direct = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(dict);
+  let names;
+  if (direct && !/\d\s+\d+\s+R(?![\w#])/.test(direct[1])) names = [...direct[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => unescName(m[1]));
+  else if (!/\/Filter(?![\w#.+-])/.test(dict) && !dict.includes('#')) return [];
+  else {
+    const d = objDict(objs, num);
+    if (!(d instanceof Map)) return /\/Filter(?![\w#.+-])/.test(dict) ? null : [];
+    if (!d.has('Filter')) return [];
+    const f = entry(objs, d, 'Filter');
+    if (f == null) return null;
+    names = (Array.isArray(f) ? f : [f]).map((x) => nameOf(deref(objs, x)));
+    if (names.some((n) => !n)) return null;
+  }
+  return names.map((n) => STREAM_FILTERS[n] || n);
+}
 
 const CS_NAMES = { DeviceGray: 1, G: 1, CalGray: 1, DeviceRGB: 3, RGB: 3, CalRGB: 3, Lab: null, DeviceCMYK: 4, CMYK: 4 };
 
@@ -7610,7 +7761,8 @@ async function inflates(data) {
 }
 
 // Whether a chain of the filters readStream reads decodes, each Flate step
-// read as pdf.js reads it (see inflates).
+// read as pdf.js reads it (see inflates): the data, false if it doesn't,
+// true if it can't be told.
 async function chainReads(names, data) {
   for (const f of names) {
     if (f === 'FlateDecode') data = await inflates(data);
@@ -7621,40 +7773,121 @@ async function chainReads(names, data) {
     if (data === true) return true; // can't tell
     if (!data) return false;
   }
-  return true;
+  return data;
 }
 
 // pdf.js draws and reads a page whose drawing instructions don't decode
 // only as far as they go, and says nothing, so the page's text checks would
-// pass on what little was read. Name each such page.
+// pass on what little was read. The same goes for a form XObject the page
+// draws, at any level. Name each such page.
 async function checkUnreadableContent(pages, raw, out) {
   const src = raw.src();
   if (encrypted(src)) return; // its streams are stored encrypted
   const objs = await raw.objs();
-  for (const p of pages) {
-    if (!p.ref) continue;
-    const contents = entry(objs, objDict(objs, p.ref.num), 'Contents');
-    let bad = false;
-    for (const c of Array.isArray(contents) ? contents : [contents]) {
-      const num = c?.ref ?? c?.num;
-      const o = num != null ? objs.get(num) : null;
-      if (o?.stream == null) continue;
-      const s = streamBytes(src, raw.bytes, o.stream, num);
-      if (!s) continue;
-      const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(s.dict);
-      const names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[m[1]] || m[1]) : [];
-      if (!names.length || /\/DecodeParms\b/.test(s.dict)) continue;
-      if (names.every((n) => Object.values(STREAM_FILTERS).includes(n))) bad = !(await chainReads(names, s.data));
-      if (bad) break;
+  const known = Object.values(STREAM_FILTERS);
+  // Stream `num` as pdf.js reads it: its data, false if it doesn't decode,
+  // true if it can't be told.
+  const decoded = async (num) => {
+    const o = objs.get(num);
+    if (o?.stream == null) return true;
+    const s = streamBytes(src, raw.bytes, o.stream, num);
+    if (!s) return true;
+    const names = filterNames(objs, num, s.dict);
+    if (!names) return true;
+    if (!names.length) return s.data;
+    if (/\/(?:DecodeParms|DP)\b/.test(s.dict) || !names.every((n) => known.includes(n))) return true;
+    return chainReads(names, s.data);
+  };
+  // Forms by object number: 'form' if its own data or a form it draws
+  // doesn't decode, 'res' or 'budget' if what it draws can't be looked up
+  // or wasn't read, null if all of it reads. Forms are read once per file,
+  // at most FORM_MAX of them (images and other XObjects don't count), and
+  // only those drawn by name (`Do`). Past FORM_MAX, a form not yet read is
+  // not decoded and the page is named as not checked in full, but the
+  // page's own content streams are still all decoded.
+  // A form whose reading stopped at a form already open above it (a loop)
+  // or at FORM_NEST levels is not kept, unless found damaged: another page
+  // may draw it where all of it is read.
+  const forms = new Map();
+  const onPath = new Map(); // form -> level it is read at
+  let left = FORM_MAX;
+  let low = Infinity; // the highest level a reading stopped at
+  // What doesn't decode in streams `nums` read at `level` with `resources`,
+  // or the forms they draw: 'page', 'form', 'res' if what they draw by
+  // name can't be looked up (resources null or unreadable), 'budget' if a
+  // form they draw is past FORM_MAX, or null.
+  const damage = async (nums, resources, level) => {
+    let unread = null;
+    for (const num of nums) {
+      const d = await decoded(num);
+      if (d === false) return 'page';
+      if (!(d instanceof Uint8Array)) continue;
+      const xobjs = resources === null ? null : entry(objs, resources, 'XObject', RES_MAX);
+      if (xobjs !== null && !(xobjs instanceof Map)) continue;
+      const c = opCounter();
+      c.feed(d);
+      c.end();
+      if (!c.dos.size) continue;
+      if (level > FORM_NEST) {
+        low = 0;
+        continue;
+      }
+      if (xobjs === null) {
+        unread ||= 'res';
+        continue;
+      }
+      for (const name of c.dos.keys()) {
+        const f = xobjs.get(name)?.ref;
+        if (f == null) continue;
+        if (onPath.has(f)) {
+          low = Math.min(low, onPath.get(f));
+          continue;
+        }
+        let bad = forms.get(f);
+        if (bad === undefined) {
+          const dict = objDict(objs, f, RES_MAX);
+          if (dict === null && objs.has(f)) forms.set(f, (bad = 'res'));
+          else if (!isForm(objs, dict)) forms.set(f, (bad = null));
+          else if (left <= 0) bad = 'budget';
+          else {
+            left--;
+            const own = entry(objs, dict, 'Resources', RES_MAX);
+            const above = low;
+            low = Infinity;
+            onPath.set(f, level + 1);
+            bad = await damage([f], own instanceof Map || own === null ? own : resources, level + 1);
+            onPath.delete(f);
+            if (bad === 'page') bad = 'form';
+            if (bad || low >= level + 1) forms.set(f, bad);
+            low = Math.min(above, low);
+          }
+        }
+        if (bad === 'form') return 'form';
+        unread ||= bad;
+      }
     }
+    return unread;
+  };
+  for (const p of pages) {
+    if (!p.ref || p.tooBusy) continue;
+    const { page, resources } = pageAndResources(objs, p.ref.num);
+    const contents = entry(objs, page, 'Contents');
+    const nums = (Array.isArray(contents) ? contents : [contents]).map((c) => c?.ref ?? c?.num).filter((n) => n != null);
+    const bad = page === null && objs.has(p.ref.num) ? 'res' : await damage(nums, resources, 1);
     if (!bad) continue;
+    const what = bad === 'form' ? 'Content this page draws inside it (a form XObject) is damaged' : 'The data that draws this page is damaged';
     out.push({
       check: 'under-box',
       severity: 'warn',
       page: p.n,
       rect: null,
       title: `Page ${p.n} is damaged and could only be read in part`,
-      detail: "The data that draws this page is damaged, so blackbar read it only as far as it goes. Text past the damage was not checked, on this page or in any other check, and a PDF reader may show more of it.",
+      detail:
+        bad === 'res'
+          ? 'blackbar could not read the list of content this page draws by name (its resources), which is longer than the 100,000 entries it reads or not written as PDF requires, so it could not tell whether that content is damaged. If it is, text past the damage was not checked, on this page or in any other check, and a PDF reader may show more of it.'
+          : bad === 'budget'
+            ? `blackbar decodes the first ${FORM_MAX.toLocaleString('en-US')} forms (form XObjects) a file draws, and this page draws more, so it could not tell whether those are damaged. If one is, text past the damage was not checked, on this page or in any other check, and a PDF reader may show more of it.`
+            : `${what}, so blackbar read it only as far as it goes. Text past the damage was not checked, on this page or in any other check, and a PDF reader may show more of it.`,
       fix: DAMAGE_FIX,
     });
   }
@@ -7669,46 +7902,89 @@ async function checkUnreadableContent(pages, raw, out) {
 const FORM_NEST = 100;
 async function checkDeepForms(pages, raw, out) {
   const objs = await raw.objs();
-  const below = new Map(); // form object number -> levels of forms from it down
-  const onPath = new Set();
+  // Levels of forms from each XObject down, by object number: 0 for one
+  // that is not a form. Forms are followed at most FORM_MAX per file
+  // (images and other XObjects don't count). A form whose walk stopped at
+  // the limit, at FORM_MAX, or at a form already open above it (a loop) is
+  // not kept: another page may list it where all of it is followed.
+  const below = new Map();
+  const onPath = new Map(); // form -> level it is listed at
   let left = FORM_MAX;
-  const isForm = (d) => d instanceof Map && d.get('Subtype') === '/Form';
+  let low = Infinity; // the highest level a walk stopped at in a loop
+  let cut = 0; // forms left unfollowed past FORM_MAX
   // Levels of forms listed in resources (the form itself not counted),
   // stopping once past FORM_NEST.
   const levels = (resources, level) => {
-    const xobjs = entry(objs, resources, 'XObject');
+    const xobjs = entry(objs, resources, 'XObject', RES_MAX);
     if (!(xobjs instanceof Map)) return 0;
     let most = 0;
     for (const v of xobjs.values()) {
       const num = v?.ref;
-      if (num == null || onPath.has(num)) continue;
+      if (num == null) continue;
+      if (onPath.has(num)) {
+        low = Math.min(low, onPath.get(num));
+        continue;
+      }
       let d = below.get(num);
       if (d == null) {
-        if (level > FORM_NEST + 1 || left-- <= 0) return most;
-        const form = objDict(objs, num);
-        if (!isForm(form)) continue;
-        onPath.add(num);
-        d = 1 + levels(entry(objs, form, 'Resources'), level + 1);
+        if (level > FORM_NEST + 1) return most;
+        const form = objDict(objs, num, RES_MAX);
+        if (!isForm(objs, form)) {
+          below.set(num, 0);
+          continue;
+        }
+        if (left <= 0) {
+          cut++;
+          continue;
+        }
+        left--;
+        const above = low;
+        const cutAbove = cut;
+        low = Infinity;
+        onPath.set(num, level);
+        d = 1 + levels(entry(objs, form, 'Resources', RES_MAX), level + 1);
         onPath.delete(num);
-        // Kept only when nothing below was cut off at the limit.
-        if (level + d <= FORM_NEST + 1) below.set(num, d);
+        // Kept only when nothing below was cut off at the limit, at
+        // FORM_MAX, or by a loop through a form above it.
+        if (level + d <= FORM_NEST + 1 && low >= level && cut === cutAbove) below.set(num, d);
+        low = Math.min(above, low);
       }
       most = Math.max(most, d);
       if (most > FORM_NEST) break;
     }
     return most;
   };
+  // Levels below each page's XObject dict, by the dict: pages sharing one
+  // walk it once.
+  const ofPage = new Map();
   for (const p of pages) {
     if (!p.ref) continue;
-    // Resources may be inherited from the page tree.
-    let node = objDict(objs, p.ref.num);
-    let resources;
-    for (let up = 0; node instanceof Map && up < 32; up++) {
-      resources = entry(objs, node, 'Resources');
-      if (resources instanceof Map) break;
-      node = entry(objs, node, 'Parent');
+    const { resources } = pageAndResources(objs, p.ref.num);
+    if (!(resources instanceof Map)) continue;
+    const xobjs = entry(objs, resources, 'XObject', RES_MAX);
+    if (!(xobjs instanceof Map)) continue;
+    if (!ofPage.has(xobjs)) {
+      const cutAbove = cut;
+      low = Infinity;
+      ofPage.set(xobjs, { most: levels(resources, 1), cut: cut > cutAbove });
     }
-    if (!(resources instanceof Map) || levels(resources, 1) <= FORM_NEST) continue;
+    const { most, cut: unread } = ofPage.get(xobjs);
+    if (most <= FORM_NEST) {
+      // Past FORM_MAX, the forms not followed may nest too deep: named as
+      // not checked in full, unless the damage check named the page so.
+      const title = `Page ${p.n} is damaged and could only be read in part`;
+      if (!unread || out.some((f) => f.page === p.n && f.title === title)) continue;
+      out.push({
+        check: 'under-box',
+        severity: 'warn',
+        page: p.n,
+        rect: null,
+        title,
+        detail: `blackbar follows the first ${FORM_MAX.toLocaleString('en-US')} forms (form XObjects) a file lists, to count how deep they nest, and this page lists more, so it could not tell whether those nest too deep to read. If they do, text past that point may not have been checked, on this page or in any other check, and another PDF reader may show it.`,
+        fix: DAMAGE_FIX,
+      });
+      continue;
+    }
     out.push({
       check: 'under-box',
       severity: 'warn',
@@ -7754,7 +8030,7 @@ function opCounter() {
   const c = { ops: 0, dos: new Map() };
   const endToken = () => {
     if (state === 5) {
-      lastName = name;
+      lastName = unescName(name);
       state = 0;
       return;
     }
@@ -7856,8 +8132,7 @@ async function streamOps(raw, num, budget) {
     data = await decrypt(num, genAt(src, o.stream), data, s.dict);
   }
   const counter = opCounter();
-  const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(s.dict);
-  const names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[m[1]] || m[1]) : [];
+  const names = filterNames(objs, num, s.dict) ?? ['unknown'];
   let k = 0;
   while (k < names.length && /^ASCII(?:85|Hex)Decode$/.test(names[k])) k++;
   const flates = names.slice(k);
@@ -7912,7 +8187,7 @@ function pageOpsCounter(raw) {
       for (const [k, v] of c.dos) dos.set(k, (dos.get(k) || 0) + v);
     }
     if (!dos.size || level > FORM_NEST) return total;
-    const xobjs = entry(objs, resources, 'XObject');
+    const xobjs = entry(objs, resources, 'XObject', RES_MAX);
     if (!(xobjs instanceof Map)) return total;
     for (const [name, times] of dos) {
       const t = await form(objs, xobjs.get(name)?.ref, resources, level + 1);
@@ -7925,10 +8200,10 @@ function pageOpsCounter(raw) {
   const form = async (objs, num, resources, level, ap = false) => {
     if (num == null || onPath.has(num)) return 0;
     if (memo.has(num)) return memo.get(num);
-    const dict = objDict(objs, num);
-    if (!(dict instanceof Map) || dict.stream == null || (!ap && dict.get('Subtype') !== '/Form')) return 0;
+    const dict = objDict(objs, num, RES_MAX);
+    if (!(dict instanceof Map) || dict.stream == null || (!ap && !isForm(objs, dict))) return 0;
     onPath.add(num);
-    const own = entry(objs, dict, 'Resources');
+    const own = entry(objs, dict, 'Resources', RES_MAX);
     const t = await drawn(objs, [num], own instanceof Map ? own : resources, level);
     onPath.delete(num);
     memo.set(num, t);
@@ -7936,15 +8211,8 @@ function pageOpsCounter(raw) {
   };
   return async (pageNum) => {
     const objs = await raw.objs();
-    let node = objDict(objs, pageNum);
-    const page = node;
+    const { page, resources } = pageAndResources(objs, pageNum);
     if (!(page instanceof Map)) return 0;
-    let resources;
-    for (let up = 0; node instanceof Map && up < 32; up++) {
-      resources = entry(objs, node, 'Resources');
-      if (resources instanceof Map) break;
-      node = entry(objs, node, 'Parent');
-    }
     const contents = page.get('Contents');
     const list = Array.isArray(contents) ? contents : Array.isArray(deref(objs, contents)) ? deref(objs, contents) : [contents];
     const nums = list.map((v) => v?.ref).filter((v) => v != null);
@@ -8208,19 +8476,20 @@ async function unpacksOver(data, flates, cap) {
 // MAX_UNPACKED. Images are left out, as pdf.js reads only as many bytes as
 // their size needs, and so are attached files, which nothing here opens.
 // Only Flate can grow that far; ASCII85 or ASCIIHex in front of it shrink.
-// In an encrypted file each stream is decrypted first, as pdf.js does.
+// In an encrypted file each stream is decrypted first, as pdf.js does. A
+// /Filter or /Subtype written as a reference or with `#` escapes is read
+// as pdf.js reads it.
 async function checkUnpackedSizes(raw) {
   const src = raw.src();
-  if (!/\/(?:FlateDecode|Fl)\b/.test(src)) return;
+  if (!/\/(?:FlateDecode|Fl)\b|#[0-9A-Fa-f]{2}/.test(src)) return;
   const decrypt = await raw.decrypter();
   if (encrypted(src) && !decrypt) return;
   const objs = await raw.objs();
   for (const [num, o] of objs) {
     if (o.stream == null) continue;
     const s = streamBytes(src, raw.bytes, o.stream, num);
-    if (!s || /\/Subtype\s*\/Image\b|\/Type\s*\/EmbeddedFile\b/.test(s.dict)) continue;
-    const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(s.dict);
-    const names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[m[1]] || m[1]) : [];
+    if (!s || nameIs(objs, s.dict, 'Subtype', 'Image') || nameIs(objs, s.dict, 'Type', 'EmbeddedFile')) continue;
+    const names = filterNames(objs, num, s.dict) ?? [];
     let k = 0;
     while (k < names.length && /^ASCII(?:85|Hex)Decode$/.test(names[k])) k++;
     const flates = names.slice(k);
@@ -8308,6 +8577,9 @@ function rawView(bytes) {
   };
   return raw;
 }
+
+// The checks that read the file's objects, for tests.
+export const rawChecks = { rawView, checkUnreadableContent, checkDeepForms };
 
 export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
   if (!pdfjs) throw new Error('audit() needs the pdf.js module as options.pdfjs.');

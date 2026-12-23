@@ -13,6 +13,7 @@ inputs:
       Like any bash glob, * and ** skip hidden folders and files, and ** doesn't
       go into a symbolic link to a folder. A folder named on its own, such as
       outgoing/, is searched to every depth, hidden folders and links included.
+      A folder listed that holds no PDF gives a warning, not a failure.
     required: true
   fail-on:
     description: "Lowest severity that fails the step: leak, warn or none. Empty means leak."
