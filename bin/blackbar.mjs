@@ -37,8 +37,9 @@ Options:
                      SARIF 2.1.0 log for all files, for GitHub code scanning).
   --sarif <file>     Also write a SARIF 2.1.0 log to <file>, next to the
                      normal output. Use --sarif=<file> for a name that
-                     starts with "-". A PDF is never written over, and
-                     - is refused: --format sarif prints the log.
+                     starts with "-". A PDF, or any file being
+                     checked, is never written over, and - is refused:
+                     --format sarif prints the log.
   --show-recovered   Include the recovered text (in JSON, SARIF and the plain
                      output). Handle the output like the unredacted document.
   --fail-on <level>  leak (default), warn or none. Exit 1 if any finding is at
@@ -156,17 +157,21 @@ const WRITE_ERRORS = {
   EROFS: 'the disk is read-only. Give a path on a writable disk.',
   ENOSPC: 'the disk is full. Free some space or give a path on another disk.',
   ISPDF: 'it is a PDF, and blackbar never writes over one. Give another name, such as results.sarif.',
+  CHECKED: 'it is one of the files being checked, and blackbar never writes over one. Give another name, such as results.sarif.',
 };
 
 // Whether file is a PDF already on disk ("%PDF-" in its first 1024 bytes,
-// where pdf.js looks for it): "--sarif a.pdf --" or "--sarif a.pdf b.pdf",
-// meant to check a.pdf, must not replace it with the log. Only a regular
-// file is read: reading a pipe (mkfifo, or >(gzip) and /dev/stdout on
-// Linux) waits for what blackbar itself would write, so it hung for good.
+// or a name ending in .pdf): "--sarif a.pdf --" or "--sarif a.pdf b.pdf",
+// meant to check a.pdf, must not replace it with the log. pdf.js also reads
+// a PDF whose header comes later or is missing, so the name counts too.
+// Only a regular file is read: reading a pipe (mkfifo, or >(gzip) and
+// /dev/stdout on Linux) waits for what blackbar itself would write, so it
+// hung for good.
 function isPdfFile(file) {
   let fd;
   try {
     if (!statSync(file).isFile()) return false;
+    if (/\.pdf$/i.test(file)) return true;
     fd = openSync(file, 'r');
     const head = Buffer.alloc(1024);
     const n = readSync(fd, head, 0, head.length, 0);
@@ -176,6 +181,17 @@ function isPdfFile(file) {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+// A path as the disk names it, through links and letter case, or resolved
+// when it doesn't exist; expand() tells files apart the same way.
+function diskName(p) {
+  try { return realpathSync.native(p); } catch { return resolve(p); }
+}
+
+// Whether file is one of the paths in the set of disk names.
+function sameFile(file, set) {
+  return set.size > 0 && set.has(diskName(file));
 }
 
 const NO_PDF = 'No PDF files in this folder, so nothing in it was checked.';
@@ -357,8 +373,7 @@ function expand(paths) {
   const empty = new Set();
   const listed = new Set();
   const add = (p) => {
-    let key;
-    try { key = realpathSync.native(p); } catch { key = resolve(p); }
+    const key = diskName(p);
     if (listed.has(key)) return;
     listed.add(key);
     out.push(p);
@@ -441,8 +456,13 @@ function dropPage(title, page) {
 
 function plainSummary(file, report, verdict, showRecovered) {
   const lines = [`${TONE[verdict.tone](clean(verdict.line))}  ${clean(file)}`];
+  // The page column is as wide as this file's longest label, so "p.1000"
+  // lines up with "p.3" and "file".
+  const label = (f) => (f.page != null ? `p.${f.page}` : 'file');
+  const width = report.findings.reduce((w, f) => Math.max(w, label(f).length), 5);
+  const indent = ' '.repeat(width + 4);
   for (const f of report.findings) {
-    const where = (f.page != null ? `p.${f.page}` : 'file').padEnd(5);
+    const where = label(f).padEnd(width);
     const sev = (f.severity === 'leak' ? red : yellow)(f.severity.padEnd(4));
     // "on page N" in a title repeats the first column. Not after a colon,
     // where a title quotes a name from the file: an attachment named
@@ -450,7 +470,7 @@ function plainSummary(file, report, verdict, showRecovered) {
     const title = clean(dropPage(String(f.title), f.page));
     lines.push(`  ${where}  ${sev}  ${title}  ${dim(`(fix: ${clean(f.fix)})`)}`);
     if (showRecovered && typeof f.recovered === 'string' && f.recovered) {
-      for (const l of f.recovered.split(/\r?\n/)) lines.push(`         ${dim('|')} ${clean(l)}`);
+      for (const l of f.recovered.split(/\r?\n/)) lines.push(`${indent}${dim('|')} ${clean(l)}`);
     }
   }
   return lines.join('\n');
@@ -473,6 +493,8 @@ async function main() {
   const { verdictFor } = await import('../src/app.js');
 
   const json = opts.format === 'json';
+  // The files given to check, found by expand below, as the disk names them.
+  let checked = new Set();
   // Prints the SARIF log and writes it to --sarif; false if that file could
   // not be written.
   const emitSarif = (results, notifications) => {
@@ -480,6 +502,9 @@ async function main() {
     if (opts.format === 'sarif') process.stdout.write(log);
     if (opts.sarifFile != null) {
       try {
+        // A file just checked is never replaced by the log, whatever its
+        // name or header: "--sarif scan b.pdf" meant to check scan too.
+        if (sameFile(opts.sarifFile, checked)) throw Object.assign(new Error('checked'), { code: 'CHECKED' });
         if (isPdfFile(opts.sarifFile)) throw Object.assign(new Error('a PDF'), { code: 'ISPDF' });
         writeFileSync(opts.sarifFile, log);
       } catch (err) {
@@ -500,6 +525,7 @@ async function main() {
   }
 
   const { files, empty } = expand(opts.paths);
+  checked = new Set(files.filter((p) => p !== STDIN && !empty.has(p)).map(diskName));
   if (files.length === empty.size) {
     process.stderr.write('blackbar: no PDF files found in the given paths.\n');
     // Still a valid log, so a following upload-sarif step finds its file.

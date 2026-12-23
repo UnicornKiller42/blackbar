@@ -163,7 +163,8 @@ test('several files can be picked, and the report export stays on the device', (
   assert.match(app, /\.download = reportFileName\(/);
   assert.match(app, /navigator\.clipboard/);
   // The copy is confirmed in the live region, not only on the button.
-  assert.match(app, /el\.statusLive\.textContent = 'Report copied to the clipboard\.'/);
+  assert.match(app, /'Report copied to the clipboard\.'/);
+  assert.match(app, /el\.statusLive\.textContent = el\.statusLive\.textContent === said/);
   assert.match(app, /crypto\?\.subtle/);
 });
 

@@ -382,6 +382,9 @@ export function batchStatusLine(entries, ms, leftOut = {}) {
 // Report export (Markdown)
 // ---------------------------------------------------------------------------
 
+/** The status when Copy as text can't reach the clipboard. */
+const COPY_FAILED = "Couldn't copy to the clipboard. Use Download report instead.";
+
 const STATUS_LABEL = { leak: 'Leak', warn: 'Warning', pass: 'Passed', na: 'Not applicable' };
 
 /**
@@ -739,20 +742,36 @@ function init() {
   });
 
   let copyTimer = 0;
+  // What the bar said before a failed copy put its message there.
+  let beforeCopyFailed = null;
   el.copyBtn.addEventListener('click', async () => {
     const text = reportText();
     if (!text) return;
     try {
       if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
       await navigator.clipboard.writeText(text);
+      // A copy that works after one that failed takes the failure off the
+      // bar, which otherwise still said "Couldn't copy" next to "Copied".
+      if (beforeCopyFailed && el.status.textContent === COPY_FAILED) {
+        setStatus(beforeCopyFailed.text, beforeCopyFailed.tone, { announce: false });
+      }
+      beforeCopyFailed = null;
       el.copyBtn.textContent = 'Copied';
       // A screen reader does not reliably read out a focused button's new
       // label, so say it in the live region too, leaving the bar as it is.
-      if (el.statusLive) el.statusLive.textContent = 'Report copied to the clipboard.';
+      // A live region whose text does not change may not be read again, so
+      // a second copy in a row adds a no-break space nobody sees.
+      const said = 'Report copied to the clipboard.';
+      if (el.statusLive) el.statusLive.textContent = el.statusLive.textContent === said ? `${said}\u00a0` : said;
       clearTimeout(copyTimer);
       copyTimer = setTimeout(() => { el.copyBtn.textContent = 'Copy as text'; }, 1500);
     } catch {
-      setStatus("Couldn't copy to the clipboard. Use Download report instead.", 'error');
+      if (el.status.textContent !== COPY_FAILED) {
+        beforeCopyFailed = { text: el.status.textContent, tone: el.status.dataset.tone || '' };
+      }
+      setStatus(COPY_FAILED, 'error', { announce: false });
+      // A second failure in a row is read out too, as a second copy is.
+      if (el.statusLive) el.statusLive.textContent = el.statusLive.textContent === COPY_FAILED ? `${COPY_FAILED}\u00a0` : COPY_FAILED;
     }
   });
 
@@ -943,7 +962,9 @@ function init() {
       // A Hebrew or Arabic name reads right to left and is cut at its own end.
       name.dir = 'auto';
       name.title = showBidi(entry.name);
-      row.append(glyph, name, span('file-sum', s.text));
+      // A screen reader runs the row's spans together ("case-file.pdf2
+      // leaks"): a hidden comma parts the name from the summary.
+      row.append(glyph, name, span('visually-hidden', ', '), span('file-sum', s.text));
       row.addEventListener('click', () => {
         userPicked = true;
         selectEntry(entry.id);
@@ -1179,9 +1200,11 @@ function init() {
     const target = li.querySelector(`.finding-head[data-index="${index}"]`);
     if (target) {
       // The page is already showing this outline: focus without scrolling it.
+      // The focus event fires during focus(), or not at all when the finding
+      // already has focus, so the flag is cleared straight after either way.
       quietFocus = index;
       target.focus({ preventScroll: true });
-      if (document.activeElement !== target) quietFocus = -1;
+      quietFocus = -1;
       target.scrollIntoView({ block: 'nearest' });
     }
   }
