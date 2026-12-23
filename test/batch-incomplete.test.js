@@ -48,7 +48,7 @@ test('the batch status line counts files read only in part', () => {
   assert.equal(batchStatusLine([clean(0), cut(1), clean(2)], 2140), 'Checked 3 files (3 pages) in 2.1 s. 1 check incomplete');
   assert.equal(batchStatusLine([cut(0), cut(1), clean(2)], 2140), 'Checked 3 files (3 pages) in 2.1 s. 2 checks incomplete');
   // After the files that couldn't be checked.
-  assert.equal(batchStatusLine([cut(0), { state: 'error' }], 10), "Checked 2 files (1 page) in under 0.1 s. 1 couldn't be checked. 1 check incomplete");
+  assert.equal(batchStatusLine([cut(0), { state: 'error' }], 10), "Checked 1 of 2 files (1 page) in under 0.1 s. 1 couldn't be checked. 1 check incomplete");
   // Each of the five warnings counts; ordinary warnings and leaks do not.
   const titles = ['Page 2 is damaged and could only be read in part', 'Page 1 nests content too deep to read in full', 'Page 3 has too many drawing instructions to read', 'Pages left out of the page count'];
   assert.match(batchStatusLine(titles.map((t, i) => done(`p-${i}.pdf`, i, [warn(t)])), 10), /\. 4 checks incomplete$/);

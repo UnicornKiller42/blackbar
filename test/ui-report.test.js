@@ -56,7 +56,7 @@ test('files are ordered worst first, ties in the order given', opts, () => {
 
 test('batch status line counts files, pages and failures', opts, () => {
   const entries = [done('a.pdf', 0, [], 3), done('b.pdf', 1, [], 4), { state: 'error' }];
-  assert.equal(app.batchStatusLine(entries, 2140), "Checked 3 files (7 pages) in 2.1 s. 1 couldn't be checked");
+  assert.equal(app.batchStatusLine(entries, 2140), "Checked 2 of 3 files (7 pages) in 2.1 s. 1 couldn't be checked");
   assert.equal(app.batchStatusLine(entries.slice(0, 1), 10), 'Checked 1 file (3 pages) in under 0.1 s');
 });
 

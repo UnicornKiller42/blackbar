@@ -214,6 +214,47 @@ export async function pickPdfs(files) {
   return files.filter((_, i) => keep[i]);
 }
 
+/** What the page says when a folder is dropped on it. */
+export const FOLDER_TEXT = "This is a folder, and blackbar opens only files. Drop or open the PDFs inside it instead.";
+
+/** What the page says when one folder or several are dropped alone. */
+export function folderText(n) {
+  return n === 1 ? FOLDER_TEXT : `These ${n} are folders, and blackbar opens only files. Drop or open the PDFs inside them instead.`;
+}
+
+/** The headline above it: a folder is not a file that couldn't be checked. */
+export function folderHeadline(n) {
+  return n === 1 ? "A folder can't be checked" : "Folders can't be checked";
+}
+
+/**
+ * Dropped files split into folders and files. A browser gives a dropped
+ * folder as a file of size 0 with no type that can't be read; the drop's
+ * items of kind 'file', in the order of the files, say which are folders
+ * where the browser can tell (webkitGetAsEntry). Without them, or when
+ * they don't line up with the files, every one stays a file.
+ */
+export function splitFolders(files, items = []) {
+  const entries = Array.from(items || []).filter((it) => it?.kind === 'file');
+  const isFolder = (i) => {
+    if (entries.length !== files.length) return false;
+    try {
+      return entries[i].webkitGetAsEntry?.()?.isDirectory === true;
+    } catch {
+      return false;
+    }
+  };
+  const out = { files: [], folders: [] };
+  files.forEach((f, i) => (isFolder(i) ? out.folders : out.files).push(f));
+  return out;
+}
+
+/** A file that couldn't be read; one of size 0 with no type may be a folder. */
+export function openFailText(file) {
+  const text = "This file couldn't be opened.";
+  return file?.size === 0 && !file?.type ? `${text} If it's a folder, drop or open the PDFs inside it instead.` : text;
+}
+
 /**
  * Open one picked file. The open is claimed before the file is read, so a
  * big file that finishes reading after a newer open is dropped, not shown.
@@ -283,19 +324,37 @@ export function orderFiles(entries) {
     .map((x) => x.entry);
 }
 
+/** Dropped with the files opened but not checked: other files, and folders. */
+export function leftOutText({ notPdf = 0, folders = 0 } = {}) {
+  const parts = [];
+  if (notPdf) parts.push(`${plural(notPdf, 'file')} left out, not ${notPdf === 1 ? 'a PDF' : 'PDFs'}`);
+  if (folders) parts.push(`${plural(folders, 'folder')} left out`);
+  return parts.join('. ');
+}
+
+/** A status line or sentence with the dropped files left out added. */
+export function withLeftOut(text, leftOut) {
+  const left = leftOutText(leftOut);
+  if (!left) return text;
+  return /\.$/.test(text) ? `${text} ${left}.` : `${text}. ${left}`;
+}
+
 /** Status line once a batch of files is done. */
-export function batchStatusLine(entries, ms) {
+export function batchStatusLine(entries, ms, leftOut = {}) {
   const done = entries.filter((e) => e.state === 'done' && e.report);
   const failed = entries.length - done.length;
-  if (!done.length && failed) return `None of the ${plural(failed, 'file')} could be checked. Pick one in the list to see why`;
+  const left = leftOutText(leftOut) ? `. ${leftOutText(leftOut)}` : '';
+  if (!done.length && failed) return `None of the ${plural(failed, 'file')} could be checked${left}. Pick one in the list to see why`;
   const pages = done.reduce((sum, e) => sum + (e.report.pageCount ?? (e.report.pages || []).length), 0);
   const time = ms < 50 ? 'under 0.1 s' : `${(ms / 1000).toFixed(1)} s`;
-  let line = `Checked ${plural(entries.length, 'file')} (${plural(pages, 'page')}) in ${time}`;
+  // Only the files actually checked; the rest are named after the time.
+  const files = failed ? `${done.length} of ${plural(entries.length, 'file')}` : plural(entries.length, 'file');
+  let line = `Checked ${files} (${plural(pages, 'page')}) in ${time}`;
   if (failed) line += `. ${failed} couldn't be checked`;
   // Files the list shows as "Check incomplete" (read only in part, no leak).
   const incomplete = done.filter((e) => fileSummary(e).incomplete).length;
   if (incomplete) line += `. ${plural(incomplete, 'check')} incomplete`;
-  return line;
+  return line + left;
 }
 
 // ---------------------------------------------------------------------------
@@ -551,23 +610,32 @@ function init() {
 
   /** One PDF opens as before; two or more PDFs are checked one after another. */
   let picks = 0;
-  async function openFiles(files) {
-    if (!files.length) return;
+  async function openFiles(files, folders = []) {
+    if (!files.length) {
+      if (!folders.length) return;
+      ++picks;
+      nextRun();
+      endBatch();
+      const n = folders.length;
+      showError(n === 1 ? folders[0].name : plural(n, 'folder'), folderText(n), folderHeadline(n));
+      return;
+    }
     const pick = ++picks;
     const at = run;
     const pdfs = files.length > 1 ? await pickPdfs(files) : files;
     if (pick !== picks || at !== run) return;   // a newer open came first
-    if (pdfs.length > 1) checkMany(pdfs);
-    else openFile(pdfs[0] || files[0]);
+    if (pdfs.length > 1) checkMany(pdfs, { notPdf: files.length - pdfs.length, folders: folders.length });
+    // One file opens on its own; the status says what else was left out.
+    else openFile(pdfs[0] || files[0], { notPdf: files.length - 1, folders: folders.length });
   }
 
-  function openFile(file) {
+  function openFile(file, leftOut = {}) {
     return openPicked(file, {
       claim: () => { const mine = nextRun(); endBatch(); return mine; },
       isCurrent: (mine) => mine === run,
       busy: () => showBusy(file.name, 'Reading file…'),
-      fail: () => showError(file.name, "This file couldn't be opened."),
-      done: (bytes) => check(bytes, file.name),
+      fail: () => showError(file.name, withLeftOut(openFailText(file), leftOut)),
+      done: (bytes) => check(bytes, file.name, leftOut),
     });
   }
 
@@ -612,7 +680,8 @@ function init() {
     e.preventDefault();
     dragDepth = 0;
     el.body.classList.remove('is-dragging');
-    openFiles(Array.from(e.dataTransfer.files || []));
+    const dropped = splitFolders(Array.from(e.dataTransfer.files || []), e.dataTransfer.items);
+    openFiles(dropped.files, dropped.folders);
   });
 
   // ---- recovered text toggle ---------------------------------------------
@@ -711,9 +780,9 @@ function init() {
     setStatus(text);
   }
 
-  function showError(name, message) {
+  function showError(name, message, line = "This file couldn't be checked") {
     showWorkspace(name);
-    clearPanel('none', "This file couldn't be checked", message);
+    clearPanel('none', line, message);
     // The verdict area is a live region and already says this, in full.
     setStatus(message, 'error', { announce: false });
   }
@@ -735,7 +804,7 @@ function init() {
     return { report: result, sha, ms };
   }
 
-  async function check(bytes, name) {
+  async function check(bytes, name, leftOut = {}) {
     const mine = nextRun();
     endBatch();
     showBusy(name, 'Reading file…');
@@ -746,15 +815,16 @@ function init() {
         if (mine === run && total) setStatus(progressText(done, total), '', { announce: done === total - 1 || due() });
       });
     } catch (err) {
-      if (mine === run) showError(name, err.message);
+      if (mine === run) showError(name, withLeftOut(err.message, leftOut));
       return;
     }
     if (mine !== run) return;
     report = res.report;
     renderReport(res.report);
     setExport({ name, ...res });
-    setStatus(statusLine(res.report, res.ms));
-    await showPages(bytes, res.report, () => mine === run, statusLine(res.report, res.ms));
+    const done = withLeftOut(statusLine(res.report, res.ms), leftOut);
+    setStatus(done);
+    await showPages(bytes, res.report, () => mine === run, done);
   }
 
   async function showPages(bytes, r, stillMine, okStatus) {
@@ -777,7 +847,7 @@ function init() {
     el.fileList.replaceChildren();
   }
 
-  async function checkMany(files) {
+  async function checkMany(files, leftOut = {}) {
     const mine = nextRun();
     view++;
     const list = files.map((file, index) => ({ id: index, index, name: file.name, file, state: 'queued', report: null, sha: '', ms: 0, error: '' }));
@@ -804,7 +874,7 @@ function init() {
         bytes = new Uint8Array(await entry.file.arrayBuffer());
       } catch {
         if (mine !== run) return;
-        Object.assign(entry, { state: 'error', error: "This file couldn't be opened." });
+        Object.assign(entry, { state: 'error', error: openFailText(entry.file) });
         renderFiles();
         continue;
       }
@@ -823,7 +893,7 @@ function init() {
       renderFiles();
     }
 
-    setStatus(batchStatusLine(list, performance.now() - t0));
+    setStatus(batchStatusLine(list, performance.now() - t0, leftOut));
     if (!userPicked) {
       const first = orderFiles(list)[0];
       if (first) await selectEntry(first.id, { keepStatus: true });

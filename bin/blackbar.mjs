@@ -155,10 +155,13 @@ const WRITE_ERRORS = {
 
 // Whether file is a PDF already on disk ("%PDF-" in its first 1024 bytes,
 // where pdf.js looks for it): "--sarif a.pdf --" or "--sarif a.pdf b.pdf",
-// meant to check a.pdf, must not replace it with the log.
+// meant to check a.pdf, must not replace it with the log. Only a regular
+// file is read: reading a pipe (mkfifo, or >(gzip) and /dev/stdout on
+// Linux) waits for what blackbar itself would write, so it hung for good.
 function isPdfFile(file) {
   let fd;
   try {
+    if (!statSync(file).isFile()) return false;
     fd = openSync(file, 'r');
     const head = Buffer.alloc(1024);
     const n = readSync(fd, head, 0, head.length, 0);
