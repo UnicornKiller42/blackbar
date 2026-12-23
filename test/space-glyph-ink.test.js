@@ -58,3 +58,15 @@ test('control: spaces and Type3 glyphs that paint nothing under a box are not te
   assert.deepEqual(underBox(await run(onePage(helv, '        '))), []);
   assert.deepEqual(underBox(await run(onePage(type3('/nil /sq'), '    '))), []);
 });
+
+test('control: a Type3 code with no glyph procedure draws nothing, so it stays a space', async () => {
+  // Code 32 is /space, which the font has no procedure for.
+  const font = (pdf) => {
+    const sq = pdf.add(stream('', '700 0 0 0 600 700 d1 0 0 600 700 re f'));
+    return pdf.add(`<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /sq ${sq} 0 R >> /Encoding << /Type /Encoding /Differences [32 /space /sq] >> /FirstChar 32 /LastChar 33 /Widths [250 700] >>`);
+  };
+  assert.deepEqual(underBox(await run(onePage(font, '    '))), []);
+  // Between two glyphs that paint, it still parts the words.
+  const [[, s]] = underBox(await run(onePage(font, '! !')));
+  assert.equal(s.replace(/\s+/g, ' '), '! !');
+});

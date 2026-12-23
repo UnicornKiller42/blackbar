@@ -1004,17 +1004,24 @@ async function loadPage(pdfjs, doc, n, ocConfig, docBands, raw = null) {
 // Once a page's own checks have run, the checks on the whole file (Text
 // outside the page, Attachments, Earlier versions, page thumbnails) only
 // need its runs' text, boxes and colours, its covers and its annotations:
-// the glyphs, which take most of the memory, are dropped.
+// the glyphs, which take most of the memory, are dropped. What lineJoins
+// needs of each run is kept in one array for the page, not an array per
+// run: a typed array per run took about 400 bytes, as much again as the
+// rest of the run.
 function slimPage(p) {
   if (p.slim) return;
   p.slim = true;
-  p.glyphs = [];
-  for (const r of p.runs) {
+  const ends = new Float32Array(p.runs.length * END_SIZE);
+  p.runs.forEach((r, k) => {
     // Whether its line runs up or down the page, which barLine still needs.
     r.side = runsSideways(r);
+    if (!lineEnds(r, p.glyphs, ends, k * END_SIZE)) ends[k * END_SIZE] = NaN;
+    r.ends = k;
     r.glyphs = null;
     r.m = null;
-  }
+  });
+  p.ends = ends;
+  p.glyphs = [];
 }
 
 const ANNOT_WIDGET = 20; // pdf.js AnnotationType.WIDGET
@@ -6545,11 +6552,44 @@ const linkWords = (u) => {
 // Text folded for comparing: NFKC (ligatures, Kangxi radicals, Arabic
 // presentation forms and full-width letters become their plain letters),
 // Persian letter forms folded to the Arabic ones, and case folded.
-// Invisible format characters (soft hyphens, zero-width spaces and
-// joiners, word joiners, direction marks) are dropped first, so they do
-// not split a word in two.
+// Invisible format characters (soft hyphens, zero-width joiners, word
+// joiners, direction marks) are dropped first, so they do not split a word
+// in two. A zero-width space is kept: it marks where one word ends in
+// Thai and other scripts written without spaces, so keysOf reads it as a
+// break and joins the words on either side as well. The German sharp s
+// (ß, and ẞ in capitals) is folded to "ss", so "Strauß" matches
+// "STRAUSS", and a curly or modifier
+// letter apostrophe (U+2018, U+2019, U+02BC) to a straight one, so
+// "OʼBrien" matches "O'Brien". Only the form compared changes: what is
+// reported is the text as the file has it (see foldAt for finding a word
+// in it again).
 const PERSIAN = { '\u06cc': '\u064a', '\u06a9': '\u0643', '\u06be': '\u0647', '\u0649': '\u064a' };
-const fold = (s) => s.replace(/\p{Cf}/gu, '').normalize('NFKC').replace(/[\u06cc\u06a9\u06be\u0649]/g, (c) => PERSIAN[c]).toLowerCase().normalize('NFKC');
+const fold = (s) =>
+  s
+    .replace(/(?!\u200b)\p{Cf}/gu, '')
+    .normalize('NFKC')
+    .replace(/[\u06cc\u06a9\u06be\u0649]/g, (c) => PERSIAN[c])
+    .toLowerCase()
+    .normalize('NFKC')
+    .replace(/\u00df/g, 'ss')
+    .replace(/[\u2018\u2019\u02bc]/g, "'");
+// A text folded as above, with the index in s that each character of the
+// folded text comes from. Folding can change the length ("ß" gives "ss", a
+// soft hyphen gives nothing), so an index in the folded text is not one in
+// s. Each letter is folded with the marks after it, so the marks of a
+// decomposed letter compose with it as in fold(s). A zero-width space is
+// dropped too, so a word joined across one is found.
+const foldAt = (s) => {
+  let out = '';
+  const at = [];
+  for (const m of s.matchAll(/\P{M}\p{M}*|\p{M}+/gu)) {
+    const f = fold(m[0]).replace(/\u200b/g, '');
+    for (let j = 0; j < f.length; j++) at.push(m.index);
+    out += f;
+  }
+  at.push(s.length);
+  return [out, at];
+};
 // The same with everything but letters, marks and digits removed, so words
 // split across text runs, hyphenated across lines or written without
 // spaces (Chinese, Japanese, Thai) can be found inside it.
@@ -6571,11 +6611,38 @@ const tokenKey = (w) => {
   }
   return k;
 };
-const keysOf = (s) => {
+// A zero-width space breaks words, and the words on either side count
+// joined as well: "Whit<ZWSP>lock" gives "whit", "lock" and "whitlock".
+// With more than one, the whole run counts joined, and so does each two
+// words side by side: "Dana<ZWSP>Whit<ZWSP>lock" gives "whitlock" too.
+// links, when given, gets in links.halves each such part with the joined
+// words it is in, and in links.parts each joined word with its parts.
+const keysOf = (s, links = null) => {
   const out = [];
-  for (const w of fold(s).split(/[^\p{L}\p{M}\p{N}'’-]+/u)) {
-    const t = tokenKey(w);
-    if (t) out.push(t);
+  for (const w of fold(s).split(/[^\p{L}\p{M}\p{N}'’\u200b-]+/u)) {
+    const pieces = w.split('\u200b').filter(Boolean);
+    for (const p of pieces) {
+      const t = tokenKey(p);
+      if (t) out.push(t);
+    }
+    if (pieces.length < 2) continue;
+    const runs = [[0, pieces.length]];
+    if (pieces.length > 2) for (let i = 1; i < pieces.length; i++) runs.push([i - 1, i + 1]);
+    for (const [from, to] of runs) {
+      const t = tokenKey(pieces.slice(from, to).join(''));
+      if (!t) continue;
+      out.push(t);
+      if (!links) continue;
+      const parts = [];
+      for (let i = from; i < to; i++) {
+        const h = tokenKey(pieces[i]);
+        if (!h) continue;
+        parts.push(h);
+        if (!links.halves.has(h)) links.halves.set(h, new Set());
+        links.halves.get(h).add(t);
+      }
+      if (!links.parts.has(t)) links.parts.set(t, parts);
+    }
   }
   return out;
 };
@@ -6588,6 +6655,131 @@ const partsOf = (k) => {
   for (const w of k.replace(/['’]s$/u, '').split(/['’-]+/u)) {
     const t = w && w !== k ? tokenKey(w) : null;
     if (t) out.push(t);
+  }
+  return out;
+};
+// A word hyphenated across two lines ("Whit-" ending one line, "lock"
+// starting the next) is two words in the text: the runs give it joined
+// ("Whitlock"), so it can be compared with the word written whole. Only a
+// hyphen (ASCII, soft or U+2010) after a letter at the end of a run, with
+// a letter starting the next run one line further on and further back,
+// counts as a line break; "well-known" inside a line is not joined.
+// Lines are measured along the text and across it (the run's matrix), so
+// text turned by a matrix (a landscape page drawn turned) is joined too,
+// and from the letters themselves, not the run's box, which takes in a
+// space before or after them. Runs drawn flush one after the other on a
+// line are read as one piece: a word drawn a letter or a few at a time,
+// or with its hyphen on its own.
+// Returns the boxes of the last letter before the break and the first
+// after it, and the joined word.
+// A zero-width space ends the word as a space does (see keysOf), so the
+// joined word takes only the letters after the last one on the first
+// line and before the first one on the next.
+const LINE_HYPHEN = /([^\s\u200b]*\p{L}\p{M}*)[-\u00ad\u2010]\s*$/u;
+const LINE_START = /^\s*(\p{L}[^\s\u200b]*)/u;
+// What lineJoins needs of a run, kept when its glyphs are dropped (see
+// slimPage): the unit vectors along its line and up across it, the way
+// its letters go along the line (-1 under a negative font size, 0 when
+// one glyph does not tell), and the boxes of its first and last glyph
+// drawn and of its first and last letter (NaN when it has none: a hyphen
+// drawn on its own). Written into out from slot at; null for a run with
+// nothing drawn or a matrix that flattens its glyphs.
+const lineEnds = (r, glyphs, out = new Float32Array(END_SIZE), at = 0) => {
+  const m = r.m;
+  const lu = m ? Math.hypot(m[0], m[1]) : 0, ln = m ? Math.hypot(m[2], m[3]) : 0;
+  if (!(lu > 0 && ln > 0)) return null;
+  let first = null, last = null, firstLetter = null, lastLetter = null;
+  for (const i of r.glyphs || []) {
+    const g = glyphs[i];
+    if (!g?.box || g.space) continue;
+    first ??= g;
+    last = g;
+    if (/\p{L}/u.test(g.ch)) {
+      firstLetter ??= g;
+      lastLetter = g;
+    }
+  }
+  if (!first) return null;
+  const ux = m[0] / lu, uy = m[1] / lu;
+  const [fx, fy] = center(first.box), [lx, ly] = center(last.box);
+  out.set([ux, uy, m[2] / ln, m[3] / ln, Math.sign((lx - fx) * ux + (ly - fy) * uy)], at);
+  for (const [slot, g] of [[END_FIRST, first], [END_LAST, last], [END_FIRST_LETTER, firstLetter], [END_LAST_LETTER, lastLetter]]) {
+    if (g) out.set(g.box, at + slot);
+    else out.fill(NaN, at + slot, at + slot + 4);
+  }
+  return out;
+};
+// Slots of lineEnds, and how many it takes.
+const END_FIRST = 5, END_LAST = 9, END_FIRST_LETTER = 13, END_LAST_LETTER = 17, END_SIZE = 21;
+// Run r's lineEnds: kept in its page's p.ends once the page is slimmed.
+const endsOf = (r, p) => {
+  if (!p.ends) return lineEnds(r, p.glyphs || []);
+  const at = r.ends * END_SIZE;
+  return Number.isInteger(at) && !Number.isNaN(p.ends[at]) ? p.ends.subarray(at, at + END_SIZE) : null;
+};
+const lineJoins = (runs, p) => {
+  const dot = (x0, y0, x1, y1) => x0 * x1 + y0 * y1;
+  const mid = (e, i) => [(e[i] + e[i + 2]) / 2, (e[i + 1] + e[i + 3]) / 2];
+  // How far a box reaches along the unit vector (ux, uy).
+  const reach = (e, i, ux, uy) => Math.abs(ux) * (e[i + 2] - e[i]) + Math.abs(uy) * (e[i + 3] - e[i + 1]);
+  const pieces = [];
+  let cur = null;
+  for (const r of runs) {
+    const e = endsOf(r, p);
+    const h = r.size;
+    const str = r.words ?? r.str;
+    // A run of spaces alone, drawn after the hyphen or before the next
+    // line's first word, parts the piece before from what follows on its
+    // line, but breaks no line.
+    if (!e && /^\s*$/.test(str)) {
+      if (cur) cur.str += str;
+      continue;
+    }
+    // A run with nothing drawn, or one with no size, breaks the chain.
+    if (!e || !(h > 0)) {
+      if (cur) pieces.push(cur, null);
+      cur = null;
+      continue;
+    }
+    const [ux, uy, nx, ny] = e;
+    // Flush against the piece before on its line, as checkOutside reads
+    // runs: no space between and at most 0.15 of the font size apart.
+    if (cur && !/\s$/.test(cur.str) && !/^\s/.test(str) && dot(ux, uy, cur.e[0], cur.e[1]) > 0.99) {
+      const [ax, ay] = mid(cur.e, END_LAST), [bx, by] = mid(e, END_FIRST);
+      const gap = dot(bx - ax, by - ay, ux, uy) * cur.dir - (reach(cur.e, END_LAST, ux, uy) + reach(e, END_FIRST, ux, uy)) / 2;
+      if (Math.abs(dot(bx - ax, by - ay, nx, ny)) < 0.2 * h && gap < 0.15 * h && gap > -h) {
+        cur.str += str;
+        const next = cur.e.slice();
+        next.set(e.subarray(END_LAST, END_LAST + 4), END_LAST);
+        if (Number.isNaN(next[END_FIRST_LETTER])) next.set(e.subarray(END_FIRST_LETTER, END_FIRST_LETTER + 4), END_FIRST_LETTER);
+        if (!Number.isNaN(e[END_LAST_LETTER])) next.set(e.subarray(END_LAST_LETTER, END_LAST_LETTER + 4), END_LAST_LETTER);
+        cur.e = next;
+        // A piece begun with one glyph takes the way from its first glyph
+        // to the last.
+        if (!cur.told) {
+          const [fx, fy] = mid(next, END_FIRST);
+          cur.dir = Math.sign(dot(bx - fx, by - fy, ux, uy)) || cur.dir;
+        }
+        continue;
+      }
+    }
+    if (cur) pieces.push(cur);
+    // One glyph does not tell the way the letters go: forward.
+    cur = { str, e, h, dir: e[4] || 1, told: e[4] !== 0 };
+  }
+  if (cur) pieces.push(cur);
+  const out = [];
+  for (let i = 1; i < pieces.length; i++) {
+    const a = pieces[i - 1], b = pieces[i];
+    if (!a || !b || Number.isNaN(a.e[END_LAST_LETTER]) || Number.isNaN(b.e[END_FIRST_LETTER]) || dot(a.e[0], a.e[1], b.e[0], b.e[1]) < 0.99) continue;
+    const end = LINE_HYPHEN.exec(a.str);
+    const start = LINE_START.exec(b.str);
+    if (!end || !start) continue;
+    const h = b.h;
+    const [ax, ay] = mid(a.e, END_LAST), [bx, by] = mid(b.e, END_FIRST);
+    const down = -dot(bx - ax, by - ay, a.e[2], a.e[3]);
+    if (!(down > 0.5 * h && down < 2.5 * h && dot(bx - ax, by - ay, a.e[0], a.e[1]) * a.dir < -h)) continue;
+    out.push({ a: Array.from(a.e.subarray(END_LAST_LETTER, END_LAST_LETTER + 4)), b: Array.from(b.e.subarray(END_FIRST_LETTER, END_FIRST_LETTER + 4)), word: end[1] + start[1] });
   }
   return out;
 };
@@ -6623,6 +6815,15 @@ const repeats = (drawn, said) => {
   return drawn.toLowerCase().split(/\s+/).every((w) => words.has(w));
 };
 
+// Invisible text (mode 3) that checkOutside does not read as shown: all of
+// it but OCR text over a scanned image.
+const unreadInvisible = (r, p) => {
+  if (r.mode % 4 !== 3) return false;
+  if (r.annot != null || !r.box) return true;
+  const [cx, cy] = center(r.box);
+  return !p.images.some((im) => contains(im.box, cx, cy));
+};
+
 async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // Words a reader sees: the page content and the appearances of
   // annotations that are not hidden. Text under boxes is in here too; it is
@@ -6638,19 +6839,17 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // counts as often as the reading that shows it most.
   const visible = new Map();
   const shownParts = [];
+  const pageJoins = new Map(); // page -> words hyphenated across lines, read from all its runs
   for (const p of pages) {
     const shown = new Set(p.annotations.filter((a) => !((a.annotationFlags || 0) & HIDDEN_ANNOT)).map((a) => a.id));
     const parts = [];
     const plain = [];
     const joins = []; // the two pieces on either side of each spacing break, joined
+    const read = []; // the runs read, for words hyphenated across lines
     let prev = null;
     for (const r of p.runs) {
       if (r.ocHidden) continue;
-      if (r.mode % 4 === 3) {
-        if (r.annot != null || !r.box) continue;
-        const [cx, cy] = center(r.box);
-        if (!p.images.some((im) => contains(im.box, cx, cy))) continue;
-      }
+      if (unreadInvisible(r, p)) continue;
       if (r.annot != null && !shown.has(r.annot)) continue;
       const str = r.words ?? r.str;
       const h = r.size || 0;
@@ -6663,8 +6862,14 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       for (const i of r.gapAt || []) joins.push(/\S*$/.exec(str.slice(0, i))[0] + /^\S*/.exec(str.slice(i + 1))[0]);
       parts.push(flush ? str : ` ${str}`);
       plain.push(r.str);
+      read.push(r);
       prev = r;
     }
+    // An invisible run the reading skips draws nothing between the lines:
+    // the other runs are read for joins without it, as with a run of spaces,
+    // and the invisible runs on their own, so their text joins only with
+    // each other.
+    pageJoins.set(p, [...lineJoins(p.runs.filter((r) => !unreadInvisible(r, p)), p), ...lineJoins(p.runs.filter((r) => unreadInvisible(r, p)), p)]);
     const all = parts.join('');
     const page = new Map();
     // Read in reading order, as recovered text and properties are.
@@ -6673,6 +6878,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       countInto(m, text);
       for (const [k, n] of m) if (n > (page.get(k) || 0)) page.set(k, n);
     }
+    // A word hyphenated across lines counts joined as well. No reading
+    // above has it joined, so it adds to the count of the word written
+    // whole elsewhere on the page.
+    for (const j of lineJoins(read, p)) for (const k of keysOf(j.word)) page.set(k, (page.get(k) || 0) + 1);
     for (const [k, n] of page) visible.set(k, (visible.get(k) || 0) + n);
     shownParts.push(squash(logicalOrder(all)));
   }
@@ -6691,6 +6900,26 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   const hidden = new Map();
   for (const f of [...byChecks['under-box'], ...byChecks.unapplied, ...byChecks.hidden]) {
     if (f.severity === 'leak' && typeof f.recovered === 'string') countInto(hidden, f.recovered);
+  }
+  // A word hyphenated across two lines whose end of the one line and
+  // start of the next are both hidden also counts joined, besides its two
+  // halves: "Whit-" and "lock" under boxes hide "Whitlock". The page
+  // reading above counts the joined word too, so one shown in the open
+  // still gives nothing away.
+  const hiddenAt = new Map(); // page number -> boxes of hidden text
+  for (const f of [...byChecks['under-box'], ...byChecks.unapplied, ...byChecks.hidden]) {
+    if (f.severity !== 'leak' || typeof f.recovered !== 'string' || !f.rect) continue;
+    if (!hiddenAt.has(f.page)) hiddenAt.set(f.page, []);
+    hiddenAt.get(f.page).push(...(f.rects || [f.rect]));
+  }
+  for (const [p, list] of pageJoins) {
+    const boxes = hiddenAt.get(p.n);
+    if (!boxes) continue;
+    const inside = (x, y) => boxes.some((b) => contains(b, x, y));
+    for (const { a, b, word } of list) {
+      if (!inside(...center(a)) || !inside(...center(b))) continue;
+      for (const k of keysOf(word)) hidden.set(k, (hidden.get(k) || 0) + 1);
+    }
   }
   const secret = new Set([...hidden].filter(([k, n]) => (visible.get(k) || 0) <= n).map(([k]) => k));
   // Hidden words that are only ever a label in the covered text ("Spouse"
@@ -6736,8 +6965,19 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // mark, which Unapplied redactions reports already. A script is read by
     // its string literals only.
     const words = source === 'uri' ? linkWords(text) : source === 'script' || source === 'action' ? scriptStrings(value) : text;
-    const keys = keysOf(words).filter((k) => !under?.includes(k));
+    const links = { halves: new Map(), parts: new Map() };
+    const keys = keysOf(words, links).filter((k) => !under?.includes(k));
     if (!keys.length) return true;
+    // Part of a word joined across a zero-width space counts as shown when
+    // the joined word is ("wit<ZWSP>ness" for "witness"), and the joined
+    // word when its parts are, as words with a space between would
+    // ("noon<ZWSP>witness" for "noon" and "witness").
+    const shownOrJoined = (k, loose = false) => {
+      if (isShown(k, loose)) return true;
+      for (const j of links.halves.get(k) || []) if (isShown(j, loose)) return true;
+      const parts = links.parts.get(k);
+      return !!parts?.length && parts.every((x) => isShown(x, loose));
+    };
     let leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
     if (leakOnly) {
       const named = source === 'fieldName' || source === 'tooltip';
@@ -6745,7 +6985,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     }
     let covers = false;
     if (onBox && !leak.length) {
-      const words = [...new Set(keys.filter((k) => !COVER_LABEL.test(k) && !(source === 'redact' && REDACT_REASON.test(k)) && !isShown(k)))];
+      const words = [...new Set(keys.filter((k) => !COVER_LABEL.test(k) && !(source === 'redact' && REDACT_REASON.test(k)) && !shownOrJoined(k)))];
       if (words.length) {
         leak.push(...words);
         covers = true;
@@ -6766,7 +7006,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // label ("Name", "Date") does not count as repeating a hidden one.
     if (!leak.length && (leakOnly || source === 'dest' || source === 'meta' || source === 'redact')) return true;
     const loose = source === 'uri';
-    const shownKey = (k) => isShown(k, loose);
+    const shownKey = (k) => shownOrJoined(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
     items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, label, rect, leak, covers, miss: keys.filter((k) => !shownKey(k)) });
     return true;
@@ -7027,8 +7267,15 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // so the excerpt shows the word (a script often names it far in).
   const around = (s, words) => {
     if (s.length <= OUTSIDE_LEN) return s;
+    // The words are folded (see fold): one that lower case alone does not
+    // find, such as "strauss" in "Strauß", is looked for in the folded text
+    // and its place mapped back to s.
     const low = s.toLowerCase();
-    const at = Math.min(...words.map((w) => low.indexOf(w)).filter((i) => i >= 0));
+    let at = low.length === s.length ? Math.min(...words.map((w) => low.indexOf(w)).filter((i) => i >= 0)) : Infinity;
+    if (!Number.isFinite(at)) {
+      const [folded, from] = foldAt(s);
+      at = Math.min(...words.map((w) => folded.indexOf(w)).filter((i) => i >= 0).map((i) => from[i]));
+    }
     if (!Number.isFinite(at) || at < OUTSIDE_LEN - 60) return cut(s);
     const from = Math.max(0, Math.min(at - 100, s.length - (OUTSIDE_LEN - 2)));
     const part = s.slice(from, from + OUTSIDE_LEN - 2);
@@ -8304,6 +8551,29 @@ function paintsNothing(objs, cs) {
   return kind === 'DeviceN' && Array.isArray(list) && list.length > 0 && list.every((v) => name(v) === 'None');
 }
 
+// Whether a viewer draws widget a from its value when the form has
+// /NeedAppearances true (see noInkText): a text field that is not a
+// password field, a list or combo box, a check box or a radio button.
+// /FT and /Ff are inherited from the field's parents. An /Ff that is not
+// a whole number 0 or more counts as no flags, as pdf.js reads it.
+function redrawnField(objs, a) {
+  const inherited = (key) => {
+    let node = a;
+    for (let up = 0; node instanceof Map && up < 32; up++) {
+      const v = entry(objs, node, key, RES_MAX);
+      if (v !== undefined) return v;
+      node = entry(objs, node, 'Parent', RES_MAX);
+    }
+    return undefined;
+  };
+  const ft = nameOf(inherited('FT'));
+  const ff = inherited('Ff');
+  const flags = Number.isInteger(ff) && ff >= 0 ? ff : 0;
+  if (ft === 'Tx') return !(flags & 0x2000); // Password
+  if (ft === 'Btn') return !(flags & 0x10000); // Pushbutton
+  return ft === 'Ch';
+}
+
 // Per text-showing operator of page `pageNum` (Tj, TJ, ' and ", in its
 // content and the forms it draws, in the order pdf.js reads them): [fill,
 // outline], each true when that colour paints nothing (paintsNothing), as
@@ -8359,6 +8629,17 @@ async function noInkText(raw, pageNum, annotNum = null) {
   };
   if (annotNum != null) {
     const a = objDict(objs, annotNum, RES_MAX);
+    // With /NeedAppearances true, pdf.js (and Acrobat) draw a form field
+    // from its value, /DA and /MK, not from the appearance stored for it:
+    // the colours of that appearance say nothing about what is drawn.
+    // pdf.js does so only for text fields (not password fields), list and
+    // combo boxes, check boxes and radio buttons; a push button, a
+    // signature field or a widget that is no field is drawn from its
+    // stored appearance all the same.
+    if (nameOf(entry(objs, a, 'Subtype', RES_MAX)) === 'Widget') {
+      raw.needAppearances ??= entry(objs, entry(objs, rootCatalog(raw.src(), objs), 'AcroForm', RES_MAX), 'NeedAppearances', RES_MAX) === 'true';
+      if (raw.needAppearances && redrawnField(objs, a)) return null;
+    }
     const ap = entry(objs, a, 'AP', RES_MAX);
     let n = ap instanceof Map ? ap.get('N') : null;
     const states = deref(objs, n, 0, RES_MAX);

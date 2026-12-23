@@ -5,7 +5,7 @@
 // offline after the first load, not only after being opened once.
 // Bump CACHE_VERSION whenever a precached file changes.
 
-const CACHE_VERSION = 'v211';
+const CACHE_VERSION = 'v220';
 const CACHE_NAME = `blackbar-${CACHE_VERSION}`;
 
 const PRECACHE = [

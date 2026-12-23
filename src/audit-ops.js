@@ -654,6 +654,12 @@ function blankProcs(procs, opName) {
   return out;
 }
 
+// The names of a Type3 font's glyph procedures.
+function procNames(procs) {
+  if (!procs || typeof procs !== 'object') return null;
+  return new Set(procs instanceof Map ? procs.keys() : Object.keys(procs));
+}
+
 // The Type3 glyph procedures (by name) that start with d0 and set their own
 // fill or stroke colour before they paint: their letters show in that colour, not in
 // the text colour (a d1 procedure's colour operators are ignored). Each
@@ -734,6 +740,9 @@ function fontInfo(page, id, cache, opName) {
         flipped: Array.isArray(f?.fontMatrix) && f.fontMatrix[3] < 0,
         type3: !!f?.isType3Font,
         blank: f?.isType3Font ? blankProcs(f.charProcOperatorList, opName) : null,
+        // The glyph names that have a procedure: a code whose glyph has
+        // none draws nothing.
+        procs: f?.isType3Font ? procNames(f.charProcOperatorList) : null,
         ownColour: f?.isType3Font ? ownColourProcs(f.charProcOperatorList, opName) : null,
       };
     }
@@ -1077,7 +1086,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       // embedded font's fontChar is a private-use code, which says
       // nothing). Such a glyph is not a space; read as one, it is shown by
       // the letter drawn, or U+FFFD.
-      const ink = fi.type3 ? (fi.blank?.has(gl.operatorListId) ? '' : '\uFFFD') : DRAWN.test(gl.fontChar ?? '') ? gl.fontChar : '';
+      const ink = fi.type3 ? (fi.blank?.has(gl.operatorListId) || !fi.procs?.has(gl.operatorListId) ? '' : '\uFFFD') : DRAWN.test(gl.fontChar ?? '') ? gl.fontChar : '';
       const space = (!!gl.isSpace || /^\s*$/.test(ch)) && !ink;
       if (ink && /^\s*$/.test(ch)) ch = ink;
       const glyph = { ch, box, idx, run: runIndex, space, adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) };
