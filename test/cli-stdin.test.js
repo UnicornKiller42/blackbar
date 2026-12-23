@@ -45,10 +45,10 @@ test('- is read once, next to named files, and its JSON line hashes the piped by
   assert.equal(lines[1].file, 'examples/good.pdf');
 });
 
-test('- after -- is standard input too, and nothing piped in is an empty file', async () => {
+test('- after -- is standard input too, and nothing piped in is named as such', async () => {
   const r = await run(['--', '-'], '');
   assert.equal(r.code, 2);
-  assert.equal(r.stderr, 'error  -: This file is empty.\n');
+  assert.equal(r.stderr, 'error  -: Nothing was piped in: standard input was empty. Pipe a PDF in, as in blackbar - < file.pdf, or give its file name.\n');
 });
 
 // A file named "-" was shown as "-", like standard input, so a report could

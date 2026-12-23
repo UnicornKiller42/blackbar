@@ -123,7 +123,7 @@ Folders are searched recursively for PDFs, following symbolic links, and a file 
 | --- | --- |
 | `--json` | One JSON object per file, one per line: the engine report plus `file` and `sha256`. A file that can't be read gives `{"file": ..., "error": ...}`. |
 | `--format text\|json\|sarif` | `text` (default), `json` (same as `--json`) or `sarif`. |
-| `--sarif <file>` | Also write a SARIF log to `<file>`, next to the normal output. Use `--sarif=<file>` for a name that starts with `-`. A PDF is never written over: naming one gives exit code 2. |
+| `--sarif <file>` | Also write a SARIF log to `<file>`, next to the normal output. Use `--sarif=<file>` for a name that starts with `-`. A PDF is never written over: naming one gives exit code 2. `-` is refused with exit code 2, since `--format sarif` prints the log; a file named `-` is `./-`. |
 | `--show-recovered` | Include the recovered text in the plain, JSON and SARIF output. Handle that output like the unredacted document. |
 | `--fail-on leak\|warn\|none` | Lowest severity that makes the exit code 1. Default `leak`. |
 | `-q`, `--quiet` | Only print files that have findings, and read errors. |

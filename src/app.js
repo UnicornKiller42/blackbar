@@ -197,16 +197,37 @@ export function isPdfFile(file) {
   return file?.type === 'application/pdf' || /\.pdf$/i.test(file?.name || '');
 }
 
+// What any PDF pdf.js can read holds: its header, wherever it comes, or,
+// with the header missing, the catalog or the trailer's /Root that points to it.
+const PDF_MARK = /%PDF-|\/Root|\/Catalog/;
+const SNIFF_CHUNK = 1 << 20;
+
+/** Whether file holds PDF_MARK anywhere, read a chunk at a time. */
+async function hasPdfMark(file) {
+  let tail = '';
+  for (let at = 0; ; at += SNIFF_CHUNK) {
+    const chunk = new Uint8Array(await file.slice(at, at + SNIFF_CHUNK).arrayBuffer());
+    if (!chunk.length) return false;
+    const text = tail + new TextDecoder('latin1').decode(chunk);
+    if (PDF_MARK.test(text)) return true;
+    tail = text.slice(-8);   // a mark across two chunks
+    if (Number.isFinite(file.size) && at + chunk.length >= file.size) return false;
+  }
+}
+
 /**
  * The PDFs among several files: those named or typed as PDF, and any other
- * file whose first bytes hold the PDF header, such as a PDF saved with no
- * extension, which a browser gives no type.
+ * file that holds the PDF header or, without one, a PDF's catalog, such as
+ * a PDF saved with no extension, which a browser gives no type. The header
+ * is looked for in the whole file, not only its first 1024 bytes: pdf.js
+ * reads a PDF whose header comes later or is missing, and a file opened
+ * alone is checked that way, so it must not be left out of a batch.
  */
 export async function pickPdfs(files) {
   const keep = await Promise.all(files.map(async (file) => {
     if (isPdfFile(file)) return true;
     try {
-      return looksLikePdf(new Uint8Array(await file.slice(0, 1024).arrayBuffer()));
+      return await hasPdfMark(file);
     } catch {
       return false;
     }
@@ -789,8 +810,6 @@ function init() {
 
   /** Read, fingerprint and audit one file's bytes. Throws a plain sentence. */
   async function auditBytes(bytes, onProgress) {
-    // An empty file gets its own message from audit().
-    if (bytes.length && !looksLikePdf(bytes)) throw new Error("This file isn't a PDF.");
     const signal = stopper?.signal;
     const sha = await sha256Hex(bytes);
     const t0 = performance.now();
@@ -798,7 +817,12 @@ function init() {
     try {
       result = await audit(bytes, { pdfjs, onProgress, signal });
     } catch (err) {
-      throw new Error(plainError(err));
+      // pdf.js, and so the command line, reads a PDF whose header comes
+      // after its first 1024 bytes or is missing, so the header only picks
+      // the message for a file it can't read. An empty file gets its own
+      // message from audit().
+      const notPdf = bytes.length && !looksLikePdf(bytes) && !readerMissing(err);
+      throw new Error(notPdf ? "This file isn't a PDF." : plainError(err));
     }
     const ms = Number.isFinite(result.stats?.ms) ? result.stats.ms : performance.now() - t0;
     return { report: result, sha, ms };

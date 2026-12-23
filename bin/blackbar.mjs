@@ -37,7 +37,8 @@ Options:
                      SARIF 2.1.0 log for all files, for GitHub code scanning).
   --sarif <file>     Also write a SARIF 2.1.0 log to <file>, next to the
                      normal output. Use --sarif=<file> for a name that
-                     starts with "-". A PDF is never written over.
+                     starts with "-". A PDF is never written over, and
+                     - is refused: --format sarif prints the log.
   --show-recovered   Include the recovered text (in JSON, SARIF and the plain
                      output). Handle the output like the unredacted document.
   --fail-on <level>  leak (default), warn or none. Exit 1 if any finding is at
@@ -119,6 +120,7 @@ const READ_ERRORS = {
   EPERM: "Permission denied, so blackbar can't read this file.",
   ERR_FS_FILE_TOO_LARGE: 'This file is over 2 GB, too large for blackbar to check.',
   STDIN_TTY: 'Nothing was piped in. Pipe a PDF in, as in blackbar - < file.pdf, or give its file name.',
+  STDIN_EMPTY: 'Nothing was piped in: standard input was empty. Pipe a PDF in, as in blackbar - < file.pdf, or give its file name.',
 };
 
 // "-" is standard input, as for most command-line tools: "curl -s URL |
@@ -129,6 +131,8 @@ const STDIN = '-';
 
 // The PDF piped in, read to the end. Refused when stdin is a terminal, where
 // reading would wait for typing, and over 2 GB, as readFileSync refuses a file.
+// Empty stdin (": | blackbar -", or a curl that failed) is named as stdin, not
+// called "This file is empty." as if a file had been given.
 async function readStdin() {
   if (process.stdin.isTTY) throw Object.assign(new Error('stdin is a terminal'), { code: 'STDIN_TTY' });
   const chunks = [];
@@ -138,6 +142,7 @@ async function readStdin() {
     if (size > 2 ** 31 - 1) throw Object.assign(new Error('stdin too large'), { code: 'ERR_FS_FILE_TOO_LARGE' });
     chunks.push(chunk);
   }
+  if (!size) throw Object.assign(new Error('stdin is empty'), { code: 'STDIN_EMPTY' });
   return Buffer.concat(chunks);
 }
 
@@ -318,6 +323,9 @@ function parseArgs(argv) {
       opts.format = v;
     } else if (a === '--sarif' || a.startsWith('--sarif=')) {
       const v = value(a);
+      // "-" would read as standard output, but the log always goes to a file:
+      // --format sarif prints it. It was written to a file named "-".
+      if (v === '-') usageError('--sarif takes a file name, not - (use --format sarif to print the log, or --sarif=./- for a file named -)');
       // "--sarif --json" would otherwise write the log to a file named --json.
       if (!v || (a === '--sarif' && v.startsWith('-'))) usageError('--sarif needs a file name');
       opts.sarifFile = v;

@@ -92,9 +92,10 @@ test('the app claims the open before it reads the file', () => {
 
 test('an empty file says so, not that it is not a PDF', async () => {
   await assert.rejects(audit(new Uint8Array(0), { pdfjs }), { message: 'This file is empty.' });
-  // The app lets audit() name an empty file before its own PDF check.
+  // The app lets audit() name an empty file before it calls a file not a PDF.
   const js = readFileSync(join(root, 'src', 'app.js'), 'utf8');
-  assert.match(js, /if \(bytes\.length && !looksLikePdf\(bytes\)\) throw new Error\("This file isn't a PDF\."\)/);
+  assert.match(js, /const notPdf = bytes\.length && !looksLikePdf\(bytes\)/);
+  assert.match(js, /throw new Error\(notPdf \? "This file isn't a PDF\." : plainError\(err\)\)/);
   // One byte of text is still not a PDF.
   await assert.rejects(audit(new TextEncoder().encode(' '), { pdfjs }), /not a PDF/);
 });

@@ -41,6 +41,8 @@ runs:
         BLACKBAR_SARIF: ${{ inputs.sarif }}
       run: |
         sarif=()
+        # The command line refuses --sarif=-; for the Action it is a file named "-".
+        if [ "$BLACKBAR_SARIF" = - ]; then BLACKBAR_SARIF=./-; fi
         if [ -n "$BLACKBAR_SARIF" ]; then sarif=("--sarif=$BLACKBAR_SARIF"); fi
         # Word-splitting on purpose: path takes several space-separated entries.
         # "--" ends the options: a path word starting with "-" stays a path.
