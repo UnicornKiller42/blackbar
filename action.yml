@@ -13,6 +13,7 @@ inputs:
       Like any bash glob, * and ** skip hidden folders and files, and ** doesn't
       go into a symbolic link to a folder. A folder named on its own, such as
       outgoing/, is searched to every depth, hidden folders and links included.
+      Globs ignore letter case, so *.pdf also finds SCAN.PDF.
       A folder listed that holds no PDF gives a warning, not a failure.
     required: true
   fail-on:
@@ -46,6 +47,10 @@ runs:
         # "**" in a glob reaches every folder depth, not one folder only.
         # Bash before 4 has no globstar; there "**" stays one folder deep.
         shopt -s globstar 2>/dev/null || true
+        # A glob ignores letter case, so *.pdf also finds SCAN.PDF, as a
+        # folder named on its own does. Bash matches case exactly otherwise,
+        # and a leak in a file saved as .PDF passed the step unchecked.
+        shopt -s nocaseglob
         # With globstar a word ending in "**" lists every file below, so a
         # README.md there was read as a PDF and failed the step. It ends in
         # "*" instead, as before: the folders it lists are searched to every depth.
