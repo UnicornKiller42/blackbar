@@ -1304,7 +1304,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             pattern: true,
             // Through a rectangular clip, an axial gradient paints the whole
             // clip: the luminance of its lightest colour, see gradientLightest.
-            shadeLum: g.clip && !g.clipShaped && !annot ? gradientLightest(page, args?.[0]) : null,
+            shadeLum: g.clip && !g.clipShaped ? gradientLightest(page, args?.[0]) : null,
             fillAlpha: g.smask ? 0 : g.alpha,
             blend: g.blend,
             ocHidden: ocHidden(),
@@ -1592,7 +1592,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             // luminance of its lightest colour, see gradientLightest.
             // A tiling pattern whose tiles paint all of the box: the same,
             // see tilingLightest.
-            shadeLum: shaped || annot ? null : g.shade ? gradientLightest(page, g.shade) : g.tile,
+            shadeLum: shaped ? null : g.shade ? gradientLightest(page, g.shade) : g.tile,
             tiled: g.tile != null && !g.shade,
             fillAlpha: g.smask ? 0 : g.alpha,
             blend: g.blend,

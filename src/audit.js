@@ -2290,7 +2290,13 @@ function checkUnapplied(p, out) {
     // pdf.js leaves it out when it draws the file's own appearance.
     const fillSeen = (a.rawCa ?? a.rawCA ?? 1) >= 0.99;
     const strokeSeen = (a.rawCA ?? 1) >= 0.99;
-    const fillsDark = (r) => fillSeen && r.annot === a.id && r.opaque && r.lum < DARK && coverage(rect, r.box) > 0.5;
+    // A fill with a dark pattern or gradient counts on the page's rules for
+    // one (see checkUnderBox): opaque, painting every point, every colour dark.
+    const patternDark = (r) => typeof r.shadeLum === 'number' && r.shadeLum < DARK && r.fillAlpha >= 0.99 && !blendShows(r);
+    // A fill paints at most its clip's box, as on the page: a band clipped
+    // to the top of the box leaves the text under the rest in view.
+    const painted = (r) => (r.clip ? intersect(r.box, r.clip) : r.box);
+    const fillsDark = (r) => fillSeen && r.annot === a.id && ((r.opaque && r.lum < DARK) || patternDark(r)) && coverage(rect, painted(r)) > 0.5;
     const darkFill = p.rects.find(fillsDark) || p.shapes.find(fillsDark);
     const drawnDark = !!darkFill;
     // A watermark counts only by the dark fill it draws too: its /C, when it
@@ -2299,7 +2305,7 @@ function checkUnapplied(p, out) {
     // A Square, Circle or Polygon whose appearance paints an opaque fill of
     // any tone over the text hides it, as a filled box of that tone on the
     // page does (a white box with a black frame).
-    const fills = (r) => fillSeen && r.annot === a.id && r.opaque && !blendShows(r) && coverage(rect, r.box) > 0.5;
+    const fills = (r) => fillSeen && r.annot === a.id && r.opaque && !blendShows(r) && coverage(rect, painted(r)) > 0.5;
     const drawnFill = !drawnDark && OUTLINED.has(a.subtype) ? p.rects.find(fills) || p.shapes.find(fills) : null;
     // The fill's own outline when it has one (an ellipse, a cloud): only
     // glyphs more than half inside it are under the fill, not those in the
