@@ -143,11 +143,13 @@ export function progressAnnouncer(now = () => performance.now(), every = 5000) {
  * The status text for audit progress. The engine counts one step per page
  * and a last one for the checks of the whole file (earlier versions,
  * metadata, attachments), so `total` is one more than the page count.
- * `prefix` names the file of a batch ("File 2 of 3").
+ * `done` counts the pages already read (0 before the first), so the page
+ * being read is the one after them. `prefix` names the file of a batch
+ * ("File 2 of 3").
  */
 export function progressText(done, total, prefix = '') {
   const pages = total - 1;
-  const text = done < pages ? `checking page ${done} of ${pages}…` : 'checking the rest of the file…';
+  const text = done < pages ? `checking page ${done + 1} of ${pages}…` : 'checking the rest of the file…';
   return prefix ? `${prefix}: ${text}` : text[0].toUpperCase() + text.slice(1);
 }
 

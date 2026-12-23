@@ -31,7 +31,7 @@ test('a stopped check ends at the next page, with no report', async () => {
   await assert.rejects(
     audit(pages(20), { pdfjs, signal: stop.signal, onProgress: (done) => { seen.push(done); if (done === 3) stop.abort(); } }),
     { name: 'AbortError' });
-  assert.deepEqual(seen, [1, 2, 3]);
+  assert.deepEqual(seen, [0, 1, 2, 3]);
 });
 
 test('a check stopped before it starts reads nothing', async () => {

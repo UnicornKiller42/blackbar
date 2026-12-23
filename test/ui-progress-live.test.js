@@ -116,7 +116,7 @@ async function runApp(n, tag) {
 test('a long file shows every page in the status bar but announces progress only now and then', async () => {
   const { shown, live } = await runApp(40, 'ui-progress-live');
   const visualPages = shown.said.filter((t) => /^Checking page \d+ of \d+…$/.test(t));
-  assert.ok(visualPages.length >= 39, `the bar shows every page (${visualPages.length})`);
+  assert.ok(visualPages.length >= 40, `the bar shows every page (${visualPages.length})`);
   assert.ok(shown !== live, 'the bar itself is not the live region');
   assert.equal(shown.attrs.raw.includes('aria-live'), false);
   const spokenPages = live.said.filter((t) => /^Checking page/.test(t));
@@ -127,7 +127,7 @@ test('a long file shows every page in the status bar but announces progress only
 test('progress counts the pages the file has, then says the rest of the file is checked', async () => {
   const { shown, live } = await runApp(3, 'ui-progress-pages');
   const progress = shown.said.filter((t) => /^Checking/.test(t));
-  assert.deepEqual(progress, ['Checking page 1 of 3…', 'Checking page 2 of 3…', 'Checking the rest of the file…', 'Checking the rest of the file…']);
+  assert.deepEqual(progress, ['Checking page 1 of 3…', 'Checking page 2 of 3…', 'Checking page 3 of 3…', 'Checking the rest of the file…', 'Checking the rest of the file…']);
   assert.ok(live.said.includes('Checking the rest of the file…'), 'the step after the pages is announced');
 });
 
@@ -147,11 +147,13 @@ test('progress is announced on the first page, then at most every five seconds',
 
 test('progress text for one file and for a file of a batch', async () => {
   const { progressText } = await import('../src/app.js');
-  // The engine counts one step per page and one for the whole-file checks.
+  // The engine counts one step per page and one for the whole-file checks;
+  // `done` is the pages already read, so the page shown is the next one.
+  assert.equal(progressText(0, 2), 'Checking page 1 of 1…');
   assert.equal(progressText(1, 2), 'Checking the rest of the file…');
   assert.equal(progressText(2, 2), 'Checking the rest of the file…');
-  assert.equal(progressText(4, 11), 'Checking page 4 of 10…');
-  assert.equal(progressText(4, 11, 'File 2 of 3'), 'File 2 of 3: checking page 4 of 10…');
+  assert.equal(progressText(3, 11), 'Checking page 4 of 10…');
+  assert.equal(progressText(3, 11, 'File 2 of 3'), 'File 2 of 3: checking page 4 of 10…');
   assert.equal(progressText(11, 11, 'File 2 of 3'), 'File 2 of 3: checking the rest of the file…');
 });
 

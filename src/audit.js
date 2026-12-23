@@ -9268,6 +9268,13 @@ export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
     const slim = (k) => {
       if (k >= 0 && !deferred.includes(k)) slimPage(pages[k]);
     };
+    // A first call with nothing done yet, so the page can say which page is
+    // being read from page 1 on, a file of one page included. Not for a file
+    // of no pages, and not once a stop was asked for.
+    if (doc.numPages > 0) {
+      stopIfAsked();
+      onProgress?.(0, total);
+    }
     for (let n = 1; n <= doc.numPages; n++) {
       stopIfAsked();
       let p;
