@@ -2293,11 +2293,45 @@ function checkUnapplied(p, out) {
     // A fill with a dark pattern or gradient counts on the page's rules for
     // one (see checkUnderBox): opaque, painting every point, every colour dark.
     const patternDark = (r) => typeof r.shadeLum === 'number' && r.shadeLum < DARK && r.fillAlpha >= 0.99 && !blendShows(r);
-    // A fill paints at most its clip's box, as on the page: a band clipped
-    // to the top of the box leaves the text under the rest in view.
-    const painted = (r) => (r.clip ? intersect(r.box, r.clip) : r.box);
-    const fillsDark = (r) => fillSeen && r.annot === a.id && ((r.opaque && r.lum < DARK) || patternDark(r)) && coverage(rect, painted(r)) > 0.5;
-    const darkFill = p.rects.find(fillsDark) || p.shapes.find(fillsDark);
+    // A fill counts by the box it is drawn over, but paints only the part
+    // of that box its clip's box shows, as on the page: it covers the text
+    // that part hides. A dark band clipped to the top of the box leaves the
+    // name under the rest in view, and one clipped to the name's line hides
+    // it however tall the box is. That part is read as a band on a stroke's
+    // rules (see bandCovers): it must be thick for the font and lie over
+    // most of a glyph's height, alone or with the other clipped parts, so a
+    // clip over a strip through the middle of the line, as thin as a
+    // strike-through, hides nothing. The clip is widened by half a point for
+    // rounding (see clipShown); a clip with no area shows nothing.
+    let underList = null;
+    const under = () => (underList ??= glyphsUnder(p, [rect]));
+    const shownPart = (r) => {
+      const c = clipShown(r.clip);
+      const v = c && intersect(r.box, c);
+      if (!v || !(v[2] > v[0] && v[3] > v[1])) return null;
+      const w = v[2] - v[0], h = v[3] - v[1];
+      return { box: v, thick: Math.min(w, h), horizontal: w >= h, fill: r };
+    };
+    // The clipped fills of rs that hide glyph g, or null.
+    const hides = (g, rs) => {
+      const parts = rs.map(shownPart).filter(Boolean);
+      const hit = parts.length && p.runs[g.run] ? bandCovers(g, p.runs[g.run], parts) : null;
+      return hit ? hit.map((b) => b.fill) : null;
+    };
+    // The fill that covers text: one drawn without a clip, else the first
+    // clipped one whose shown part, alone or with the others, hides a glyph.
+    const coverOf = (rs) => {
+      const whole = rs.find((r) => !r.clip);
+      if (whole || !rs.length) return whole || null;
+      for (const g of under()) {
+        const hit = !g.space && hides(g, rs);
+        if (hit) return hit[0];
+      }
+      return null;
+    };
+    const fillsDark = (r) => fillSeen && r.annot === a.id && ((r.opaque && r.lum < DARK) || patternDark(r)) && coverage(rect, r.box) > 0.5;
+    const darkFills = [...p.rects.filter(fillsDark), ...p.shapes.filter(fillsDark)];
+    const darkFill = coverOf(darkFills);
     const drawnDark = !!darkFill;
     // A watermark counts only by the dark fill it draws too: its /C, when it
     // has one, says nothing about the grey "DRAFT" its appearance prints.
@@ -2305,8 +2339,9 @@ function checkUnapplied(p, out) {
     // A Square, Circle or Polygon whose appearance paints an opaque fill of
     // any tone over the text hides it, as a filled box of that tone on the
     // page does (a white box with a black frame).
-    const fills = (r) => fillSeen && r.annot === a.id && r.opaque && !blendShows(r) && coverage(rect, painted(r)) > 0.5;
-    const drawnFill = !drawnDark && OUTLINED.has(a.subtype) ? p.rects.find(fills) || p.shapes.find(fills) : null;
+    const fills = (r) => fillSeen && r.annot === a.id && r.opaque && !blendShows(r) && coverage(rect, r.box) > 0.5;
+    const drawnFills = !drawnDark && OUTLINED.has(a.subtype) ? [...p.rects.filter(fills), ...p.shapes.filter(fills)] : [];
+    const drawnFill = coverOf(drawnFills);
     // The fill's own outline when it has one (an ellipse, a cloud): only
     // glyphs more than half inside it are under the fill, not those in the
     // empty corners of the /Rect.
@@ -2327,7 +2362,10 @@ function checkUnapplied(p, out) {
     const band = !dark && (OUTLINED.has(a.subtype) || LINES.has(a.subtype));
     if (!dark && !band) continue;
     let marks = {};
-    let list = glyphsUnder(p, [rect]);
+    let list = under();
+    // Fills that are all clipped cover only the text their shown parts hide.
+    const covering = drawnDark ? darkFills : drawnFill ? drawnFills : [];
+    if (covering.length && covering.every((r) => r.clip)) list = list.filter((g) => hides(g, covering));
     if (fillPath) list = list.filter((g) => (pathCoverage(g.box, fillPath) ?? 1) > 0.5);
     if (!list.some((g) => !g.space)) continue;
     let bandLum = null;
