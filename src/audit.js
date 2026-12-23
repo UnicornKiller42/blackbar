@@ -1883,6 +1883,17 @@ function shownValue(a, v) {
   return Array.isArray(v) ? v.map(show) : typeof v === 'string' ? show(v) : v;
 }
 
+// A choice field's options, each by its export value and its display text,
+// but for those already read as its value (read: strings or lists of them).
+function otherOptions(options, read) {
+  const said = new Set(read.flat().filter((v) => typeof v === 'string'));
+  const words = new Set();
+  for (const o of Array.isArray(options) ? options : []) {
+    for (const v of [o?.exportValue, o?.displayValue]) if (typeof v === 'string' && !said.has(v)) words.add(v);
+  }
+  return [...words].join(', ');
+}
+
 // Markup annotations whose comment (/Contents) a viewer opens in a pop-up,
 // by the name a finding gives them. Not redaction marks, whose note is read
 // under Text outside the page.
@@ -5440,11 +5451,12 @@ const OUTSIDE_MAX = 200; // strings reported per document
 const OUTSIDE_SCAN = 5000; // strings looked at per document
 const OUTSIDE_LEN = 300; // characters kept per string
 // Sources reported only when they repeat a hidden word: a form field's
-// tooltip and name, and the scripts a document, page, field or link runs.
+// tooltip and name, the scripts a document, page, field or link runs, an
+// annotation's author and the options of a choice field.
 // They are looked at within a budget of their own, so a form with
 // thousands of fields does not use up the OUTSIDE_SCAN strings that
 // bookmarks, links and the rest are read within.
-const LEAK_ONLY = new Set(['tooltip', 'fieldName', 'script', 'action']);
+const LEAK_ONLY = new Set(['tooltip', 'fieldName', 'script', 'action', 'author', 'option']);
 // Words a form uses for its labels ("Name", "Date of birth", "Total
 // amount", "Social Security"): a tooltip, field name or script holds them
 // because the form asks for that, not because it repeats what the box
@@ -5779,6 +5791,10 @@ const OUTSIDE_SOURCES = {
     fix: 'Rename or remove the named destination (in Acrobat: the Destinations panel), then save as a new file.',
   },
 };
+// An annotation's author (/T) is reported as its comment, and a choice
+// field's options (/Opt) as its value.
+OUTSIDE_SOURCES.author = OUTSIDE_SOURCES.comment;
+OUTSIDE_SOURCES.option = OUTSIDE_SOURCES.field;
 
 // PDFDocEncoding where it differs from Latin-1: 0x18..0x1f and 0x80..0xa0.
 const PDFDOC = {
@@ -6226,6 +6242,14 @@ async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, field
       if (clean(words) !== clean(value ?? '')) add('field', page, words);
     }
     if (got & READ_VALUE || (type !== 'Tx' && type !== 'Ch')) return got;
+    // A choice field's /V holds export values: the display text they stand
+    // for is in /Opt, read with the other options.
+    if (type === 'Ch') {
+      const opt = entry(objs, d, 'Opt');
+      const said = new Set(['V', 'DV'].flatMap((k) => strings(entry(objs, d, k))).map(decodeTextString));
+      const words = new Set((Array.isArray(opt) ? opt : []).flatMap((o) => strings(deref(objs, o))).map(decodeTextString).filter((v) => !said.has(v)));
+      add('option', page, [...words].join(', '), null, await own('T'));
+    }
     for (const key of ['V', 'DV']) {
       const v = entry(objs, d, key);
       const vals = v instanceof Map ? [await textOf(v)].filter((x) => x != null) : strings(v).map(decodeTextString);
@@ -6520,8 +6544,11 @@ const linkWords = (u) => {
 // Text folded for comparing: NFKC (ligatures, Kangxi radicals, Arabic
 // presentation forms and full-width letters become their plain letters),
 // Persian letter forms folded to the Arabic ones, and case folded.
+// Invisible format characters (soft hyphens, zero-width spaces and
+// joiners, word joiners, direction marks) are dropped first, so they do
+// not split a word in two.
 const PERSIAN = { '\u06cc': '\u064a', '\u06a9': '\u0643', '\u06be': '\u0647', '\u0649': '\u064a' };
-const fold = (s) => s.normalize('NFKC').replace(/[\u06cc\u06a9\u06be\u0649]/g, (c) => PERSIAN[c]).toLowerCase().normalize('NFKC');
+const fold = (s) => s.replace(/\p{Cf}/gu, '').normalize('NFKC').replace(/[\u06cc\u06a9\u06be\u0649]/g, (c) => PERSIAN[c]).toLowerCase().normalize('NFKC');
 // The same with everything but letters, marks and digits removed, so words
 // split across text runs, hyphenated across lines or written without
 // spaces (Chinese, Japanese, Thai) can be found inside it.
@@ -6736,7 +6763,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // field or link runs, whose code is full of names no page shows; only
     // its string literals are read. For these, a word a form uses as a
     // label ("Name", "Date") does not count as repeating a hidden one.
-    if (!leak.length && (source === 'dest' || source === 'meta' || source === 'redact' || source === 'tooltip' || source === 'fieldName' || source === 'script' || source === 'action')) return true;
+    if (!leak.length && (leakOnly || source === 'dest' || source === 'meta' || source === 'redact')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => isShown(k, loose);
     if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
@@ -6756,13 +6783,19 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   };
 
   // Annotations: comments, form fields (value, default value, appearance
-  // text) and link addresses. A popup only repeats its parent's text.
+  // text) and link addresses. A popup shows its parent's text (pdf.js
+  // gives it that text), so it is read after the rest of the page and
+  // add() skips it as read; one whose parent was taken off the page, or
+  // that has no parent, is all that is left of the comment.
   // A redaction mark's note is read here; what lies under the mark is left
-  // to Unapplied redactions.
+  // to Unapplied redactions. An annotation's author (/T), a redaction
+  // mark's overlay text and the options of a choice field are read only for
+  // a hidden word they repeat.
   const widgetIds = new Set();
   const widgetPages = new Map(); // object number of each widget on a page -> its page
   const widgets = []; // hidden fields and comments, whose appearance is read from the raw file
   const links = []; // links, whose script (/A with /S /JavaScript) is read from the raw file
+  const redacts = []; // redaction marks, whose author and overlay text are read from the raw file
   // A script's name and code from what pdf.js gives: a Map or an object of
   // lists of code.
   const scripts = (js) => [...(js instanceof Map ? js : Object.entries(js || {}))].flatMap(([name, list]) => [list].flat().map((code) => [name, code]));
@@ -6791,8 +6824,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // keep the annotations pdf.js gave
       }
     }
-    for (const a of [...p.annotations, ...unseen]) {
+    for (const a of [...p.annotations, ...unseen].sort((x, y) => (x.subtype === 'Popup') - (y.subtype === 'Popup'))) {
       const rect = a.rect ? round2(normRect(a.rect)) : null;
+      if (a.subtype !== 'Widget') add('author', p.n, a.titleObj?.str, rect, 'Author');
       if (a.subtype === 'Widget') {
         widgetIds.add(a.id);
         const wn = /^(\d+)R/.exec(a.id || '');
@@ -6809,6 +6843,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         for (const [name, code] of scripts(a.actions)) add('action', p.n, code, rect, name);
         if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') continue;
         const vals = [a.fieldValue, a.defaultFieldValue].map((v) => shownValue(a, v)).map((v) => (Array.isArray(v) ? v.join(' ') : v));
+        if (a.fieldType === 'Ch') add('option', p.n, otherOptions(a.options, [a.fieldValue, a.defaultFieldValue].map((v) => shownValue(a, v))), rect, a.fieldName || null);
         const drawn = clean(p.runs.filter((r) => r.annot === a.id).map((r) => logicalOrder(r.str)).join(' '));
         // A comb field draws its value one character per cell, so the page
         // reads "1 0 1 1 5" for 10115: a value it draws, spaces aside, shows.
@@ -6839,7 +6874,12 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         const under = f && typeof f.recovered === 'string' ? keysOf(f.recovered) : null;
         add('redact', p.n, a.contentsObj?.str, rect, null, true, under);
         add('redact', p.n, a.richText?.str, rect, null, true, under);
-      } else if (a.subtype !== 'Redact' && a.subtype !== 'Popup') {
+        const num = /^(\d+)R/.exec(a.id || '');
+        if (num) redacts.push({ num: +num[1], page: p.n, rect, under });
+      } else if (a.subtype === 'Popup') {
+        add('comment', p.n, a.contentsObj?.str, rect);
+        add('comment', p.n, a.richText?.str, rect);
+      } else if (a.subtype !== 'Redact') {
         add('comment', p.n, a.contentsObj?.str, rect);
         add('comment', p.n, a.richText?.str, rect);
         // A stamp or text box that does not show (flagged hidden or no-view,
@@ -6872,6 +6912,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         if (num) fieldsRead.add(+num[1]);
         const page = Number.isInteger(f.page) && f.page >= 0 ? f.page + 1 : null;
         for (const v of [f.value, f.defaultValue]) add('field', page, Array.isArray(v) ? v.join(' ') : v);
+        // Its value is the export value: the display text it stands for is
+        // in the options, read with the rest.
+        if (f.type !== 'text') add('option', page, otherOptions(f.items, [f.value, f.defaultValue]), null, f.name || null);
       }
     }
   } catch {
@@ -6933,6 +6976,19 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     const scripts = scriptCache(); // decoded script streams, shared by links, the open action and fields
     await (async () => rawText(src, input, pages, widgets, add, await raw.objs(), links, scripts))().catch(() => null);
     await (async () => rawFields(src, input, await raw.objs(), pages, fieldsRead, widgetPages, add, fieldWords, scripts))().catch(() => null);
+    // Redaction marks' authors and overlay text, which pdf.js does not give.
+    await (async () => {
+      const objs = await raw.objs();
+      for (const m of redacts) {
+        const d = objDict(objs, m.num);
+        const str = (key) => {
+          const v = entry(objs, d, key);
+          return v?.str != null ? decodeTextString(v.str) : null;
+        };
+        add('redact', m.page, str('OverlayText'), m.rect, null, false, m.under);
+        add('author', m.page, str('T'), m.rect, 'Author');
+      }
+    })().catch(() => null);
   }
 
   // A heading drawn as a picture or as outlines has no text on the page,

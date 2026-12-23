@@ -946,6 +946,19 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     ty = ly;
   };
 
+  // The clip text is drawn through: text set as a clip (modes 4 to 7) by an
+  // earlier text object clips it to those letters until Q, so it shows
+  // only inside their boxes, and none of it when it lies outside them all.
+  const textClipBox = () => {
+    if (!g.textClip || inMask) return g.clip;
+    let u = null;
+    for (const { box: b } of g.textClip) {
+      if (b) u = u ? [Math.min(u[0], b[0]), Math.min(u[1], b[1]), Math.max(u[2], b[2]), Math.max(u[3], b[3])] : b;
+    }
+    const c = g.clip;
+    return !u ? c : c ? [Math.max(c[0], u[0]), Math.max(c[1], u[1]), Math.min(c[2], u[2]), Math.min(c[3], u[3])] : [...u];
+  };
+
   const showGlyphs = (arr, idx) => {
     // A font size of 0 draws nothing, but the text is still in the file:
     // it is kept as a run of size 0, which Hidden text reports as too small.
@@ -985,7 +998,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       ocHidden: ocHidden(),
       annot,
       annotRect,
-      clip: g.clip,
+      clip: textClipBox(),
       clipRects: g.clipRects ?? null,
       glyphs: [],
     };
