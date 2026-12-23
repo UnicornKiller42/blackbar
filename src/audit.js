@@ -8586,8 +8586,11 @@ function pageOpsCounter(raw) {
 // an uncoloured /Pattern space over one, paint nothing either; a pattern
 // space paints nothing only while an uncoloured tiling pattern is set in
 // it (see noInkText), as a coloured pattern or a shading paints its own
-// colours whatever the space's base.
-function paintsNothing(objs, cs, depth = 0) {
+// colours whatever the space's base. The base may be given by name, a
+// space listed in `spaces`, the /ColorSpace resources the stream draws
+// with (see namedSpace).
+function paintsNothing(objs, cs, depth = 0, spaces = null) {
+  cs = namedSpace(objs, cs, spaces);
   if (!Array.isArray(cs)) return false;
   const name = (v) => {
     const n = nameOf(deref(objs, v));
@@ -8595,9 +8598,26 @@ function paintsNothing(objs, cs, depth = 0) {
   };
   const kind = name(cs[0]);
   if (kind === 'Separation') return name(cs[1]) === 'None';
-  if ((kind === 'Indexed' || kind === 'Pattern') && depth < 2) return paintsNothing(objs, deref(objs, cs[1]), depth + 1);
+  if ((kind === 'Indexed' || kind === 'I' || kind === 'Pattern') && depth < 2) return paintsNothing(objs, cs[1], depth + 1, spaces);
   const list = deref(objs, cs[1]);
   return kind === 'DeviceN' && Array.isArray(list) && list.length > 0 && list.every((v) => name(v) === 'None');
+}
+
+// Colour space cs with a name that is no device space looked up in
+// `spaces`, a /ColorSpace resources dict, as pdf.js does for the base of an
+// /Indexed or /Pattern space and for a resource that names another. A few
+// steps at most, so names that refer to each other end. null when the name
+// is not listed or the steps run out.
+const DEVICE_SPACES = new Set(['G', 'DeviceGray', 'RGB', 'DeviceRGB', 'DeviceRGBA', 'CMYK', 'DeviceCMYK', 'Pattern']);
+function namedSpace(objs, cs, spaces) {
+  for (let step = 0; step < 8; step++) {
+    cs = deref(objs, cs, 0, RES_MAX);
+    const n = nameOf(cs);
+    if (n == null || DEVICE_SPACES.has(n)) return cs;
+    if (!(spaces instanceof Map)) return null;
+    cs = spaces.get(n);
+  }
+  return null;
 }
 
 // Whether a viewer draws widget a from its value when the form has
@@ -8656,9 +8676,13 @@ async function noInkText(raw, pageNum, annotNum = null) {
     const spaces = entry(objs, res, 'ColorSpace', RES_MAX);
     const xobjs = entry(objs, res, 'XObject', RES_MAX);
     const patterns = entry(objs, res, 'Pattern', RES_MAX);
-    const none = (n) => n != null && spaces instanceof Map && paintsNothing(objs, entry(objs, spaces, n, RES_MAX));
+    // A device space's name (/DeviceGray, /G, /Pattern, ...) set by cs or
+    // CS is that space, whatever /ColorSpace lists under it: the resources
+    // can't redefine it, and pdf.js reads such a name before looking there.
+    const listed = (n) => n != null && !DEVICE_SPACES.has(n) && spaces instanceof Map;
+    const none = (n) => listed(n) && paintsNothing(objs, spaces.get(n), 0, spaces);
     const patternSpace = (n) => {
-      const cs = n != null && spaces instanceof Map ? entry(objs, spaces, n, RES_MAX) : null;
+      const cs = listed(n) ? namedSpace(objs, spaces.get(n), spaces) : null;
       return Array.isArray(cs) && nameOf(deref(objs, cs[0])) === 'Pattern';
     };
     const uncoloured = (n) => {
