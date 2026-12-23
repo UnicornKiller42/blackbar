@@ -712,6 +712,9 @@ function type3Height(f) {
   return { em, ascent: hi / (hi - lo), descent: lo / (hi - lo) };
 }
 
+// A fontChar that is a letter, digit, mark, punctuation or symbol.
+const DRAWN = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]/u;
+
 function fontInfo(page, id, cache, opName) {
   if (cache.has(id)) return cache.get(id);
   let info = { fm: 0.001, em: 1, ascent: 0.8, descent: -0.2, vertical: false };
@@ -729,6 +732,7 @@ function fontInfo(page, id, cache, opName) {
         // A font matrix that turns glyphs upside down (a Type3 font with a
         // negative d) hangs them below the baseline.
         flipped: Array.isArray(f?.fontMatrix) && f.fontMatrix[3] < 0,
+        type3: !!f?.isType3Font,
         blank: f?.isType3Font ? blankProcs(f.charProcOperatorList, opName) : null,
         ownColour: f?.isType3Font ? ownColourProcs(f.charProcOperatorList, opName) : null,
       };
@@ -806,6 +810,15 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   const fonts = new Map();
   const glyphs = [];
   const runs = [];
+  // The op index of each text-showing operator outside annotations, as the
+  // page's content and forms give them (see noInkText), and those of each
+  // annotation's appearance, by annotation id. fills, annotFills: the same
+  // for each filled path.
+  const shows = [];
+  const fills = [];
+  const annotShows = new Map();
+  const annotFills = new Map();
+  const byAnnot = (list, own, idx) => (!annot ? list.push(idx) : own.has(annot) ? own.get(annot).push(idx) : own.set(annot, [idx]));
   const rects = [];
   const images = [];
   const shapes = [];
@@ -962,6 +975,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   const showGlyphs = (arr, idx) => {
     // A font size of 0 draws nothing, but the text is still in the file:
     // it is kept as a run of size 0, which Hidden text reports as too small.
+    byAnnot(shows, annotShows, idx);
     if (!Array.isArray(arr) || !g.font) return;
     const fi = fontInfo(page, g.font, fonts, name);
     const size = g.size;
@@ -1055,8 +1069,17 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       const box = fi.vertical
         ? bboxOf(m, tx - vx, vLo, tx - vx + w, vLo + Math.abs(size))
         : bboxOf(m, Math.min(x0, x1), yLo, Math.max(x0, x1), yHi);
-      const ch = gl.unicode ?? '';
-      const space = !!gl.isSpace || /^\s*$/.test(ch);
+      let ch = gl.unicode ?? '';
+      // pdf.js marks any one-byte code 32 as a space, and a ToUnicode map
+      // can read any glyph as a space, but the glyph may still draw a
+      // letter: a Type3 glyph whose procedure paints, or a glyph of a font
+      // that is not embedded, whose fontChar is the letter it draws (an
+      // embedded font's fontChar is a private-use code, which says
+      // nothing). Such a glyph is not a space; read as one, it is shown by
+      // the letter drawn, or U+FFFD.
+      const ink = fi.type3 ? (fi.blank?.has(gl.operatorListId) ? '' : '\uFFFD') : DRAWN.test(gl.fontChar ?? '') ? gl.fontChar : '';
+      const space = (!!gl.isSpace || /^\s*$/.test(ch)) && !ink;
+      if (ink && /^\s*$/.test(ch)) ch = ink;
       const glyph = { ch, box, idx, run: runIndex, space, adv: Math.abs(box[2] - box[0]), tx: Math.min(x0, x1), tw: Math.abs(x1 - x0) };
       // A Type3 glyph whose procedure paints nothing.
       if (fi.blank?.has(gl.operatorListId)) glyph.blank = true;
@@ -1373,6 +1396,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         break;
       case 'constructPath': {
         const paintOp = name[args?.[0]];
+        if (!inMask && FILL_OPS.has(paintOp)) byAnnot(fills, annotFills, i);
         // W takes effect after the path is painted: the stroke of a "W S"
         // is not clipped by its own path.
         const clipBefore = g.clip, shapedBefore = g.clipShaped;
@@ -1609,7 +1633,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     }
   }
   for (const s of stackThin(thin)) strokes.push(s);
-  return { glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut, marked };
+  return { glyphs, runs, shows, annotShows, fills, annotFills, rects, images, shapes, strokes, strokesCut, annotsCut, marked };
 }
 
 // The boxes of a block's lines by grid cell (STACK_CELL points square, keyed

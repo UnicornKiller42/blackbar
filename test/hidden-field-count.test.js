@@ -40,12 +40,12 @@ test('one white field value drawn on two lines is counted as one value', async (
   const f = hidden(r);
   assert.equal(f.length, 1, titles(r));
   assert.equal(f[0].title, 'Hidden text in a form field on page 1');
-  assert.match(f[0].detail, /^1 form field value is drawn white or near white with no coloured field background under it, so nothing shows on the page, but the value is still in the file\. Anyone can click into the field, copy it or read it from the form data\.$/);
+  assert.match(f[0].detail, /^1 form field value is drawn white or near white with no coloured field background under it, or in a colour that paints nothing, so nothing shows on the page, but the value is still in the file\. Anyone can click into the field, copy it or read it from the form data\.$/);
 });
 
 test('two white field values say the values and the fields', async () => {
   const r = await run(fieldsPage([['Paid out of court'], ['Quinn Arbor']]));
   const f = hidden(r);
   assert.equal(f.length, 1, titles(r));
-  assert.match(f[0].detail, /^2 form field values are drawn white or near white with no coloured field background under them, so nothing shows on the page, but the values are still in the file\. Anyone can click into the fields, copy them or read them from the form data\.$/);
+  assert.match(f[0].detail, /^2 form field values are drawn white or near white with no coloured field background under them, or in a colour that paints nothing, so nothing shows on the page, but the values are still in the file\. Anyone can click into the fields, copy them or read them from the form data\.$/);
 });

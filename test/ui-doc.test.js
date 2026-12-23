@@ -315,3 +315,57 @@ test('docs name the limits on texts read outside the page and on XMP custom prop
   }
   assert.match(html, /against the typical character width/);
 });
+
+test('docs say what a colour that paints nothing does in a form field and an annotation', () => {
+  // noInk in src/audit.js marks a field value drawn in a /None colour, and
+  // clears fills in that colour in annotations' appearances as well as in
+  // the page's own content, so a field background or an annotation box
+  // filled so paints nothing.
+  assert.match(read('src/audit.js'), /match\(p\.annotShows\.get\(id\), p\.annotFills\.get\(id\),/);
+  assert.match(read('src/audit.js'), /if \(blank\.has\(r\.idx\)\) Object\.assign/);
+  const readmeText = readme.match(/\*\*Hidden text\.\*\*.*/)[0] + readme.match(/\*\*Annotations as boxes\.\*\*.*/)[0];
+  const page = html.replace(/<[^>]*>/g, '');
+  for (const [name, text] of [['README.md', readmeText], ['how-it-works.html', page]]) {
+    assert.match(text, /or drawn in a colour that paints nothing \([^)]*\/None[^)]*\), is reported as "Hidden text in a form field"/, `${name} does not say a value in a /None colour is hidden text in a form field`);
+    assert.match(text, /A background the field's own appearance fills in a colour that paints nothing counts as no background[^.]*so a white value on it is reported too/, `${name} does not say a white value on a /None background is reported`);
+    assert.match(text, /A fill in an annotation's appearance in a colour that paints nothing \(`?\/None`?\), which viewers draw as nothing, does not count as a cover/, `${name} does not say an annotation fill in a /None colour is no cover`);
+  }
+});
+
+test('docs name pop-ups, authors, overlay text and options, and the limits of glyphs read as spaces and /None text in annotations', () => {
+  const audit = read('src/audit.js');
+  // Text outside the page reads a pop-up (after the rest of the page, so
+  // one beside its comment is read once), the author of an annotation that
+  // is not a widget, a redaction mark's /OverlayText as its note and /T as
+  // its author, and a choice field's options; authors and options only for
+  // a hidden word they repeat.
+  assert.match(audit, /\.sort\(\(x, y\) => \(x\.subtype === 'Popup'\) - \(y\.subtype === 'Popup'\)\)/);
+  assert.match(audit, /\} else if \(a\.subtype === 'Popup'\) \{\n\s*add\('comment', p\.n, a\.contentsObj\?\.str, rect\);/);
+  assert.match(audit, /if \(a\.subtype !== 'Widget'\) add\('author', p\.n, a\.titleObj\?\.str, rect, 'Author'\);/);
+  assert.match(audit, /add\('redact', m\.page, str\('OverlayText'\)/);
+  assert.match(audit, /if \(a\.fieldType === 'Ch'\) add\('option', p\.n, otherOptions\(/);
+  assert.match(audit, /const LEAK_ONLY = new Set\(\[[^\]]*'author', 'option'\]\);/);
+  // A glyph read as a space counts as text only for a Type3 glyph that
+  // paints or a fontChar that draws a letter, which an embedded font's
+  // private-use fontChar never is.
+  assert.match(read('src/audit-ops.js'), /const ink = fi\.type3 \? [^;]*: DRAWN\.test\(gl\.fontChar \?\? ''\) \? gl\.fontChar : '';/);
+  // Text an annotation draws in a /None colour (run.noInk) is reported only
+  // for text fields and list and combo boxes; the invisible text finding
+  // names /None colours.
+  assert.match(audit, /const fields = new Map\(\(p\.annotations \|\| \[\]\)\.filter\(\(a\) => \(a\.fieldType === 'Tx' \|\| a\.fieldType === 'Ch'\) && a\.id\)/);
+  assert.equal(audit.match(/run\.noInk(?! =)/g).length, 1, 'run.noInk is read outside form field values');
+  assert.match(audit, /invisible: \{\n\s*title: [^\n]*\n\s*detail: [^\n]*set to draw nothing, shown in a colour that paints nothing, or drawn so faint/);
+
+  const section = (name) => readme.match(new RegExp(`\\*\\*${name}\\.\\*\\*.*`))[0];
+  const readmeText = ['Hidden text', 'Text outside the page', 'Other places text can hide', 'Letters read as spaces'].map(section).join('\n');
+  const page = html.replace(/<[^>]*>/g, '');
+  for (const [name, text] of [['README.md', readmeText], ['how-it-works.html', page]]) {
+    assert.match(text, /the text of a comment's pop-up \(a tool that takes a comment off the page[^)]*\/Parent[^)]*a pop-up with no parent keeps text of its own; a pop-up beside its comment is read once, with it\)/, `${name} does not name pop-up text`);
+    assert.match(text, /the author of a comment or other annotation that is not a form field \([^)]*\/T[^)]*reported only when it repeats a hidden word\)/, `${name} does not name comment authors`);
+    assert.match(text, /overlay text \((?:its )?`?\/OverlayText`?, read as its note\)/, `${name} does not name redaction overlay text`);
+    assert.match(text, /the options of a list or combo box [^.]*\/Opt[^.]*reported only when they repeat a hidden word/, `${name} does not name choice field options`);
+    assert.match(text, /shown in a colour that paints nothing \(a Separation (?:colour whose colorant is `\/None`, or a DeviceN colour whose colorants are all `\/None`|or DeviceN colour whose colorants are \/None)/, `${name} does not say text in a /None colour is invisible text`);
+    assert.match(text, /Text an annotation draws in a colour that paints nothing \(`?\/None`?\) is reported only for the value of a text field, list box or combo box/, `${name} does not say /None text in other annotations is not reported`);
+    assert.match(text, /Type3 glyph whose procedure paints or a glyph of a font that is not embedded\. An embedded font does not say which glyph it draws, so glyphs of an embedded font that pdf\.js reads as spaces are still read as spaces/, `${name} does not say embedded-font glyphs read as spaces stay spaces`);
+  }
+});

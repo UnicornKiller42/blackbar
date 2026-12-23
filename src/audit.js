@@ -2510,8 +2510,9 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     if (overlaps(box, p.view)) gr.box = union(gr.box, intersect(box, p.view));
   };
 
-  // Text fields by annotation id, for the value drawn in their appearance.
-  const fields = new Map((p.annotations || []).filter((a) => a.fieldType === 'Tx' && a.id).map((a) => [a.id, a]));
+  // Text fields and list and combo boxes by annotation id, for the value
+  // drawn in their appearance.
+  const fields = new Map((p.annotations || []).filter((a) => (a.fieldType === 'Tx' || a.fieldType === 'Ch') && a.id).map((a) => [a.id, a]));
   for (const run of p.runs) {
     if (run.annot && fields.has(run.annot) && clean(run.str) && !run.ocHidden) {
       // A field's value drawn white (or near white) with nothing coloured
@@ -2526,7 +2527,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
         p.rects.some((r) => own(r) && paintsColour(r)) ||
         p.shapes.some((r) => own(r) && paintsColour(r)) ||
         p.images.some((im) => own(im) && !im.whiteUnder?.runs.has(run.idx) && (!im.paint || paintsColour(im.paint)));
-      if ([0, 2, 4, 6].includes(run.mode % 8) && run.lum > LIGHT && run.alpha > 0 && !coloured) add('field', run);
+      if (run.noInk || ([0, 2, 4, 6].includes(run.mode % 8) && run.lum > LIGHT && run.alpha > 0 && !coloured)) add('field', run);
       continue;
     }
     if (run.annot) {
@@ -2742,7 +2743,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   const COPY = {
     field: {
       title: `Hidden text in a form field on page ${p.n}`,
-      detail: (n) => `${plural(n, 'form field value')} ${n === 1 ? 'is' : 'are'} drawn white or near white with no coloured field background under ${n === 1 ? 'it' : 'them'}, so nothing shows on the page, but ${n === 1 ? 'the value is' : 'the values are'} still in the file. Anyone can click into ${n === 1 ? 'the field, copy it or read it' : 'the fields, copy them or read them'} from the form data.`,
+      detail: (n) => `${plural(n, 'form field value')} ${n === 1 ? 'is' : 'are'} drawn white or near white with no coloured field background under ${n === 1 ? 'it' : 'them'}, or in a colour that paints nothing, so nothing shows on the page, but ${n === 1 ? 'the value is' : 'the values are'} still in the file. Anyone can click into ${n === 1 ? 'the field, copy it or read it' : 'the fields, copy them or read them'} from the form data.`,
       fix: 'Clear the field, or flatten the form and remove hidden information (in Acrobat: Remove hidden information), then save as a new file.',
     },
     layer: {
@@ -2752,7 +2753,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     },
     invisible: {
       title: `Invisible text on page ${p.n}`,
-      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} set to draw nothing, or drawn so faint or in such a blend mode that nothing shows on the page, and there is no scanned image under ${n === 1 ? 'it' : 'them'}. The text is still in the file and can be selected, copied or searched.`,
+      detail: (n) => `${plural(n, 'line')} of text ${n === 1 ? 'is' : 'are'} set to draw nothing, shown in a colour that paints nothing, or drawn so faint or in such a blend mode that nothing shows on the page, and there is no scanned image under ${n === 1 ? 'it' : 'them'}. The text is still in the file and can be selected, copied or searched.`,
       fix: "Delete the invisible text, or use Acrobat's Remove hidden information, then save as a new file.",
     },
     white: {
@@ -8075,8 +8076,9 @@ for (const c of PDF_DELIM) BYTE_CLASS[c] = 1;
 
 // Counts the operators in content stream data fed to it in pieces, and the
 // XObjects drawn by name (`/Fm0 Do`). Strings, comments and the data of
-// inline images are skipped.
-function opCounter() {
+// inline images are skipped. onOp, if given, is called with each operator
+// (its first 3 characters) and the name just before it, if any.
+function opCounter(onOp) {
   // 0 between tokens, 1 comment, 2 string, 3 hex string, 4 keyword or
   // number, 5 name, 6 inline image data, 7 after '<'.
   let state = 0, depth = 0, esc = false;
@@ -8093,6 +8095,7 @@ function opCounter() {
     state = 0;
     if (!isOp) return;
     c.ops++;
+    onOp?.(tok, lastName);
     if (tok === 'Do' && lastName != null) c.dos.set(lastName, (c.dos.get(lastName) || 0) + 1);
     else if (tok === 'ID') (state = 6), (ei = 0);
     lastName = null;
@@ -8173,8 +8176,8 @@ function opCounter() {
 // The operators in stream object `num` (decrypted and decoded, as pdf.js
 // reads it), counted until more than `budget`. Flate data is unpacked as it
 // is read; data that breaks off is counted as far as it goes. null if the
-// stream can't be read.
-async function streamOps(raw, num, budget) {
+// stream can't be read. onOp: as for opCounter.
+async function streamOps(raw, num, budget, onOp) {
   const src = raw.src();
   const objs = await raw.objs();
   const o = objs.get(num);
@@ -8187,7 +8190,7 @@ async function streamOps(raw, num, budget) {
     if (!decrypt) return null;
     data = await decrypt(num, genAt(src, o.stream), data, s.dict);
   }
-  const counter = opCounter();
+  const counter = opCounter(onOp);
   const names = filterNames(objs, num, s.dict) ?? ['unknown'];
   let k = 0;
   while (k < names.length && /^ASCII(?:85|Hex)Decode$/.test(names[k])) k++;
@@ -8283,6 +8286,133 @@ function pageOpsCounter(raw) {
     }
     return total;
   };
+}
+
+// A Separation colour space whose colorant is /None, or a DeviceN one whose
+// colorants are all /None, never paints: viewers such as Acrobat draw
+// nothing in it. pdf.js reads such a colour through the alternate space,
+// so text shown in it looked printed.
+function paintsNothing(objs, cs) {
+  if (!Array.isArray(cs)) return false;
+  const name = (v) => {
+    const n = nameOf(deref(objs, v));
+    return n == null ? null : unescName(n);
+  };
+  const kind = name(cs[0]);
+  if (kind === 'Separation') return name(cs[1]) === 'None';
+  const list = deref(objs, cs[1]);
+  return kind === 'DeviceN' && Array.isArray(list) && list.length > 0 && list.every((v) => name(v) === 'None');
+}
+
+// Per text-showing operator of page `pageNum` (Tj, TJ, ' and ", in its
+// content and the forms it draws, in the order pdf.js reads them): [fill,
+// outline], each true when that colour paints nothing (paintsNothing), as
+// `shows`; and per fill (f, F, f*, B, B*, b and b*), whether its colour
+// does, as `fills`. With `annotNum`, those of that annotation's normal appearance instead
+// (the one its /AS names, if it has several), with its own resources.
+// null when nothing on the page is shown or filled in such a colour, the file names
+// no such colour space, or the page can't be read.
+async function noInkText(raw, pageNum, annotNum = null) {
+  const objs = await raw.objs();
+  raw.noInk ??= [...objs.values()].some((o) => /Separation|DeviceN|#/.test(o.body) && /None|#/.test(o.body));
+  if (!raw.noInk) return null;
+  const { page, resources } = pageAndResources(objs, pageNum);
+  if (!(page instanceof Map)) return null;
+  const marks = [];
+  const fills = [];
+  const onPath = new Set();
+  let ops = 0;
+  const KEEP = /^(?:Tj|TJ|'|"|q|Q|Do|cs|CS|g|G|rg|RG|k|K|[fFbB]\*?)$/;
+  // Streams `nums` read with resources `res`, from colours [fill, stroke].
+  // false when one can't be read.
+  const read = async (nums, res, [fill, stroke], level) => {
+    const seen = [];
+    for (const num of nums) {
+      const c = await streamOps(raw, num, MAX_PAGE_OPS - ops, (op, name) => KEEP.test(op) && seen.push([op, name]));
+      if (!c || (ops += c.ops) > MAX_PAGE_OPS) return false;
+    }
+    const spaces = entry(objs, res, 'ColorSpace', RES_MAX);
+    const xobjs = entry(objs, res, 'XObject', RES_MAX);
+    const none = (n) => n != null && spaces instanceof Map && paintsNothing(objs, entry(objs, spaces, n, RES_MAX));
+    const stack = [];
+    for (const [op, name] of seen) {
+      if (op === 'q') stack.push([fill, stroke]);
+      else if (op === 'Q') [fill, stroke] = stack.pop() ?? [fill, stroke];
+      else if (op === 'cs') fill = none(name);
+      else if (op === 'CS') stroke = none(name);
+      else if (op === 'g' || op === 'rg' || op === 'k') fill = false;
+      else if (op === 'G' || op === 'RG' || op === 'K') stroke = false;
+      else if (/^[fFbB]/.test(op)) fills.push(fill);
+      else if (op !== 'Do') marks.push([fill, stroke]);
+      else {
+        const num = xobjs instanceof Map ? xobjs.get(name)?.ref : null;
+        const d = num == null || onPath.has(num) || level >= FORM_NEST ? null : objDict(objs, num, RES_MAX);
+        if (!(d instanceof Map) || d.stream == null || !isForm(objs, d)) continue;
+        onPath.add(num);
+        const own = entry(objs, d, 'Resources', RES_MAX);
+        const ok = await read([num], own instanceof Map ? own : res, [fill, stroke], level + 1);
+        onPath.delete(num);
+        if (!ok) return false;
+      }
+    }
+    return true;
+  };
+  if (annotNum != null) {
+    const a = objDict(objs, annotNum, RES_MAX);
+    const ap = entry(objs, a, 'AP', RES_MAX);
+    let n = ap instanceof Map ? ap.get('N') : null;
+    const states = deref(objs, n, 0, RES_MAX);
+    if (states instanceof Map && states.stream == null) n = states.get(nameOf(entry(objs, a, 'AS', RES_MAX)));
+    const num = n?.ref;
+    const d = num == null ? null : objDict(objs, num, RES_MAX);
+    if (!(d instanceof Map) || d.stream == null) return null;
+    const own = entry(objs, d, 'Resources', RES_MAX);
+    onPath.add(num);
+    if (!(await read([num], own instanceof Map ? own : null, [false, false], 0))) return null;
+  } else {
+    const contents = page.get('Contents');
+    const list = Array.isArray(contents) ? contents : Array.isArray(deref(objs, contents)) ? deref(objs, contents) : [contents];
+    const nums = list.map((v) => v?.ref).filter((v) => v != null);
+    if (!(await read(nums, resources, [false, false], 0))) return null;
+  }
+  return marks.some(([f, s]) => f || s) || fills.some(Boolean) ? { shows: marks, fills } : null;
+}
+
+// Text page p shows in a colour that paints nothing is drawn with no
+// opacity, so Hidden text finds it as invisible. Text an annotation's
+// appearance draws so is marked noInk when it paints nothing at all, so a
+// form field's value drawn so is hidden text in a form field. Only when the
+// operators read from the file line up one for one with those pdf.js gave,
+// the page's and each annotation's apart. A box or shape filled so, by the
+// page's content or an annotation's appearance, paints nothing either, so
+// it covers nothing and is no coloured field background.
+async function noInk(p, raw) {
+  if (!p.ref) return;
+  const at = new Map();
+  const blank = new Set();
+  const match = (shows = [], fills = [], marks) => {
+    if (marks?.shows.length === shows.length) shows.forEach((idx, k) => at.set(idx, marks.shows[k]));
+    if (marks?.fills.length === fills.length) fills.forEach((idx, k) => marks.fills[k] && blank.add(idx));
+  };
+  if (p.shows?.length || p.fills?.length) match(p.shows, p.fills, await noInkText(raw, p.ref.num));
+  for (const id of new Set([...(p.annotShows?.keys() || []), ...(p.annotFills?.keys() || [])])) {
+    const num = /^(\d+)R/.exec(id);
+    if (num) match(p.annotShows.get(id), p.annotFills.get(id), await noInkText(raw, p.ref.num, +num[1]));
+  }
+  for (const r of [...p.rects, ...p.shapes]) {
+    if (blank.has(r.idx)) Object.assign(r, { opaque: false, alpha: 0, masked: false, fillAlpha: 0 });
+  }
+  for (const run of p.runs) {
+    const [fill, stroke] = at.get(run.idx) || [];
+    if (!run.annot) {
+      if (fill) run.alpha = 0;
+      if (stroke) run.strokeAlpha = 0;
+      continue;
+    }
+    const mode = run.mode % 8;
+    const fills = mode % 2 === 0, strokes = [1, 2, 5, 6].includes(mode);
+    if ((fills || strokes) && (fill || !fills) && (stroke || !strokes)) run.noInk = true;
+  }
 }
 
 // Whether page `pageNum` of `raw` has too many operators for pdf.js to read.
@@ -8739,6 +8869,7 @@ export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
       if (p.glyphs.some((g) => !g.space && g.box[0] >= p.view[2])) p.shownWhole = await shownWhole(await rawIndex(), p).catch(() => null);
       await annotOpacity(p, rawIndex).catch(() => null);
       await annotLayer(p, rawFile, ocConfig).catch(() => null);
+      await noInk(p, rawFile).catch(() => null);
       const under = checkUnderBox(p, by['under-box']);
       checkScan(p, by['under-box'], under);
       checkAnnotText(p, by['under-box']);
