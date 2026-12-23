@@ -256,6 +256,10 @@ export function fileSummary(entry) {
   }
   const { leaks, warns } = severityCounts(entry.report);
   if (leaks) return { tone: 'leak', glyph: GLYPH.leak, text: plural(leaks, 'leak'), leaks, warns };
+  // A file read only in part says so, as its verdict does, not just "1 warning".
+  if ((entry.report.findings || []).some((f) => f.severity === 'warn' && isUnread(f))) {
+    return { tone: 'warn', glyph: GLYPH.warn, text: 'Check incomplete', leaks, warns, incomplete: true };
+  }
   if (warns) return { tone: 'warn', glyph: GLYPH.warn, text: plural(warns, 'warning'), leaks, warns };
   return { tone: 'pass', glyph: GLYPH.pass, text: 'No leaks found', leaks, warns };
 }
@@ -264,13 +268,15 @@ const TONE_RANK = { leak: 0, error: 1, warn: 2, pass: 3, busy: 4 };
 
 /**
  * Worst first: files with leaks (most leaks first), then files that couldn't
- * be checked, then warnings (most first), then clean files, then files still
- * waiting. Ties keep the order the files were given in.
+ * be checked, then files read only in part, then warnings (most first), then
+ * clean files, then files still waiting. Ties keep the order the files were
+ * given in.
  */
 export function orderFiles(entries) {
   return (entries || [])
     .map((entry, i) => ({ entry, i: Number.isFinite(entry?.index) ? entry.index : i, s: fileSummary(entry) }))
     .sort((a, b) => (TONE_RANK[a.s.tone] - TONE_RANK[b.s.tone])
+      || (Number(Boolean(b.s.incomplete)) - Number(Boolean(a.s.incomplete)))
       || (b.s.leaks - a.s.leaks)
       || (b.s.warns - a.s.warns)
       || (a.i - b.i))
@@ -286,6 +292,9 @@ export function batchStatusLine(entries, ms) {
   const time = ms < 50 ? 'under 0.1 s' : `${(ms / 1000).toFixed(1)} s`;
   let line = `Checked ${plural(entries.length, 'file')} (${plural(pages, 'page')}) in ${time}`;
   if (failed) line += `. ${failed} couldn't be checked`;
+  // Files the list shows as "Check incomplete" (read only in part, no leak).
+  const incomplete = done.filter((e) => fileSummary(e).incomplete).length;
+  if (incomplete) line += `. ${plural(incomplete, 'check')} incomplete`;
   return line;
 }
 
