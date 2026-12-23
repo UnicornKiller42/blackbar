@@ -8538,8 +8538,12 @@ function pageOpsCounter(raw) {
 // A Separation colour space whose colorant is /None, or a DeviceN one whose
 // colorants are all /None, never paints: viewers such as Acrobat draw
 // nothing in it. pdf.js reads such a colour through the alternate space,
-// so text shown in it looked printed.
-function paintsNothing(objs, cs) {
+// so text shown in it looked printed. An /Indexed space on such a base, and
+// an uncoloured /Pattern space over one, paint nothing either; a pattern
+// space paints nothing only while an uncoloured tiling pattern is set in
+// it (see noInkText), as a coloured pattern or a shading paints its own
+// colours whatever the space's base.
+function paintsNothing(objs, cs, depth = 0) {
   if (!Array.isArray(cs)) return false;
   const name = (v) => {
     const n = nameOf(deref(objs, v));
@@ -8547,6 +8551,7 @@ function paintsNothing(objs, cs) {
   };
   const kind = name(cs[0]);
   if (kind === 'Separation') return name(cs[1]) === 'None';
+  if ((kind === 'Indexed' || kind === 'Pattern') && depth < 2) return paintsNothing(objs, deref(objs, cs[1]), depth + 1);
   const list = deref(objs, cs[1]);
   return kind === 'DeviceN' && Array.isArray(list) && list.length > 0 && list.every((v) => name(v) === 'None');
 }
@@ -8592,10 +8597,13 @@ async function noInkText(raw, pageNum, annotNum = null) {
   const fills = [];
   const onPath = new Set();
   let ops = 0;
-  const KEEP = /^(?:Tj|TJ|'|"|q|Q|Do|cs|CS|g|G|rg|RG|k|K|[fFbB]\*?)$/;
-  // Streams `nums` read with resources `res`, from colours [fill, stroke].
+  const KEEP = /^(?:Tj|TJ|'|"|q|Q|Do|cs|CS|scn|SCN|g|G|rg|RG|k|K|[fFbB]\*?)$/;
+  // Streams `nums` read with resources `res`, from colours [fill, stroke,
+  // fillPat, strokePat]: fillPat and strokePat are true while the colour
+  // space is a pattern space over one that paints nothing, whose colour
+  // then paints nothing only with an uncoloured tiling pattern set (scn).
   // false when one can't be read.
-  const read = async (nums, res, [fill, stroke], level) => {
+  const read = async (nums, res, [fill, stroke, fillPat, strokePat], level) => {
     const seen = [];
     for (const num of nums) {
       const c = await streamOps(raw, num, MAX_PAGE_OPS - ops, (op, name) => KEEP.test(op) && seen.push([op, name]));
@@ -8603,15 +8611,26 @@ async function noInkText(raw, pageNum, annotNum = null) {
     }
     const spaces = entry(objs, res, 'ColorSpace', RES_MAX);
     const xobjs = entry(objs, res, 'XObject', RES_MAX);
+    const patterns = entry(objs, res, 'Pattern', RES_MAX);
     const none = (n) => n != null && spaces instanceof Map && paintsNothing(objs, entry(objs, spaces, n, RES_MAX));
+    const patternSpace = (n) => {
+      const cs = n != null && spaces instanceof Map ? entry(objs, spaces, n, RES_MAX) : null;
+      return Array.isArray(cs) && nameOf(deref(objs, cs[0])) === 'Pattern';
+    };
+    const uncoloured = (n) => {
+      const d = n != null && patterns instanceof Map ? entry(objs, patterns, n, RES_MAX) : null;
+      return d instanceof Map && entry(objs, d, 'PatternType', RES_MAX) === 1 && entry(objs, d, 'PaintType', RES_MAX) === 2;
+    };
     const stack = [];
     for (const [op, name] of seen) {
-      if (op === 'q') stack.push([fill, stroke]);
-      else if (op === 'Q') [fill, stroke] = stack.pop() ?? [fill, stroke];
-      else if (op === 'cs') fill = none(name);
-      else if (op === 'CS') stroke = none(name);
-      else if (op === 'g' || op === 'rg' || op === 'k') fill = false;
-      else if (op === 'G' || op === 'RG' || op === 'K') stroke = false;
+      if (op === 'q') stack.push([fill, stroke, fillPat, strokePat]);
+      else if (op === 'Q') [fill, stroke, fillPat, strokePat] = stack.pop() ?? [fill, stroke, fillPat, strokePat];
+      else if (op === 'cs') (fill = none(name)), (fillPat = fill && patternSpace(name)), (fill &&= !fillPat);
+      else if (op === 'CS') (stroke = none(name)), (strokePat = stroke && patternSpace(name)), (stroke &&= !strokePat);
+      else if (op === 'scn') fillPat && (fill = uncoloured(name));
+      else if (op === 'SCN') strokePat && (stroke = uncoloured(name));
+      else if (op === 'g' || op === 'rg' || op === 'k') (fill = false), (fillPat = false);
+      else if (op === 'G' || op === 'RG' || op === 'K') (stroke = false), (strokePat = false);
       else if (/^[fFbB]/.test(op)) fills.push(fill);
       else if (op !== 'Do') marks.push([fill, stroke]);
       else {
@@ -8620,7 +8639,7 @@ async function noInkText(raw, pageNum, annotNum = null) {
         if (!(d instanceof Map) || d.stream == null || !isForm(objs, d)) continue;
         onPath.add(num);
         const own = entry(objs, d, 'Resources', RES_MAX);
-        const ok = await read([num], own instanceof Map ? own : res, [fill, stroke], level + 1);
+        const ok = await read([num], own instanceof Map ? own : res, [fill, stroke, fillPat, strokePat], level + 1);
         onPath.delete(num);
         if (!ok) return false;
       }
@@ -8659,9 +8678,9 @@ async function noInkText(raw, pageNum, annotNum = null) {
   return marks.some(([f, s]) => f || s) || fills.some(Boolean) ? { shows: marks, fills } : null;
 }
 
-// Text page p shows in a colour that paints nothing is drawn with no
-// opacity, so Hidden text finds it as invisible. Text an annotation's
-// appearance draws so is marked noInk when it paints nothing at all, so a
+// Text page p shows in a colour that paints nothing (or in an uncoloured
+// pattern over one) is drawn with no opacity, so Hidden text finds it as
+// invisible. Text an annotation's appearance draws so is marked noInk when it paints nothing at all, so a
 // form field's value drawn so is hidden text in a form field. Only when the
 // operators read from the file line up one for one with those pdf.js gave,
 // the page's and each annotation's apart. A box or shape filled so, by the
@@ -8686,8 +8705,15 @@ async function noInk(p, raw) {
   for (const run of p.runs) {
     const [fill, stroke] = at.get(run.idx) || [];
     if (!run.annot) {
-      if (fill) run.alpha = 0;
-      if (stroke) run.strokeAlpha = 0;
+      // Text in a pattern is judged by the pattern's opacity.
+      if (fill) {
+        run.alpha = 0;
+        if (run.fillPattern) run.fillPattern.alpha = 0;
+      }
+      if (stroke) {
+        run.strokeAlpha = 0;
+        if (run.strokePattern) run.strokePattern.alpha = 0;
+      }
       continue;
     }
     const mode = run.mode % 8;
