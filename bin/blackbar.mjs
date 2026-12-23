@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // blackbar on the command line: audit redacted PDFs in scripts and CI.
 //
-//   blackbar file.pdf [more.pdf | folder ...] [--format text|json|sarif]
+//   blackbar file.pdf [more.pdf | folder | - ...] [--format text|json|sarif]
 //            [--sarif <file>] [--fail-on leak|warn|none]
 //
 // Exit codes: 0 nothing at or above --fail-on, 1 findings at or above it,
@@ -23,7 +23,11 @@ Folders are searched recursively for *.pdf files, following symbolic links.
 A file named more than once (directly and through its folder, say) is
 checked once. A folder given that holds no PDF gives a warning, which
 doesn't change the exit code unless no path given holds a PDF.
-Everything after -- is read as a path, even if it starts with "-".
+Everything after -- is read as a path, even if it starts with "-", but
+a - there is still standard input. A path of - reads one PDF from
+standard input, as in "curl -s URL | blackbar -". A file named - is
+reached as ./-, and shown as ./- (.\- on Windows) so it differs from
+standard input.
 
 Options:
   --json             One JSON object per file (one per line): the engine report
@@ -114,7 +118,28 @@ const READ_ERRORS = {
   EACCES: "Permission denied, so blackbar can't read this file.",
   EPERM: "Permission denied, so blackbar can't read this file.",
   ERR_FS_FILE_TOO_LARGE: 'This file is over 2 GB, too large for blackbar to check.',
+  STDIN_TTY: 'Nothing was piped in. Pipe a PDF in, as in blackbar - < file.pdf, or give its file name.',
 };
+
+// "-" is standard input, as for most command-line tools: "curl -s URL |
+// blackbar -" checks the download. It was read as a file named "-", which
+// gave "No such file." A file named "-" is still reached as ./-, and is
+// shown as ./- (see displayPath) so it is not taken for standard input.
+const STDIN = '-';
+
+// The PDF piped in, read to the end. Refused when stdin is a terminal, where
+// reading would wait for typing, and over 2 GB, as readFileSync refuses a file.
+async function readStdin() {
+  if (process.stdin.isTTY) throw Object.assign(new Error('stdin is a terminal'), { code: 'STDIN_TTY' });
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    size += chunk.length;
+    if (size > 2 ** 31 - 1) throw Object.assign(new Error('stdin too large'), { code: 'ERR_FS_FILE_TOO_LARGE' });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
 
 // Node's errors from writing the --sarif file, as what went wrong and what to do.
 const WRITE_ERRORS = {
@@ -184,8 +209,13 @@ const SARIF_LEVEL = { leak: 'error', warn: 'warning' };
 // On another Windows drive relative() gives the resolved absolute path, kept
 // as it is, since a drive-relative D:a.pdf as given is not absolute. For the
 // same reason a drive-relative C:..\a.pdf that leads out is resolved.
+// Standard input is shown as "-"; a real file that would also show as "-"
+// (./- in the current folder) is shown as ./-, so the two differ. "-" is
+// written out rather than STDIN: tests run this function on its own.
 function displayPath(path) {
+  if (path === '-') return '-';
   const rel = relative(process.cwd(), path);
+  if (rel === '-') return `.${sep}-`;
   if (isAbsolute(rel)) return rel;
   const outside = rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../');
   if (!outside) return rel || path;
@@ -358,6 +388,11 @@ function expand(paths) {
     return n;
   };
   for (const p of paths) {
+    // Standard input is read once, however often "-" is given.
+    if (p === STDIN) {
+      if (!listed.has(STDIN)) { listed.add(STDIN); out.push(p); }
+      continue;
+    }
     let st = null;
     try { st = statSync(p); } catch { /* reported when read */ }
     if (!st?.isDirectory()) add(p);
@@ -488,7 +523,7 @@ async function main() {
     }
     let bytes, report;
     try {
-      bytes = new Uint8Array(readFileSync(path));
+      bytes = new Uint8Array(path === STDIN ? await readStdin() : readFileSync(path));
       report = await audit(bytes, { pdfjs });
     } catch (err) {
       unreadable = true;

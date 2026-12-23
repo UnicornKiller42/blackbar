@@ -15,6 +15,7 @@ inputs:
       outgoing/, is searched to every depth, hidden folders and links included.
       Globs ignore letter case, so *.pdf also finds SCAN.PDF.
       A folder listed that holds no PDF gives a warning, not a failure.
+      A word -, typed or listed by a glob, is the file or folder named -.
     required: true
   fail-on:
     description: "Lowest severity that fails the step: leak, warn or none. Empty means leak."
@@ -63,4 +64,10 @@ runs:
           set -f
         done
         set +f
+        # The command line reads "-" as standard input, which the Action never
+        # means: a folder named "-" listed by "*" (bash gives "-", not "./-")
+        # gave "-: This file is empty." and its leaks went unreported.
+        for i in "${!paths[@]}"; do
+          if [ "${paths[i]}" = - ]; then paths[i]=./-; fi
+        done
         node "$GITHUB_ACTION_PATH/bin/blackbar.mjs" --fail-on "${BLACKBAR_FAIL_ON:-leak}" "${sarif[@]}" -- "${paths[@]}"
