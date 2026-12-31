@@ -759,11 +759,13 @@ function fontInfo(page, id, cache, opName) {
  *   appearances had more bands than their budget (or the file's), so the rest
  *   were not banded.
  *   glyph: { ch, box:[x0,y0,x1,y1], idx, run, space, adv, gap? }
- *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, fillPattern, strokePattern, blend, isolated, size, ocHidden, annot, annotRect, clip, glyphs:[i...] }
+ *   run:   { idx, str, box, mode, rgb, lum, alpha, strokeRgb, strokeAlpha, fillPattern, strokePattern, blend, isolated, size, ocHidden, annot, annotRect, annotScale, clip, glyphs:[i...] }
  *          (isolated: drawn inside an isolated transparency group, so its
  *           blend mode does not mix it with the page;
  *           clip: bounding box of the active clipping path, or null;
  *           annotRect: in an annotation's appearance, the /Rect it is clipped to;
+ *           annotScale: how much that appearance, or the form in it the text is
+ *           drawn from, is scaled down on the page, at most 1;
  *           clipPaint: set as a clip (7 Tr) and painted through, { lum, alpha, rgb }:
  *           mode is then 4 and rgb, alpha or fillPattern what was painted;
  *           ownFill: set as fill and clip (4 Tr) and painted through all over)
@@ -845,6 +847,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
 
   const fresh = () => ({
     ctm: IDENTITY,
+    formScale: 1, // in an annotation, how much the form being drawn is scaled down (scaleOf)
     rgb: [0, 0, 0],
     fillOk: true, // solid colour (not a pattern / transparent)
     pattern: false, // pattern or gradient fill
@@ -902,6 +905,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   // The annotation's /Rect, which viewers clip its appearance to (its /BBox
   // mapped onto the page), or null on the page itself.
   let annotRect = null;
+  // How much a form is scaled down on the page (at most 1); 1 for one squashed
+  // flat, which shows nothing at any size.
+  const scaleOf = ([a, b, c, d]) => Math.min(1, Math.hypot(a, b), Math.hypot(c, d)) || 1;
   let pendingClip = false; // clip / eoClip seen, waiting for its path
   const annotStack = [];
   let tm = IDENTITY;
@@ -1021,6 +1027,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
       ocHidden: ocHidden(),
       annot,
       annotRect,
+      annotScale: annot ? g.formScale : undefined,
       clip: textClipBox(),
       clipRects: g.clipRects ?? null,
       glyphs: [],
@@ -1137,6 +1144,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         formDepth++;
         save();
         if (args?.[0]) g.ctm = mul(args[0], g.ctm);
+        if (annot) g.formScale &&= scaleOf(g.ctm);
         // The form's /BBox clips everything it draws.
         const bb = args?.[1];
         if (bb && bb.length === 4 && [...bb].every(Number.isFinite)) {
@@ -1184,6 +1192,8 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         const t = args?.[2] || IDENTITY;
         const mtx = args?.[3] || IDENTITY;
         g.ctm = mul(mtx, mul(t, IDENTITY));
+        // 0 for a /Rect of no size, whose words are clipped away, not tiny.
+        g.formScale = Math.hypot(t[0], t[1]) * Math.hypot(t[2], t[3]) && scaleOf(g.ctm);
         break;
       }
       case 'endAnnotation': {
@@ -1293,10 +1303,13 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         // sh paints a gradient over the whole clip, and with no clip over
         // the whole page. Unclipped, it is kept only when all its colours
         // are dark enough for white text on it to show: white text on a
-        // near-white gradient is still white text.
-        if (!inMask && (g.clip || (!annot && page?.view && (shadingLightest(page, args?.[0]) ?? 1) < LIGHT))) {
+        // near-white gradient is still white text. In an annotation it
+        // paints the /Rect, which its appearance is clipped to, and counts
+        // unless all its colours are near white.
+        const inAnnot = !g.clip && annotRect && !((shadingRange(page, args?.[0])?.[0] ?? 0) > LIGHT) ? annotRect : null;
+        if (!inMask && (g.clip || inAnnot || (!annot && page?.view && (shadingLightest(page, args?.[0]) ?? 1) < LIGHT))) {
           shapes.push({
-            box: g.clip || [...page.view],
+            box: g.clip || inAnnot || [...page.view],
             idx: i,
             rgb: null,
             lum: null,

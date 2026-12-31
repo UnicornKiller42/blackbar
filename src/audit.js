@@ -573,7 +573,11 @@ function sampleCells(img, lum, s, step, gw, gh) {
 //   encloses are holes on the BAR_HOLES and BAR_HOLE_PT rules, so a shaded
 //   table header with text in it is no bar.
 // Returns { bars, grey, blank }: grey[k] says whether bars[k] is grey, and
-// blank lists the OCR words over blank paper (see blankWords).
+// blank lists the OCR words over blank paper (see blankWords). big lists the
+// black and grey areas too large for a bar (BAR_MAX) but as solid as one,
+// { box, bar }: they are not checked, which the OCR warning says. bar: a
+// black one with no more light in it than a bar may hold. A mostly dark scan
+// gives null and sets im.scanDark, for the same warning.
 function scanOf(img, im, view, model, tile = false) {
   if (!tile && coverage(view, im.box) < SCAN_PAGE) return null;
   const lum = lumReader(img);
@@ -584,7 +588,10 @@ function scanOf(img, im, view, model, tile = false) {
   const step = Math.max(1, Math.floor(s / 2)); // up to 4 samples a cell
   const n = gw * gh;
   const { dark, light, tone, hist, darkCells } = sampleCells(img, lum, s, step, gw, gh);
-  if (darkCells > SCAN_DARK * n) return null;
+  if (darkCells > SCAN_DARK * n) {
+    im.scanDark = true;
+    return null;
+  }
   // The paper's tone: a high percentile of the cells' tones.
   let paper = 255;
   for (let t = 0, acc = 0; t < 256; t++) {
@@ -607,7 +614,7 @@ function scanOf(img, im, view, model, tile = false) {
   const ax = (m[0] * s) / w, ay = (m[1] * s) / w;
   const bx = (-m[2] * s) / h, by = (-m[3] * s) / h;
   const cellArea = Math.abs(ax * by - ay * bx);
-  const bars = [];
+  const bars = [], big = [];
   const label = new Int32Array(n); // region number + 1 of each dark cell
   const outside = new Int32Array(n); // region number + 1 of the light it does not enclose
   const stack = new Int32Array(n);
@@ -635,32 +642,33 @@ function scanOf(img, im, view, model, tile = false) {
       if (y < gh - 1 && dark[i + gw] && !label[i + gw]) label[i + gw] = id, stack[top++] = i + gw;
     }
     const boxCells = (x1 - x0 + 1) * (y1 - y0 + 1);
-    if (boxCells > BAR_MAX * n) continue;
+    const tooBig = boxCells > BAR_MAX * n;
     const box = pageBox(x0, y0, x1 + 1, y1 + 1);
     const bw = box[2] - box[0], bh = box[3] - box[1];
     // barBox's box is never much bigger than the bounding box: rule out early.
     if (Math.min(bw, bh) < BAR_SHORT || Math.max(bw, bh) < BAR_LONG) continue;
     if (!barBox(cells, count, gw, [ax, ay, bx, by], cellArea, us, vs, sorted)) continue;
     const [holes, patch] = enclosedLight(id, x0, y0, x1, y1, gw, label, (i) => light[i], outside, stack);
-    if (holes > BAR_HOLES * count || Math.max(patch[0] * Math.hypot(ax, ay), patch[1] * Math.hypot(bx, by)) >= BAR_HOLE_PT) continue;
-    bars.push({ box, grey: false });
+    const holed = holes > BAR_HOLES * count || Math.max(patch[0] * Math.hypot(ax, ay), patch[1] * Math.hypot(bx, by)) >= BAR_HOLE_PT;
+    if (tooBig) big.push({ box, bar: !holed });
+    else if (!holed) bars.push({ box, grey: false });
   }
   if (paper >= 0.5 * 255) {
     const grid = { w, h, s, step, gw, gh, n, lum, tone, dark, paper, pageBox, cell: [ax, ay, bx, by], cellArea };
-    const scratch = { grey: light, label, outside, stack, cells, us, vs, sorted };
+    const scratch = { big, grey: light, label, outside, stack, cells, us, vs, sorted };
     for (const box of greyBars(grid, scratch, region)) bars.push({ box, grey: true });
   }
   // Top to bottom, then left to right, as the page reads.
   bars.sort((a, b) => b.box[3] - a.box[3] || a.box[0] - b.box[0]);
   const blank = blankWords(img, im, model, paper / 255, { tone, s, gw });
-  return { bars: bars.map((b) => b.box), grey: bars.map((b) => b.grey), blank };
+  return { bars: bars.map((b) => b.box), grey: bars.map((b) => b.grey), blank, big };
 }
 
 // Grey bars in a scan, as page boxes (see scanOf). grid: the cell grid
 // scanOf built and what it knows about it; scratch: its scratch arrays
 // (grey takes the place of light, which black bars no longer need); region:
 // the last region number used for black bars.
-function greyBars({ w, h, s, step, gw, gh, n, lum, tone, dark, paper, pageBox, cell, cellArea }, { grey, label, outside, stack, cells, us, vs, sorted }, region) {
+function greyBars({ w, h, s, step, gw, gh, n, lum, tone, dark, paper, pageBox, cell, cellArea }, { big, grey, label, outside, stack, cells, us, vs, sorted }, region) {
   const [ax, ay, bx, by] = cell;
   const found = [];
   // Variance of cell i's samples, in levels squared: only grey cells and the
@@ -726,8 +734,11 @@ function greyBars({ w, h, s, step, gw, gh, n, lum, tone, dark, paper, pageBox, c
     }
     if (count < 4) continue;
     const boxCells = (x1 - x0 + 1) * (y1 - y0 + 1);
-    if (boxCells > BAR_MAX * n) continue;
     const box = pageBox(x0, y0, x1 + 1, y1 + 1);
+    if (boxCells > BAR_MAX * n) {
+      if (barBox(cells, count, gw, [ax, ay, bx, by], cellArea, us, vs, sorted)) big.push({ box, bar: false });
+      continue;
+    }
     const bw = box[2] - box[0], bh = box[3] - box[1];
     if (Math.min(bw, bh) < GREY_SHORT || Math.max(bw, bh) < GREY_LONG) continue;
     // Flat: the spread of all its samples, between cells and inside them.
@@ -1424,12 +1435,19 @@ function pathCoverage(b, path) {
   return n / (SAMPLES * SAMPLES);
 }
 
+// A shape much taller than wide: a stroke of a drawn letter, as far as text
+// across the page goes. Over a line that runs up or down the page it is as
+// long as that line, the way a wide box is over a level one, so there it
+// covers what lies inside its outline.
+const narrowShape = ([x0, y0, x1, y1]) => x1 - x0 < 0.35 * (y1 - y0);
+// Whether a run's letters follow each other up or down the page: a line
+// turned a quarter, or a column of vertical writing (whose m is null).
+const runsUp = (run) => runsSideways(run) || run.m === null;
+
 // A filled shape that is part of a drawing rather than laid over words: a
-// narrow stroke of a letter drawn as outlines, or a badge, key cap or logo
-// with a symbol or picture drawn on it in another colour.
+// narrow stroke of a letter drawn as outlines (see narrowShape), or a badge,
+// key cap or logo with a symbol or picture drawn on it in another colour.
 function shapeInDrawing(p, s) {
-  const [x0, y0, x1, y1] = s.box;
-  if (x1 - x0 < 0.35 * (y1 - y0)) return true;
   const on = (o) => o !== s && o.idx > s.idx && !o.annot && !o.ocHidden && contains(s.box, ...center(o.box));
   return p.images.some(on) || [...p.rects, ...p.shapes].some((o) => on(o) && (o.pattern || (o.lum != null && Math.abs(o.lum - s.lum) > 0.3)));
 }
@@ -1481,10 +1499,17 @@ function checkUnderBox(p, out) {
   // polygons) cover what lies inside their outline, on the same rules. Not
   // on an icon-sized page, where every shape is part of the picture.
   if (!iconPage(p.view)) {
+    let upNear = null; // the lines that run up or down the page
     for (const s of p.shapes) {
-      if (!s.path || !covers(s) || shapeInDrawing(p, s)) continue;
+      if (!s.path || !covers(s)) continue;
+      const narrow = narrowShape(s.box);
+      if (narrow) {
+        upNear ??= bandIndex(p.runs.filter((run) => !run.annot && !run.ocHidden && runsUp(run)));
+        if (!upNear(s.box).length) continue;
+      }
+      if (shapeInDrawing(p, s)) continue;
       if (s.lum >= DARK && fields.some((f) => coverage(s.box, f) > 0.5)) continue;
-      rects.push({ ...s, shape: true });
+      rects.push({ ...s, shape: true, narrow });
     }
     // Thick opaque stroked lines and box outlines (a marker line drawn over
     // a name): a glyph counts only when a band hides most of its height (see
@@ -1572,6 +1597,7 @@ function checkUnderBox(p, out) {
     for (const gi of run.glyphs) {
       const g = p.glyphs[gi];
       for (const r of candidates) {
+        if (r.narrow && !runsUp(run)) continue;
         let band = null;
         if (r.stroke) {
           band = bandCovers(g, run, strokeNear(r, run));
@@ -1955,6 +1981,87 @@ function checkAnnotText(p, out) {
   }
 }
 
+// Words a stamp, text box or other annotation draws that a dark fill drawn
+// after them hides: its own, or that of another annotation laid on top. The
+// page's rules for a cover hold: an opaque near-black rectangle or filled
+// shape over more than half of a letter, cut to its clip. The page's own
+// boxes are drawn before every annotation and hide none of its words. Another
+// annotation counts only when it is of a type that can cover the page's text
+// (see checkUnapplied) or a redaction mark: not a link, a pop-up or the icon
+// of a sticky note or attached file. Left out: words printed again on top in another colour, words of a comment
+// reported above, and form fields, whose place in the order viewers draw in
+// is not known. Glyphs found are added to coveredGlyphs.
+function checkAnnotCovers(p, out, coveredGlyphs) {
+  const runs = p.runs.filter((r) => r.annot && !r.ocHidden && clean(r.str));
+  if (!runs.length) return;
+  const annots = new Map(p.annotations.map((a) => [a.id, a]));
+  const drawn = (id) => annots.has(id) && annots.get(id).subtype !== 'Widget';
+  const onTop = (a) => COVER_TYPES.has(a.subtype) || LINE_MARKS.has(a.subtype) || a.subtype === 'Redact';
+  const covers = [];
+  for (const list of [p.rects, p.shapes]) {
+    for (const r of list) {
+      if (!r.annot || !r.opaque || r.ocHidden || !(r.lum < DARK) || blendShows(r) || !drawn(r.annot)) continue;
+      const a = annots.get(r.annot);
+      if ((a.rawCa ?? a.rawCA ?? 1) < 0.99) continue;
+      if (list === p.shapes && (!r.path || shapeInDrawing(p, r))) continue;
+      const box = r.clip ? intersect(r.shapeBox || r.box, r.clip) : r.shapeBox || r.box;
+      if (box[2] > box[0] && box[3] > box[1]) covers.push({ box, idx: r.idx, own: onTop(a) ? null : r.annot, rgb: r.rgb, path: r.path, shape: list === p.shapes, narrow: list === p.shapes && narrowShape(r.box) });
+    }
+  }
+  if (!covers.length) return;
+  const near = bandIndex(covers);
+  const under = new Map(); // cover -> glyph numbers
+  for (const run of runs) {
+    if (!drawn(run.annot)) continue;
+    // The one on top first.
+    const over = near(run.box, (c) => c.idx > run.idx && (!c.own || c.own === run.annot) && !(c.narrow && !runsUp(run)) && overlaps(c.box, run.box)).sort((a, b) => b.idx - a.idx);
+    if (!over.length) continue;
+    for (const gi of run.glyphs) {
+      const b = p.glyphs[gi].box;
+      const c = over.find((c) => coverage(b, c.box) > 0.5 && (!c.path || (pathCoverage(b, c.path) ?? (c.shape ? 0 : 1)) > 0.5));
+      if (!c) continue;
+      if (!under.has(c)) under.set(c, []);
+      under.get(c).push(gi);
+    }
+  }
+  if (!under.size) return;
+  const nearRuns = bandIndex(runs);
+  const shows = (r) => r.mode % 4 !== 3 && (r.alpha > 0 || r.strokeAlpha > 0 || r.fillPattern);
+  for (const [c, ids] of under) {
+    const onTop = squash(nearRuns(c.box, (r) => r.idx > c.idx && overlaps(r.box, c.box) && shows(r) && colourDiff(r.rgb, c.rgb) >= 0.2).map((r) => r.str).join(''));
+    const byAnnot = new Map();
+    for (const gi of ids) {
+      const id = p.runs[p.glyphs[gi].run].annot;
+      if (!byAnnot.has(id)) byAnnot.set(id, []);
+      byAnnot.get(id).push(gi);
+    }
+    const kept = [];
+    for (const [id, list] of byAnnot) {
+      const a = annots.get(id);
+      const words = squash(textOf(list.map((i) => p.glyphs[i]), p.runs));
+      if (!words || onTop.includes(words)) continue;
+      for (const i of list) coveredGlyphs.add(i);
+      const note = annotText(a)?.text;
+      if (note && squash(note).includes(words) && out.some((f) => f.page === p.n && f.recovered === note && f.title.startsWith('Comment text under'))) continue;
+      if (note && a.subtype === 'FreeText' && squash(note) === words) (p.unseenNotes ??= []).push(note);
+      kept.push(...list);
+    }
+    if (!kept.length) continue;
+    const list = kept.map((i) => p.glyphs[i]);
+    const n = list.filter((g) => !g.space).length;
+    out.push({
+      check: 'under-box',
+      severity: 'leak',
+      page: p.n,
+      rect: round2(c.box),
+      title: `Annotation text under a black ${c.shape ? 'shape' : 'box'} on page ${p.n}`,
+      detail: `A stamp, text box or other annotation draws ${plural(n, 'character')} that a black ${c.shape ? 'shape' : 'box'} on top of ${n === 1 ? 'it' : 'them'} hides. The ${c.shape ? 'shape' : 'box'} is part of an annotation too, and the text is still in the file underneath it. Anyone can move or delete an annotation, or read the text from the file.`,
+      fix: 'Delete the annotations, redact the area with a tool that removes content, then save as a new file.',
+      recovered: textOf(list, p.runs),
+    });
+  }
+}
+
 const IN_FILE = 'Anyone can select it, copy it or search for it.';
 
 function imageFinding(p, r, chars, recovered) {
@@ -2000,6 +2107,11 @@ const OUTLINED = new Set(['Square', 'Circle', 'Polygon']);
 // never the whole /Rect by colour alone: a thin arrow pointing at a word
 // is not a cover, a 14 pt black line drawn through a name is.
 const LINES = new Set(['Line', 'PolyLine']);
+
+// Marks drawn on words. Their usual appearance is a thin line, a squiggle or
+// a colour the words show through, so /C and the size of the /Rect say
+// nothing: only solid dark paint that hides the letters counts (paintHides).
+const LINE_MARKS = new Set(['StrikeOut', 'Underline', 'Squiggly']);
 
 function annotationColour(a) {
   const c = a.color;
@@ -2236,6 +2348,40 @@ function bandHides(a, rect, glyphs, drawn = []) {
   return hidden;
 }
 
+// The glyphs of list that the dark fills and strokes annotation a draws hide,
+// with the spaces between two of them. Each fill, cut to its clip, and each
+// stroke is a band on a page stroke's rules (see bandCovers): thick for the
+// font and over most of a letter's height, so a strikethrough, an underline
+// or a squiggle hides nothing, however tight its /Rect is. Opaque paint
+// only, and black alone where a blend mode mixes it with the page.
+function paintHides(p, a, list, fillSeen, strokeSeen) {
+  const solid = (r) => r.annot === a.id && r.opaque && !r.ocHidden && r.lum < DARK && !blendShows(r) && (!r.blend || nearBlack(r.rgb));
+  const bands = strokeSeen ? (p.strokes || []).filter(solid).flatMap((s) => s.bands) : [];
+  if (fillSeen) {
+    for (const r of [...p.rects, ...p.shapes].filter(solid)) {
+      const box = r.clip ? intersect(r.shapeBox || r.box, r.clip) : r.shapeBox || r.box;
+      const w = box[2] - box[0], h = box[3] - box[1];
+      if (w > 0 && h > 0) bands.push({ box, thick: Math.min(w, h), horizontal: w >= h, path: r.path });
+    }
+  }
+  if (!bands.length) return [];
+  const near = bandIndex(bands);
+  const hidden = new Set();
+  for (const g of list) {
+    if (g.space) continue;
+    const over = near(g.box, (b) => overlaps(b.box, g.box) && (!b.path || (pathCoverage(g.box, b.path) ?? 0) > 0.5));
+    if (over.length && bandCovers(g, p.runs[g.run], over)) hidden.add(g);
+  }
+  return list.filter((g, i) => hidden.has(g) || (g.space && hidden.has(list[i - 1]) && hidden.has(list[i + 1])));
+}
+
+// One box for each run of text the glyphs of list belong to.
+function runBoxes(list) {
+  const byRun = new Map();
+  for (const g of list) byRun.set(g.run, union(byRun.get(g.run), g.box));
+  return [...byRun.values()].map(round2);
+}
+
 function checkUnapplied(p, out) {
   for (const a of p.annotations) {
     if (!a.rect || (a.annotationFlags & 2) !== 0) continue; // hidden annotations cover nothing
@@ -2275,7 +2421,8 @@ function checkUnapplied(p, out) {
     // Only by its drawn fill, never by colour alone: a field's /MK colours
     // are not always what a reader draws.
     const field = a.subtype === 'Widget';
-    if (!COVER_TYPES.has(a.subtype) && !field) continue;
+    const lineMark = LINE_MARKS.has(a.subtype);
+    if (!COVER_TYPES.has(a.subtype) && !field && !lineMark) continue;
     // An annotation in a layer that is switched off (/OC) is not drawn, so it
     // hides nothing: the text under it shows. pdf.js wraps its appearance in
     // the layer, so everything it draws is marked hidden.
@@ -2330,7 +2477,7 @@ function checkUnapplied(p, out) {
       return null;
     };
     const fillsDark = (r) => fillSeen && r.annot === a.id && ((r.opaque && r.lum < DARK) || patternDark(r)) && coverage(rect, r.box) > 0.5;
-    const darkFills = [...p.rects.filter(fillsDark), ...p.shapes.filter(fillsDark)];
+    const darkFills = lineMark ? [] : [...p.rects.filter(fillsDark), ...p.shapes.filter(fillsDark)];
     const darkFill = coverOf(darkFills);
     const drawnDark = !!darkFill;
     // A watermark counts only by the dark fill it draws too: its /C, when it
@@ -2356,13 +2503,21 @@ function checkUnapplied(p, out) {
     const dark =
       drawnDark ||
       !!drawnFill ||
-      (!OUTLINED.has(a.subtype) && !LINES.has(a.subtype) && colourSeen && col && luminance(col) < DARK && Math.max(...col) < 0.35);
+      (!OUTLINED.has(a.subtype) && !LINES.has(a.subtype) && !lineMark && colourSeen && col && luminance(col) < DARK && Math.max(...col) < 0.35);
     // An outline with no dark fill, or a line, still hides what lies under a
     // stroke band thick enough: only the glyphs under the band count.
     const band = !dark && (OUTLINED.has(a.subtype) || LINES.has(a.subtype));
-    if (!dark && !band) continue;
+    // A line mark, or a highlight that is not black by its colour or by one
+    // fill over most of its /Rect, still hides the words it paints over in
+    // solid black, line by line.
+    const painted = lineMark || (!dark && a.subtype === 'Highlight');
+    if (!dark && !band && !painted) continue;
     let marks = {};
     let list = under();
+    if (painted) {
+      list = paintHides(p, a, list, fillSeen, strokeSeen);
+      marks = { rects: runBoxes(list) };
+    }
     // Fills that are all clipped cover only the text their shown parts hide.
     const covering = drawnDark ? darkFills : drawnFill ? drawnFills : [];
     if (covering.length && covering.every((r) => r.clip)) list = list.filter((g) => hides(g, covering));
@@ -2380,12 +2535,7 @@ function checkUnapplied(p, out) {
       list = list.filter((g, i) => hidden.has(g) || (g.space && hidden.has(list[i - 1]) && hidden.has(list[i + 1])));
       // The /Rect spans the whole frame: outline the hidden text instead, one
       // box for each run of text.
-      const byRun = new Map();
-      for (const g of list) {
-        const b = byRun.get(g.run);
-        byRun.set(g.run, b ? [Math.min(b[0], g.box[0]), Math.min(b[1], g.box[1]), Math.max(b[2], g.box[2]), Math.max(b[3], g.box[3])] : [...g.box]);
-      }
-      marks = { rects: [...byRun.values()].map(round2) };
+      marks = { rects: runBoxes(list) };
     }
     if (a.subtype === 'Ink' && !drawnDark) {
       // Black by colour alone: only strokes thick or dense enough to hide
@@ -2400,7 +2550,7 @@ function checkUnapplied(p, out) {
       }
     }
     const chars = list.filter((g) => !g.space).length;
-    const kind = field ? 'form field' : a.subtype === 'Square' ? 'square' : a.subtype === 'Highlight' ? 'highlight' : a.subtype === 'Ink' ? 'ink drawing' : a.subtype === 'FreeText' ? 'text box' : a.subtype.toLowerCase();
+    const kind = field ? 'form field' : a.subtype === 'Square' ? 'square' : a.subtype === 'Highlight' ? 'highlight' : a.subtype === 'Ink' ? 'ink drawing' : a.subtype === 'FreeText' ? 'text box' : lineMark ? MARKUP_NOTES.get(a.subtype) : a.subtype.toLowerCase();
     out.push({
       check: 'unapplied',
       severity: 'leak',
@@ -2462,6 +2612,103 @@ const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 // wide, or two clips that do not meet), which shows nothing at all: half a
 // point either side of a line through the text would show every letter.
 const clipShown = ([x0, y0, x1, y1]) => (x1 > x0 && y1 > y0 ? [x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5] : null);
+
+// The text runs a visible stamp, text box or other annotation draws in its
+// appearance so that they do not show, each with how: 'white' (or near
+// white), 'invisible' (render mode 3, or at opacity 0) or 'tiny'. Judged with
+// more care than the page's own text, since a stamp or text box is laid over
+// whatever is there:
+// - white text counts only when its middle and both ends lie on nothing
+//   coloured, drawn by the page, by this annotation or by one before it. A
+//   form field counts as drawn first wherever it comes, an annotation with
+//   no appearance of its own as coloured (viewers make one up), and so does
+//   a text box's own background colour (/C). A coloured fill under a soft
+//   mask counts too, since how much of it shows is not read;
+// - tiny text counts only when it is set that small, not when the whole
+//   appearance (a seal with small print), or a form drawn in it, is scaled
+//   down;
+// - invisible text over an image is left out, as it may be its OCR text, and
+//   so is invisible text under letters the annotation draws as shapes;
+// - words the annotation also draws so that they show are left out: a white
+//   halo or shadow behind them, or a second copy.
+// Left out too: form fields and redaction marks, which have checks of their
+// own, and letters drawn in a pattern, a blend mode or a Type3 font's own
+// colour, which are taken to show.
+function unseenInAnnots(p, underGlyphs) {
+  const how = new Map();
+  if (p.tooBusy) return how; // what lies under the annotations was not read
+  const byAnnot = new Map();
+  for (const run of p.runs) {
+    if (!run.annot || run.ocHidden || !clean(run.str)) continue;
+    if (!byAnnot.has(run.annot)) byAnnot.set(run.annot, []);
+    byAnnot.get(run.annot).push(run);
+  }
+  if (!byAnnot.size) return how;
+  const annots = new Map((p.annotations || []).map((a) => [a.id, a]));
+  const isField = (id) => annots.get(id)?.subtype === 'Widget';
+  let near = null;
+  const index = () =>
+    (near ??= [
+      p.rects, p.shapes, p.strokes || [],
+      p.annotations.filter((b) => b.rect && b.subtype !== 'Link' && b.subtype !== 'Popup' && !b.hasAppearance).map((b) => ({ box: normRect(b.rect), id: b.id })),
+    ].map((list) => bandIndex(list)));
+  const outlined = (run) => {
+    const on = (o) => o.annot === run.annot && !o.ocHidden && contains(run.box, ...center(o.box));
+    return index()[0](run.box, on).length + index()[1](run.box, on).length >= Math.min(3, squash(run.str).length);
+  };
+  const onColour = (run, x, y) => {
+    index();
+    const first = (o) => (o.idx < run.idx || isField(o.annot)) && !o.ocHidden;
+    const at = [x, y, x, y];
+    const fill = (o) => first(o) && (paintsColour(o) || (o.masked && o.lum <= LIGHT)) && contains(o.box, x, y);
+    return (
+      near[0](at, fill).length > 0 || near[1](at, fill).length > 0 || near[2](at, (o) => fill(o) && paints(o, x, y)).length > 0 ||
+      p.images.some((im) => first(im) && !im.whiteUnder?.runs.has(run.idx) && (!im.paint || paintsColour(im.paint)) && contains(im.box, x, y)) ||
+      near[3](at, (b) => b.id !== run.annot && contains(b.box, x, y)).length > 0
+    );
+  };
+  for (const [id, runs] of byAnnot) {
+    const a = annots.get(id);
+    if (!a || a.subtype === 'Widget' || a.subtype === 'Redact') continue;
+    const bg = a.subtype === 'FreeText' && annotationColour(a);
+    const onBg = !!bg && luminance(bg) <= LIGHT;
+    const found = [];
+    let shown = '';
+    for (const run of runs) {
+      const gl = run.glyphs.map((i) => p.glyphs[i]).filter((g) => !g.space);
+      const mode = run.mode % 8;
+      const fills = mode === 0 || mode === 2 || mode === 4 || mode === 6;
+      const strokes = mode === 1 || mode === 2 || mode === 5 || mode === 6;
+      const own = run.blend || run.fillPattern || (strokes && run.strokePattern) || gl.some((g) => g.ownLum != null);
+      const fillShows = fills && run.alpha > 0 && run.lum <= LIGHT;
+      const strokeShows = strokes && run.strokeAlpha > 0 && !!run.strokeRgb && luminance(run.strokeRgb) <= LIGHT;
+      let cat = null;
+      if (gl.length && !own && !run.glyphs.every((i) => underGlyphs.has(i) || p.glyphs[i].space)) {
+        const points = [run, gl[0], gl[gl.length - 1]].map((x) => center(x.box));
+        if (!fillShows && !strokeShows) {
+          const white = (fills && run.alpha > 0) || (strokes && run.strokeAlpha > 0);
+          if (white) cat = !onBg && !points.some(([x, y]) => onColour(run, x, y)) ? 'white' : null;
+          else cat = p.images.some((im) => contains(im.box, ...points[0])) || outlined(run) ? null : 'invisible';
+        }
+        const size = Math.min(run.size, run.tall ?? Infinity);
+        if (!cat && size < tinySize(p.view) && size < 2 * run.annotScale) cat = 'tiny';
+      }
+      if (cat && LETTER_OR_DIGIT.test(run.str) && !TRADEMARK.test(clean(run.str))) found.push([run, cat]);
+      else shown += squash(run.str);
+    }
+    const all = found.map(([run]) => squash(run.str)).join('');
+    if (!all || shown.includes(all)) continue;
+    for (const [run, cat] of found) {
+      const s = squash(run.str);
+      if (s.length < 3 || !shown.includes(s)) how.set(run, cat);
+    }
+    // A text box's comment is the words it draws: reported here, it is not
+    // reported again under Text outside the page.
+    const note = a.subtype === 'FreeText' ? annotText(a)?.text : null;
+    if (note && squash(note) === all) (p.unseenNotes ??= []).push(note);
+  }
+  return how;
+}
 
 function checkHidden(p, out, underGlyphs, neighbours = []) {
   // Paginating printers (AppKit's text system, for one) draw a whole block on
@@ -2539,6 +2786,9 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   };
   const groups = new Map(); // category -> { runs, box }
   let scanned = false; // OCR over a scan whose pixels were read, with no black or grey bars found
+  let bigArea = false; // ...one of them with a black or grey area too large for a bar, which was not checked
+  let someBars = false; // ...and one with such an area and bars, whose other lines were checked
+  let darkScan = false; // OCR over a scan too dark to look for bars in
   let overPage = false; // some OCR text sits over a page-sized image (a scan), not only over a logo or photo
   let nearRects = null, nearShapes = null, nearStrokes = null; // built on first use
   // A thick stroked line painted before run under (x, y): a title bar drawn
@@ -2564,6 +2814,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   // Text fields and list and combo boxes by annotation id, for the value
   // drawn in their appearance.
   const fields = new Map((p.annotations || []).filter((a) => (a.fieldType === 'Tx' || a.fieldType === 'Ch') && a.id).map((a) => [a.id, a]));
+  const unseen = unseenInAnnots(p, underGlyphs);
   for (const run of p.runs) {
     if (run.annot && fields.has(run.annot) && clean(run.str) && !run.ocHidden) {
       // A field's value drawn white (or near white) with nothing coloured
@@ -2587,6 +2838,11 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       // form fields, whose value can scroll, and not words the annotation
       // keeps as its own comment, which a viewer shows in its pop-up.
       const mode = run.mode % 8;
+      const cat = unseen.get(run);
+      if (cat) {
+        add(cat, run);
+        continue;
+      }
       if (!run.annotRect || run.ocHidden || !clean(run.str) || mode === 3 || mode === 7 || !(run.alpha > 0 || run.strokeAlpha > 0)) continue;
       const a = (p.annotations || []).find((x) => x.id === run.annot);
       if (!a || a.subtype === 'Widget') continue;
@@ -2615,7 +2871,14 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
       // OCR over a scan with black bars, or grey bars with text under them:
       // the bars were checked (checkScan). A grey fill with no text under
       // it may well be an empty shaded table cell, so the warning stays.
-      if (under.some((im) => im.scan?.bars.some((b, k) => !im.scan.grey[k] || im.scan.hit?.[k]))) continue;
+      // A line whose middle, or two letters of it, lie over a black area too
+      // large for a bar was not.
+      const barred = under.some((im) => im.scan?.bars.some((b, k) => !im.scan.grey[k] || im.scan.hit?.[k]));
+      const inArea = (b) => b.bar && (contains(b.box, cx, cy) || run.glyphs.filter((gi) => !p.glyphs[gi].space && contains(b.box, ...center(p.glyphs[gi].box))).length > 1);
+      if (barred && !under.some((im) => im.scan?.big.some(inArea))) continue;
+      if (barred) someBars = true;
+      if (under.some((im) => im.scan?.big.length)) bigArea = true;
+      if (under.some((im) => im.scanDark)) darkScan = true;
       if (under.some((im) => im.scan)) scanned = true;
       if (under.some((im) => im.scan || im.pageSized)) overPage = true;
       add(under.length ? 'ocr' : 'invisible', run);
@@ -2839,6 +3102,16 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
     },
   };
 
+  // What the OCR warning says about bars in the scan: only what was looked for.
+  const noBars = 'no black bars painted into the scan and no grey bars over its text';
+  const marks = ' It cannot spot other marks, such as blurring, and finds white-out only where the text layer still holds words over blank paper.';
+  const barNote = bigArea
+    ? ` A black or grey area spans more than 40% of the scan, too much for blackbar to take for a bar, so it did not check whether these words lie under it.${someBars ? '' : ` Apart from that area, it found ${noBars}.`}${marks}`
+    : scanned
+      ? ` blackbar found ${noBars}.${marks}`
+      : darkScan
+        ? ' More than half of the scan is dark, so blackbar did not look for black or grey bars in it.'
+        : '';
   for (const [cat, gr] of groups) {
     if (!gr.lines.length) continue;
     if (cat === 'ocr') {
@@ -2851,8 +3124,8 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
         // The title stays as it is (code-scanning alerts match on it); the
         // detail says whether the picture under the text is the page.
         detail: (overPage
-          ? `This page is a scanned image with ${plural(gr.lines.length, 'line')} of invisible text on top, which scanners add so the page can be searched. That is normal, but the text layer holds every word that was readable when it was scanned, including anything blacked out afterwards.`
-          : `${plural(gr.lines.length, 'line')} of invisible text ${gr.lines.length === 1 ? 'sits' : 'sit'} over a picture that covers only part of the page, such as a logo or a photo. OCR software adds text like this so the words in a picture can be searched. That may be normal, but the text holds every word that was readable when it was added, including anything blacked out afterwards, and anyone can select, copy or search it.`) + `${scanned ? ' blackbar found no black bars painted into the scan and no grey bars over its text. It cannot spot other marks, such as blurring, and finds white-out only where the text layer still holds words over blank paper.' : ''}`,
+          ? `This page is a scanned image with ${plural(gr.lines.length, 'line')} of invisible text on top${someBars ? ', besides the lines checked against its bars' : ''}, which scanners add so the page can be searched. That is normal, but the text layer holds every word that was readable when it was scanned, including anything blacked out afterwards.`
+          : `${plural(gr.lines.length, 'line')} of invisible text ${gr.lines.length === 1 ? 'sits' : 'sit'} over a picture that covers only part of the page, such as a logo or a photo. OCR software adds text like this so the words in a picture can be searched. That may be normal, but the text holds every word that was readable when it was added, including anything blacked out afterwards, and anyone can select, copy or search it.`) + barNote,
         fix: overPage
           ? 'Check the recovered text for anything you redacted. If it is there, redact with a tool that also removes the text layer, or scan the redacted paper again.'
           : "Check the recovered text for anything you redacted. If it is there, delete the invisible text or use Acrobat's Remove hidden information, then save as a new file.",
@@ -3843,7 +4116,7 @@ async function objectBody(ctx, num, entry, list) {
 // appearances it builds itself), as a.rawCA and a.rawCa. Left unset when the
 // file cannot be read this way.
 async function annotOpacity(p, rawIndex) {
-  const list = p.annotations.filter((a) => a.hasAppearance && COVER_TYPES.has(a.subtype) && /^\d+R\d*$/.test(a.id || ''));
+  const list = p.annotations.filter((a) => a.hasAppearance && (COVER_TYPES.has(a.subtype) || LINE_MARKS.has(a.subtype)) && /^\d+R\d*$/.test(a.id || ''));
   if (!list.length) return;
   const raw = await rawIndex();
   if (!raw?.sections) return;
@@ -5228,6 +5501,53 @@ function xmpCustomName(key, names) {
   });
 }
 
+// One XMP property as Metadata lists it: { custom, label, v }, with custom
+// the name of a custom property or null. null for a property that names no
+// one: an unknown key, a placeholder, or a custom one a tool wrote.
+function xmpProperty(lower, value, prefixes, names) {
+  const custom = lower.includes(':') && prefixes.has(lower.slice(0, lower.indexOf(':'))) ? xmpCustomName(lower, names) : null;
+  const shown = custom && custom.length > XMP_NAME_LEN ? `${custom.slice(0, XMP_NAME_LEN - 1)}…` : custom;
+  const label = custom ? `XMP ${shown}` : XMP_FIELDS[lower];
+  if (!label) return null;
+  const v = textValue(value);
+  if (!v || PLACEHOLDER.test(v)) return null;
+  if (custom && (TOOL_KEY.test(custom) || toolValue(v) || XMP_DATE.test(v))) return null;
+  return { custom, label, v };
+}
+// An app field (the creator tool, the producer) that names no person.
+const xmpToolField = (lower, v) => /creatortool|producer/.test(lower) && !looksPersonal(v);
+
+// The properties of an XMP block pdf.js does not read (one attached to a
+// page or an image), by the rules for the document's own: [label, value]
+// for each, written as an element or an attribute. At most XMP_PART_MAX
+// elements are read, and twice the block's length in all: elements nested in
+// each other would have the same words read again for each.
+const XMP_PART_MAX = 200;
+function xmpOf(raw) {
+  const prefixes = xmpCustomPrefixes(raw);
+  const names = xmpCustomNames(raw, prefixes);
+  const entries = xmpAttributes(raw);
+  let left = XMP_PART_MAX;
+  let room = 2 * raw.length;
+  for (const m of raw.matchAll(/<([\w.-]+:[\w.-]+)(?:\s[^<>]*)?>/g)) {
+    const lower = m[1].toLowerCase();
+    if (m[0].endsWith('/>') || !(XMP_FIELDS[lower] || prefixes.has(lower.slice(0, lower.indexOf(':'))))) continue;
+    if (left-- <= 0) break;
+    const from = m.index + m[0].length;
+    const end = raw.indexOf(`</${m[1]}`, from);
+    if (end < 0) continue;
+    room -= end - from;
+    if (room < 0) break;
+    entries.push([lower, clean(xmlWords(raw.slice(from, end)))]);
+  }
+  const out = [];
+  for (const [lower, value] of entries) {
+    const x = xmpProperty(lower, value, prefixes, names);
+    if (x && !xmpToolField(lower, x.v)) out.push([x.label, x.v]);
+  }
+  return out;
+}
+
 // Values of the same property in the Info dictionary and XMP are compared
 // with runs of white space as one space: XMP may wrap a long value.
 const sameValue = (v) => v.replace(/\s+/g, ' ').trim();
@@ -5306,13 +5626,9 @@ async function checkMetadata(doc, out, props = null) {
     let moreCustoms = 0;
     for (const [key, value] of entries) {
       const lower = String(key).toLowerCase();
-      const custom = lower.includes(':') && prefixes.has(lower.slice(0, lower.indexOf(':'))) ? xmpCustomName(lower, names) : null;
-      const shown = custom && custom.length > XMP_NAME_LEN ? `${custom.slice(0, XMP_NAME_LEN - 1)}…` : custom;
-      const label = custom ? `XMP ${shown}` : XMP_FIELDS[lower];
-      if (!label) continue;
-      const v = textValue(value);
-      if (!v || PLACEHOLDER.test(v)) continue;
-      if (custom && (TOOL_KEY.test(custom) || toolValue(v) || XMP_DATE.test(v))) continue;
+      const x = xmpProperty(lower, value, prefixes, names);
+      if (!x) continue;
+      const { custom, label, v } = x;
       const inInfo = custom ? infoCustom.get(custom.toLowerCase()) : null;
       if (inInfo?.values.has(sameValue(v))) continue;
       if (custom && ++customs > XMP_CUSTOM_MAX) {
@@ -5323,8 +5639,7 @@ async function checkMetadata(doc, out, props = null) {
         props?.push([label, v]);
         continue;
       }
-      const appField = /creatortool|producer/.test(String(key).toLowerCase());
-      if (appField && !looksPersonal(v)) continue;
+      if (xmpToolField(lower, v)) continue;
       xf.push([label, v, inInfo?.listed ? ' (differs from the document properties)' : '']);
     }
     props?.push(...xf.map(([k, v]) => [k, v]));
@@ -5509,6 +5824,33 @@ const OUTSIDE_LEN = 300; // characters kept per string
 // thousands of fields does not use up the OUTSIDE_SCAN strings that
 // bookmarks, links and the rest are read within.
 const LEAK_ONLY = new Set(['tooltip', 'fieldName', 'script', 'action', 'author', 'option']);
+// Details stored outside the pages (see storedDetails), reported only when
+// they repeat a hidden word too. Each source has a budget of OUTSIDE_SCAN
+// strings to itself.
+const STORED = new Set(['signature', 'layer', 'caption', 'exportValue', 'fileDesc', 'subject', 'thread', 'tagTitle', 'xfa', 'partMeta']);
+// Small words ("the", "and", "und") and the values of a switch ("true",
+// "false") say nothing about whom a detail names,
+// so they do not count as a repeated hidden word in one.
+const SMALL_WORD =
+  /^(?:the|and|for|are|was|were|with|from|this|that|these|those|them|they|have|has|had|not|our|your|his|her|its|all|any|who|which|into|onto|about|der|die|das|dem|den|des|ein|eine|einem|einen|einer|und|oder|für|von|vom|mit|bei|ist|sind|war|aus|auf|als|auch|nicht|zum|zur|über|unter|les|des|une|dans|pour|avec|true|false)$/u;
+// What tools write there on their own: the reasons Acrobat and DocuSign
+// offer for a signature, the subject a comment gets from its type, the
+// layers Acrobat and drawing programs make, what the usual buttons of a form
+// say, the states of a check box, and names that only say what kind of thing
+// a layer, tag, article, attachment or picture is ("Images", "Table 3").
+const TOOL_TEXT = {
+  signature:
+    /^(?:I am the author of this document|I am approving this document(?: with my legally binding signature)?|Certified by Adobe (?:Acrobat )?Sign|I have reviewed this document|I attest to the accuracy and integrity of this document|I agree to the terms defined by the placement of my signature on this document|I agree to '?specified'? portions of this document|Digitally verifiable PDF exported from \S+)\.?$/i,
+  subject:
+    /^(?:sticky note|note|comment(?: on text)?|highlight|underline|cross-out|strikethrough|strikeout|squiggly|replacement text|replace|inserted text|insert text|text ?box|typewrit(?:e[rd]|ten)(?: text)?|(?:area|length|perimeter) measurement|image|free ?text|callout|stamp|pencil|ink|line|arrow|rectangle|square|oval|circle|ellipse|polygon|polygonal line|polyline|cloud|caret|file attachment|attachment|sound|redact|redaction|notiz|hervorheben|textfeld|durchstreichen|unterstreichen|stempel|rechteck|linie|pfeil)$/i,
+  layer: /^(?:(?:layer|ebene|calque)[ _-]?\d*|background|hintergrund|watermark|wasserzeichen|headers?\/?footers?|headers?|footers?|page[ _-]?\d+|text|images?|pictures?|graphics|artwork|dimensions|grid|legend|bleed|printer'?s? marks|guides|draft|entwurf|notes|comments)$/i,
+  caption: /^(?:(?:submit|print|reset|clear|save|open|close|add|remove|delete)(?: form)?|next|previous|back|help)$/i,
+  exportValue: /^(?:true|false|checked|unchecked|selected|nein|oui|non)$/i,
+  tagTitle: /^(?:heading|table|figure|list|section|article|page|slide|sheet|paragraph|document)[ _-]?\d*$/i,
+  thread: /^(?:untitled|article)[ _-]?\d*$/i,
+  fileDesc: /^(?:(?:attachment|attached file|embedded file)|(?:ZUGFeRD|Factur-X|XRechnung)[ -](?:Rechnung|Invoice))$/i,
+  partMeta: /^(?:web|print|mobile|basic (?:rgb|cmyk)|untitled|image)[ _-]?\d*$/i,
+};
 // Words a form uses for its labels ("Name", "Date of birth", "Total
 // amount", "Social Security"): a tooltip, field name or script holds them
 // because the form asks for that, not because it repeats what the box
@@ -5842,10 +6184,56 @@ const OUTSIDE_SOURCES = {
     where: 'the list of named destinations, which some readers show and any PDF tool can read',
     fix: 'Rename or remove the named destination (in Acrobat: the Destinations panel), then save as a new file.',
   },
+  signature: {
+    noun: 'digital signature detail',
+    where: "a digital signature's name, reason, location or contact details, which any PDF reader shows in the signature's properties",
+    fix: "Remove the signature, then save as a new file and sign that one without the detail. Changing a signed file breaks its signature.",
+  },
+  layer: {
+    noun: 'layer name',
+    where: 'the names of the layers, which the Layers panel of a PDF reader lists',
+    fix: 'Rename the layer (in Acrobat: the Layers panel), or flatten the layers, then save as a new file.',
+  },
+  caption: {
+    noun: 'button caption',
+    where: "a button's captions (its /MK), some of which show only when you point at or press the button",
+    fix: "Change the button's caption (in Acrobat: the button's Properties > Options), or flatten the form, then save as a new file.",
+  },
+  exportValue: {
+    noun: 'check box or radio button value',
+    where: "the value a check box or radio button stands for, which the form's exported data carries",
+    fix: "Change the export value (in Acrobat: the field's Properties > Options), or flatten the form, then save as a new file.",
+  },
+  fileDesc: {
+    noun: 'attachment description',
+    where: "an attached file's description (its /Desc), which the attachments panel of a PDF reader shows",
+    fix: "Edit the description in the attachments panel, or remove the attachment, then save as a new file.",
+  },
+  thread: {
+    noun: 'article thread title',
+    where: "the document's article threads, which some readers list in an Articles panel",
+    fix: 'Rename or delete the article (in Acrobat: the Articles panel), then save as a new file.',
+  },
+  tagTitle: {
+    noun: 'tag title',
+    where: "the title of a structure element (its /T), which the Tags panel of an editor shows",
+    fix: "Edit or clear the title (in Acrobat: the Tags panel, the tag's Properties), then save as a new file.",
+  },
+  partMeta: {
+    noun: 'metadata of a page or image',
+    where: 'an XMP metadata block attached to a page, an image or a placed drawing, which came with it from the file it was made in',
+    fix: "Use Acrobat's Remove hidden information (or a tool that strips the metadata of images and pages), then save as a new file.",
+  },
+  xfa: {
+    noun: 'XFA form data',
+    where: "the data of an XFA form (its /XFA), a second copy of the form's values that Acrobat reads and other tools can export",
+    fix: "Print the form to a new PDF, or remove its XFA data with a PDF tool, then check the new file.",
+  },
 };
-// An annotation's author (/T) is reported as its comment, and a choice
-// field's options (/Opt) as its value.
+// An annotation's author (/T) and subject (/Subj) are reported as its
+// comment, and a choice field's options (/Opt) as its value.
 OUTSIDE_SOURCES.author = OUTSIDE_SOURCES.comment;
+OUTSIDE_SOURCES.subject = OUTSIDE_SOURCES.comment;
 OUTSIDE_SOURCES.option = OUTSIDE_SOURCES.field;
 
 // PDFDocEncoding where it differs from Latin-1: 0x18..0x1f and 0x80..0xa0.
@@ -6195,13 +6583,16 @@ const FIELD_ACTIONS = { K: 'Keystroke', F: 'Format', V: 'Validate', C: 'Calculat
 // is matched up to the next < or >, so a value full of unclosed < takes
 // linear time.
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const charRefs = (s) =>
+  s.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|nbsp));/gi, (m, d, h, n) =>
+    n ? ENTITIES[n.toLowerCase()] : String.fromCodePoint(Math.min(parseInt(d ?? h, d ? 10 : 16), 0x10ffff)),
+  );
 const richWords = (s) =>
-  s
-    .replace(/<(?:[?!]|\/?(?:p|br|div|body|html|li|ul|ol|table|tr|td|th|h[1-6]|hr|blockquote|pre)(?![\w:.-]))[^<>]*>/gi, ' ')
-    .replace(/<[^<>]*>/g, '')
-    .replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos|nbsp));/gi, (m, d, h, n) =>
-      n ? ENTITIES[n.toLowerCase()] : String.fromCodePoint(Math.min(parseInt(d ?? h, d ? 10 : 16), 0x10ffff)),
-    );
+  charRefs(
+    s
+      .replace(/<(?:[?!]|\/?(?:p|br|div|body|html|li|ul|ol|table|tr|td|th|h[1-6]|hr|blockquote|pre)(?![\w:.-]))[^<>]*>/gi, ' ')
+      .replace(/<[^<>]*>/g, ''),
+  );
 async function rawFields(src, bytes, objs, pages, fieldsRead, onPage, add, fieldWords, scripts = scriptCache()) {
   const cat = rootCatalog(src, objs);
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
@@ -6524,6 +6915,208 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
       all += data + '\n';
     }
     if (!(await forms(all, pageResources(objs, body), p.n, 0))) return;
+  }
+}
+
+// A name used as text, such as the on state of a check box: most tools
+// write it in UTF-8, others in PDFDocEncoding.
+const nameText = (s) => {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(strBytes(s));
+  } catch {
+    return decodeTextString(s);
+  }
+};
+
+// Details kept in the file's objects that no page shows, read from the raw
+// file: the name, reason, location and contact details of signatures, layer
+// names, button captions, the export values of check boxes and radio buttons
+// (the names of their states, and /Opt), attachment descriptions, comment
+// subjects, and the titles of article threads and structure elements. Every
+// object is looked at, as for tag text, at any depth, since a signature or
+// an attachment may be written inside another object. at: object number ->
+// { page, rect } of what lies on a page. sigAt: the same for signatures.
+const STORED_KEY = /\/(?:ByteRange|Sig|DocTimeStamp|OCG|MK|AP|Opt|Desc|Subj|I|T)(?![\w#.+-])|\/[^\s/<>[\]()]*#[0-9a-f]{2}/i;
+// A structure element: most of a tagged file's objects.
+const TAG_TITLE = /^\s*<<\s*\/Type\s*\/StructElem(?![\w#.+-])/;
+const STORED_SCAN = 200000; // objects looked at per document
+function storedDetails(objs, pages, at, sigAt, add, fieldWords) {
+  const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
+  const str = (d, key) => {
+    const v = entry(objs, d, key);
+    return v?.str != null ? decodeTextString(v.str) : null;
+  };
+  // Not a person's signature: the one that switches on features in Acrobat
+  // Reader (/Perms /UR3), whose name is that of an Adobe product.
+  const usageRights = (d) => {
+    const refs = entry(objs, d, 'Reference');
+    return Array.isArray(refs) && refs.some((r) => /^UR3?$/.test(nameOf(entry(objs, deref(objs, r), 'TransformMethod')) || ''));
+  };
+  const read = (d, where, sig) => {
+    const { page = null, rect = null } = where || {};
+    const type = nameOf(d.get('Type'));
+    const sub = nameOf(d.get('Subtype'));
+    const ft = nameOf(d.get('FT'));
+    if ((d.has('ByteRange') || type === 'Sig' || type === 'DocTimeStamp') && !usageRights(d)) {
+      const s = sig || where || {};
+      for (const [key, label] of [['Name', 'Name'], ['Reason', 'Reason'], ['Location', 'Location'], ['ContactInfo', 'Contact']]) {
+        add('signature', s.page ?? null, str(d, key), s.rect ?? null, label);
+      }
+    }
+    if (type === 'OCG') add('layer', null, str(d, 'Name'));
+    const mk = d.has('MK') ? entry(objs, d, 'MK') : null;
+    if (mk instanceof Map) for (const key of ['CA', 'RC', 'AC']) add('caption', page, str(mk, key), rect);
+    if (ft === 'Btn' || (sub === 'Widget' && !ft)) {
+      const ap = entry(objs, d, 'AP');
+      for (const key of ['N', 'D']) {
+        const states = entry(objs, ap, key);
+        if (!(states instanceof Map) || states.num != null) continue;
+        for (const name of states.keys()) if (name !== 'Off') add('exportValue', page, fieldWords(nameText(name)), rect);
+      }
+    }
+    if (ft === 'Btn') {
+      const opt = entry(objs, d, 'Opt');
+      for (const v of Array.isArray(opt) ? opt : []) {
+        const o = deref(objs, v);
+        if (o?.str != null) add('exportValue', page, fieldWords(decodeTextString(o.str)), rect);
+      }
+    }
+    if (d.has('EF') || type === 'Filespec' || type === 'F') add('fileDesc', page, str(d, 'Desc'), rect);
+    if (d.has('Subj') && sub) add('subject', page, str(d, 'Subj'), rect, 'Subject');
+    if (d.has('F') && d.has('I')) {
+      const info = entry(objs, d, 'I');
+      if (info instanceof Map && info.num == null) add('thread', null, str(info, 'Title'));
+    }
+    if (d.get('T')?.str != null || d.get('T')?.ref != null) {
+      if (type === 'StructElem' || (nameOf(d.get('S')) && d.has('P') && !sub && !ft)) titles = add('tagTitle', pageOf.get(d.get('Pg')?.ref) ?? null, str(d, 'T'));
+    }
+  };
+  const walk = (v, where, sig, depth) => {
+    if (depth > 12) return;
+    if (Array.isArray(v)) for (const x of v) walk(x, where, sig, depth + 1);
+    else if (v instanceof Map) {
+      read(v, where, sig);
+      for (const x of v.values()) if (x instanceof Map || Array.isArray(x)) walk(x, where, sig, depth + 1);
+    }
+  };
+  let left = STORED_SCAN;
+  let titles = true; // whether tag titles are still read
+  for (const [num, o] of objs) {
+    if (left-- <= 0) break;
+    if (!titles && TAG_TITLE.test(o.body)) continue;
+    if (STORED_KEY.test(o.body)) walk(parseObject(o, FIELD_MAX)?.v, at.get(num), sigAt.get(num), 0);
+  }
+}
+
+const XML_CHARS = 1 << 20; // characters read of one XML text
+// The bytes of an XML text as Unicode: UTF-16 after its byte order mark,
+// UTF-8 otherwise.
+const xmlText = (data) =>
+  new TextDecoder(data[0] === 0xfe && data[1] === 0xff ? 'utf-16be' : data[0] === 0xff && data[1] === 0xfe ? 'utf-16le' : 'utf-8').decode(data);
+// The words of XML data. A tag ends a word, as each value has an element
+// of its own, except those rich text puts inside one (<b>Q</b>uinn). What a
+// CDATA section holds is read as text.
+const xmlWords = (xml) => {
+  let s = '';
+  let at = 0;
+  for (;;) {
+    const open = xml.indexOf('<![CDATA[', at);
+    const end = open < 0 ? -1 : xml.indexOf(']]>', open);
+    if (end < 0) break;
+    s += xml.slice(at, open) + xml.slice(open + 9, end).replace(/&/g, '&amp;').replace(/[<>]/g, ' ');
+    at = end + 3;
+  }
+  s += xml.slice(at);
+  return charRefs(s.replace(/<\/?(?:b|i|span|sup|sub)(?![\w:.-])[^<>]*>/gi, '').replace(/<[^<>]*>/g, ' '));
+};
+// The data of a stream, decrypted in an encrypted file that opens without a
+// password; null when it can't be read.
+async function plainStream(raw, num) {
+  const src = raw.src();
+  const objs = await raw.objs();
+  const o = objs.get(num);
+  const s = o?.stream != null ? streamBytes(src, raw.bytes, o.stream, num) : null;
+  if (!s) return null;
+  let { data } = s;
+  if (encrypted(src)) {
+    const decrypt = await raw.decrypter();
+    if (!decrypt) return null;
+    data = await decrypt(num, genAt(src, o.stream), data, s.dict);
+  }
+  return (await streamDecoded(objs, objDict(objs, num), data)).data ?? null;
+}
+
+// The data of XFA forms: the datasets part of /XFA, which is one stream
+// with the whole form, or an array of part names and streams. The template
+// and the other parts hold the form itself, not what was filled in. The
+// part names are encrypted in an encrypted file, so every part is looked at
+// there. Up to XML_CHARS characters of the data are read.
+const XFA_PARTS = 40; // streams read per document
+async function xfaData(raw, add) {
+  const src = raw.src();
+  if (!/\/XFA(?![\w#.+-])|\/ObjStm\b/.test(src)) return;
+  const sealed = encrypted(src);
+  const objs = await raw.objs();
+  const nums = new Set();
+  for (const [num, o] of objs) {
+    if (!/\/XFA(?![\w#.+-])/.test(o.body)) continue;
+    const d = parseObject(o, FIELD_MAX)?.v;
+    for (const form of [d, d instanceof Map ? d.get('AcroForm') : null]) {
+      const v = form instanceof Map ? form.get('XFA') : null;
+      const x = deref(objs, v);
+      if (x instanceof Map && x.num != null) nums.add(x.num);
+      else if (Array.isArray(x)) {
+        for (let i = 0; i + 1 < x.length; i += 2) {
+          const name = deref(objs, x[i]);
+          if (x[i + 1]?.ref != null && (sealed || (name?.str != null && decodeTextString(name.str) === 'datasets'))) nums.add(x[i + 1].ref);
+        }
+      }
+    }
+  }
+  for (const num of [...nums].slice(0, XFA_PARTS)) {
+    const data = await plainStream(raw, num).catch(() => null);
+    if (!data) continue;
+    const xml = xmlText(data);
+    const open = /<((?:[\w.-]+:)?datasets)(?=[\s>])/.exec(xml);
+    if (!open) continue;
+    const end = xml.lastIndexOf(`</${open[1]}`);
+    add('xfa', null, xmlWords(xml.slice(open.index, end > open.index ? end : undefined).slice(0, XML_CHARS)));
+  }
+}
+
+// XMP metadata attached to a page, an image or a form XObject (a placed
+// drawing), up to PART_META_MAX blocks, XML_CHARS characters of each and
+// PART_META_CHARS in all. A block the document has for its own is left to
+// Metadata.
+const PART_META_MAX = 1000;
+const PART_META_CHARS = 1 << 25;
+async function partMetadata(raw, pages, add) {
+  if (!/\/Metadata(?![\w#.+-])|\/ObjStm\b/.test(raw.src())) return;
+  const objs = await raw.objs();
+  const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
+  const own = new Set();
+  const parts = new Map(); // metadata stream -> what it is attached to
+  for (const [num, o] of objs) {
+    if (!/\/Metadata\s+\d/.test(o.body)) continue;
+    const d = parseObject(o, FIELD_MAX)?.v;
+    const ref = d instanceof Map ? d.get('Metadata')?.ref : null;
+    if (ref == null) continue;
+    const type = nameOf(d.get('Type'));
+    const sub = nameOf(d.get('Subtype'));
+    if (type === 'Catalog') own.add(ref);
+    else if (parts.has(ref)) continue;
+    else if (pageOf.has(num) || type === 'Page') parts.set(ref, { page: pageOf.get(num) ?? null, what: 'Page' });
+    else if (o.stream != null && (sub === 'Image' || sub === 'Form')) parts.set(ref, { page: null, what: sub === 'Image' ? 'Image' : 'Drawing' });
+  }
+  let left = PART_META_MAX;
+  let chars = PART_META_CHARS;
+  for (const [ref, { page, what }] of parts) {
+    if (own.has(ref)) continue;
+    if (left-- <= 0 || chars <= 0) break;
+    const data = await plainStream(raw, ref).catch(() => null);
+    if (!data) continue;
+    chars -= data.length;
+    for (const [label, v] of xmpOf(xmlText(data).slice(0, XML_CHARS))) add('partMeta', page, v, null, `${what} ${label}`);
   }
 }
 
@@ -6974,19 +7567,27 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     if (f.severity === 'leak' && typeof f.recovered === 'string') for (const k of labelWords(f.recovered)) labelCount.set(k, (labelCount.get(k) || 0) + 1);
   }
   const labelOnly = new Set([...labelCount].filter(([k, n]) => n >= (hidden.get(k) || 0)).map(([k]) => k));
+  // Hidden words found only in layers that are switched off: a layer is
+  // named after what it holds ("Draft notes" for "Draft: ..."), so its name
+  // repeats them without telling what a box hides.
+  const layerCount = new Map();
+  for (const f of byChecks.hidden) if (/^Text in a hidden layer/.test(f.title) && typeof f.recovered === 'string') countInto(layerCount, f.recovered);
+  const layerOnly = new Set([...layerCount].filter(([k, n]) => n >= (hidden.get(k) || 0)).map(([k]) => k));
   // Comment and field text already reported as under a box, or as a field
-  // value drawn so it does not show.
+  // value or a text box's words drawn so they do not show.
   const reported = new Set(
     [
       ...byChecks['under-box'].filter((f) => /^(?:Form field|Comment) text under/.test(f.title)),
       ...byChecks.hidden.filter((f) => /^Hidden text in a form field/.test(f.title)),
     ].map((f) => `${f.page}\0${f.recovered}`),
   );
+  for (const p of pages) for (const t of p.unseenNotes || []) reported.add(`${p.n}\0${t}`);
 
   let items = [];
   const seen = new Set();
   let looked = 0;
   let lookedLeakOnly = 0; // strings of the LEAK_ONLY sources looked at
+  const lookedStored = {}; // STORED source -> its strings looked at
   // page is a number, null, or a function that finds it (only called for
   // the strings that are reported). Returns false once enough strings have
   // been looked at.
@@ -6994,16 +7595,19 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   // coverSequences); its words that no page shows are taken for the
   // covered ones.
   const add = (source, page, value, rect = null, label = null, onBox = false, under = null) => {
-    const leakOnly = LEAK_ONLY.has(source);
-    if ((leakOnly ? lookedLeakOnly : looked) >= OUTSIDE_SCAN) return false;
+    const stored = STORED.has(source);
+    const leakOnly = stored || LEAK_ONLY.has(source);
+    if ((stored ? (lookedStored[source] ??= 0) : leakOnly ? lookedLeakOnly : looked) >= OUTSIDE_SCAN) return false;
     const text = typeof value === 'string' ? clean(value) : '';
     if (!text) return true;
     const lazy = typeof page === 'function';
     const key = `${source}\0${lazy ? '' : page}\0${text}`;
     if (seen.has(key) || (!lazy && reported.has(`${page}\0${text}`))) return true;
     seen.add(key);
-    if (leakOnly) lookedLeakOnly++;
+    if (stored) lookedStored[source]++;
+    else if (leakOnly) lookedLeakOnly++;
     else looked++;
+    if (TOOL_TEXT[source]?.test(text)) return true;
     if (source === 'alt' && glyphText(fold(text))) return true;
     // A redaction mark's note is read without the words found under the
     // mark, which Unapplied redactions reports already. A script is read by
@@ -7024,8 +7628,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     };
     let leak = [...new Set(keys.flatMap((k) => (secret.has(k) ? [k] : partsOf(k).filter((x) => secret.has(x)))))];
     if (leakOnly) {
-      const named = source === 'fieldName' || source === 'tooltip';
+      const named = stored || source === 'fieldName' || source === 'tooltip';
       leak = leak.filter((k) => !FORM_LABEL.test(k) && !labelOnly.has(k) && !(named && FORM_LABEL_NAME.test(k) && lowerIn(value, k)));
+      if (stored) leak = leak.filter((k) => !SMALL_WORD.test(k) && !(source === 'layer' && layerOnly.has(k)));
     }
     let covers = false;
     if (onBox && !leak.length) {
@@ -7081,6 +7686,8 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   const widgets = []; // hidden fields and comments, whose appearance is read from the raw file
   const links = []; // links, whose script (/A with /S /JavaScript) is read from the raw file
   const redacts = []; // redaction marks, whose author and overlay text are read from the raw file
+  const annotAt = new Map(); // object number of each annotation on a page -> { page, rect }
+  const signed = []; // object numbers of signature fields' widgets
   // A script's name and code from what pdf.js gives: a Map or an object of
   // lists of code.
   const scripts = (js) => [...(js instanceof Map ? js : Object.entries(js || {}))].flatMap(([name, list]) => [list].flat().map((code) => [name, code]));
@@ -7111,6 +7718,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     }
     for (const a of [...p.annotations, ...unseen].sort((x, y) => (x.subtype === 'Popup') - (y.subtype === 'Popup'))) {
       const rect = a.rect ? round2(normRect(a.rect)) : null;
+      const an = /^(\d+)R/.exec(a.id || '');
+      if (an && !annotAt.has(+an[1])) annotAt.set(+an[1], { page: p.n, rect });
+      if (an && a.fieldType === 'Sig') signed.push(+an[1]);
       if (a.subtype !== 'Widget') add('author', p.n, a.titleObj?.str, rect, 'Author');
       if (a.subtype === 'Widget') {
         widgetIds.add(a.id);
@@ -7126,6 +7736,9 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // Scripts the field runs (its /A and /AA): a form tool can write the
         // field's value into a keystroke, format or calculate script.
         for (const [name, code] of scripts(a.actions)) add('action', p.n, code, rect, name);
+        // The value a check box or radio button stands for, the name of its
+        // state, which can be made from the words printed next to it.
+        if (a.fieldType === 'Btn') for (const v of [a.exportValue, a.buttonValue]) if (typeof v === 'string' && v !== 'Off') add('exportValue', p.n, fieldWords(nameText(v)), rect);
         if (a.fieldType !== 'Tx' && a.fieldType !== 'Ch') continue;
         const vals = [a.fieldValue, a.defaultFieldValue].map((v) => shownValue(a, v)).map((v) => (Array.isArray(v) ? v.join(' ') : v));
         if (a.fieldType === 'Ch') add('option', p.n, otherOptions(a.options, [a.fieldValue, a.defaultFieldValue].map((v) => shownValue(a, v))), rect, a.fieldName || null);
@@ -7274,6 +7887,41 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         add('author', m.page, str('T'), m.rect, 'Author');
       }
     })().catch(() => null);
+  }
+  // Details of signatures, layers, buttons, attachments, comments, article
+  // threads and tags. They count only when they repeat a hidden word, so a
+  // file with none is not searched for them.
+  if (secret.size && !encrypted(src)) {
+    await (async () => {
+      const objs = await raw.objs();
+      const sigAt = new Map(); // signature object number -> where its field is
+      for (const num of signed) {
+        const d = objDict(objs, num);
+        const v = d?.get('V') ?? entry(objs, d, 'Parent')?.get('V');
+        if (v?.ref != null && !sigAt.has(v.ref)) sigAt.set(v.ref, annotAt.get(num));
+      }
+      storedDetails(objs, pages, annotAt, sigAt, add, fieldWords);
+    })().catch(() => null);
+  } else if (secret.size) {
+    // Strings in the raw file are encrypted: what pdf.js gives of these.
+    await (async () => {
+      for (const s of (await doc.getSignatures()) || []) {
+        for (const [v, label] of [[s.signerName, 'Name'], [s.reason, 'Reason'], [s.location, 'Location'], [s.contactInfo, 'Contact']]) add('signature', null, v, null, label);
+      }
+    })().catch(() => null);
+    await (async () => {
+      for (const [, g] of (await doc.getOptionalContentConfig()) || []) add('layer', null, g?.name);
+    })().catch(() => null);
+    await (async () => {
+      const files = (await doc.getAttachments()) || {};
+      for (const f of files instanceof Map ? files.values() : Object.values(files)) add('fileDesc', null, f?.description);
+      for (const p of pages) for (const a of [...p.annotations, ...(p.unseenAnnots || [])]) if (a.file) add('fileDesc', p.n, a.file.description);
+    })().catch(() => null);
+  }
+
+  if (secret.size) {
+    await xfaData(raw, add).catch(() => null);
+    await partMetadata(raw, pages, add).catch(() => null);
   }
 
   // A heading drawn as a picture or as outlines has no text on the page,
@@ -9248,6 +9896,7 @@ export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
       const under = checkUnderBox(p, by['under-box']);
       checkScan(p, by['under-box'], under);
       checkAnnotText(p, by['under-box']);
+      checkAnnotCovers(p, by['under-box'], under);
       checkUnapplied(p, by.unapplied);
       checkHidden(p, by.hidden, under, [pages[k - 1], pages[k + 1]].filter(Boolean));
       widthsOut[k] = [];

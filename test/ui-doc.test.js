@@ -371,16 +371,19 @@ test('docs name pop-ups, authors, overlay text and options, and the limits of gl
 });
 
 test('docs name the places blackbar does not read and the sources it reports only for a hidden word', () => {
-  // src/audit.js reads none of these; LEAK_ONLY, named destinations and a
-  // redaction mark's overlay text need a hidden word to compare with.
+  // src/audit.js reads no XFA template and no EXIF; LEAK_ONLY, STORED, named destinations and
+  // a redaction mark's overlay text need a hidden word to compare with.
   const audit = read('src/audit.js');
-  assert.doesNotMatch(audit, /'(?:XFA|ContactInfo|Subj|Threads)'/, 'update the docs: a place they call unread is read');
+  assert.doesNotMatch(audit, /EXIF/i, 'update the docs: a place they call unread is read');
+  assert.match(audit, /<\(\(\?:\[\\w\.-\]\+:\)\?datasets\)/, 'update the docs: the part of an XFA form read changed');
+  assert.match(audit, /const STORED = new Set\(\['signature', 'layer', 'caption', 'exportValue', 'fileDesc', 'subject', 'thread', 'tagTitle', 'xfa', 'partMeta'\]\);/, 'update the docs: the stored details read changed');
   assert.match(audit, /const BAR_MAX = 0\.4;/, 'update the docs: the largest bar changed');
-  assert.match(audit, /if \(x1 - x0 < 0\.35 \* \(y1 - y0\)\) return true;/, 'update the docs: the narrow shape rule changed');
+  assert.match(audit, /const narrowShape = [^\n]*=> x1 - x0 < 0\.35 \* \(y1 - y0\);/, 'update the docs: the narrow shape rule changed');
+  assert.match(audit, /if \(p\.tooBusy\) return how;[\s\S]*const own = run\.blend \|\| run\.fillPattern/, 'update the docs: the unseen text of annotations changed');
   assert.match(audit, /const page = coverage\(view, im\.box\) >= 0\.9 /, 'update the docs: the page-sized image rule changed');
   const page = html.replace(/<[^>]*>/g, '');
   for (const [name, text] of [['README.md', readme], ['how-it-works.html', page]]) {
-    for (const part of ['XFA form', 'digital signature', 'layer names', 'captions of buttons', "attachment's description", 'a name left in one of them raises nothing', 'more than 40% of the image', 'less than 0.35 as wide', 'at least 90% of the page', 'a text box comment drawn in white']) {
+    for (const part of ['are not read at all, so a name there raises nothing, even when blackbar finds the same name under a box: what an XFA form (', ') holds besides its data, such as its template, and what a picture\'s own data says about it, such as the EXIF details of a photo. In an encrypted file', 'the details of signatures, layers, buttons, attachments, article threads and tags, the data of an XFA form, and metadata attached to a page or an image are reported only when they repeat', 'digital signature', 'layer names', 'captions of buttons', "attachment's description", 'a name left in one of them raises nothing', 'more than 40% of the image', 'only the warning about invisible OCR text, which says so', '(less than 0.35 as wide as they are tall) over text that runs across the page', 'at least 90% of the page', 'white text on an image the annotation draws itself', 'Annotation text under a black box', 'strikethroughs count only by the solid dark paint in their appearance']) {
       assert.ok(text.includes(part), `${name} leaves out: ${part}`);
     }
   }

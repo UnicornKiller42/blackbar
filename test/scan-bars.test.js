@@ -352,3 +352,51 @@ test('a 300 dpi page with 30 noisy, partly tilted bars is checked quickly', asyn
   }
   assert.ok(ms < 3000, `${ms} ms`); // about 10x headroom for slow CI machines
 });
+
+// ---- areas blackbar does not take for a bar: the OCR warning says so
+
+const NO_BARS = /found no black bars painted into the scan/;
+const HUGE = [20, 300, 592, 676]; // 45% of the page
+const DEEP = 'Quinn Arbor was the witness';
+
+test('a black area over more than 40% of a scan is not called no black bars', async () => {
+  const r = await run(scanPage(ocrLine(72, 500, DEEP), { bars: [HUGE] }));
+  assert.equal(leaksOf(r).length, 0);
+  const [f] = of(r, 'hidden');
+  assert.equal(f.severity, 'warn');
+  assert.match(f.detail, /spans more than 40% of the scan.*did not check whether these words lie under it\. Apart from that area, it found no black bars/);
+  assert.doesNotMatch(f.detail, /blackbar found no black bars/);
+  assert.match(f.recovered, /Quinn Arbor/);
+});
+
+test('so is a flat grey one', async () => {
+  const draw = (put, P) => {
+    for (let y = HUGE[1]; y < HUGE[3]; y += P) for (let x = HUGE[0]; x < HUGE[2]; x += P) put(x, y, 120);
+  };
+  const [f] = of(await run(scanPage(ocrLine(72, 500, DEEP), { draw })), 'hidden');
+  assert.match(f.detail, /spans more than 40% of the scan/);
+});
+
+test('words over the large area are not left out when the scan has a bar as well', async () => {
+  const r = await run(scanPage(ocrLine(104, 204, 'John Smith') + ocrLine(72, 500, DEEP) + ocrLine(72, 100, 'Signed by the clerk.'), { bars: [HUGE, [100, 200, 250, 216]] }));
+  assert.deepEqual(leaksOf(r).map((f) => f.recovered), ['John Smith']);
+  const [f] = of(r, 'hidden');
+  assert.equal(f.recovered, DEEP);
+  assert.match(f.detail, /1 line of invisible text on top, besides the lines checked against its bars, which/);
+  assert.doesNotMatch(f.detail, NO_BARS);
+});
+
+test('a large black area with white letters in it adds no warning next to a bar', async () => {
+  const draw = (put, P) => {
+    for (let k = 0; k < 20; k++) for (let y = 496; y < 510; y += P) for (let x = 72 + k * 12; x < 80 + k * 12; x += P) put(x, y, 240);
+  };
+  const r = await run(scanPage(ocrLine(72, 500, DEEP), { bars: [HUGE, [100, 200, 250, 216]], draw }));
+  assert.deepEqual(r.findings, []);
+});
+
+test('a mostly dark scan says bars were not looked for', async () => {
+  const r = await run(scanPage(ocrLine(72, 500, DEEP), { bars: [[12, 120, 600, 660]] }));
+  const [f] = of(r, 'hidden');
+  assert.match(f.detail, /More than half of the scan is dark, so blackbar did not look for black or grey bars in it\./);
+  assert.doesNotMatch(f.detail, NO_BARS);
+});
