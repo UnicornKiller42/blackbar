@@ -5,7 +5,7 @@
 // offline after the first load, not only after being opened once.
 // Bump CACHE_VERSION whenever a precached file changes.
 
-const CACHE_VERSION = 'v241';
+const CACHE_VERSION = 'v247';
 const CACHE_NAME = `blackbar-${CACHE_VERSION}`;
 
 const PRECACHE = [
@@ -49,8 +49,20 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
-// Stale-while-revalidate for same-origin GETs: answer from the cache at once,
-// refresh it in the background, and fall back to the cache when offline.
+// A host that redirects how-it-works.html to how-it-works and index.html to
+// ./ (npx serve, Cloudflare Pages) gives redirected responses to cache.add.
+// A browser refuses a redirected response as the answer to a page load, so
+// the How it works link and its link back to index.html showed an
+// error page instead. A copy without the redirect works.
+function unredirected(res) {
+  if (!res?.redirected) return res;
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: res.headers });
+}
+
+// Stale-while-revalidate for same-origin GETs: answer from the cache at once
+// and refresh it in the background. A file that is not cached comes from the
+// network. Only when that fails (offline) does a page load get index.html, so
+// a link to a PDF or image elsewhere on the site opens that file, not the app.
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -59,8 +71,7 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(req, { ignoreSearch: true })
-      || (req.mode === 'navigate' ? await cache.match('index.html') : undefined);
+    const cached = unredirected(await cache.match(req, { ignoreSearch: true }));
     const network = fetch(req).then((res) => {
       if (res && res.ok && res.type === 'basic') cache.put(req, res.clone());
       return res;
@@ -70,6 +81,8 @@ self.addEventListener('fetch', (event) => {
       return cached;
     }
     const res = await network;
-    return res || new Response('Offline, and this file is not cached yet.', { status: 503, headers: { 'Content-Type': 'text/plain' } });
+    if (res) return res;
+    const shell = req.mode === 'navigate' ? unredirected(await cache.match('index.html')) : undefined;
+    return shell || new Response('Offline, and this file is not cached yet.', { status: 503, headers: { 'Content-Type': 'text/plain' } });
   })());
 });

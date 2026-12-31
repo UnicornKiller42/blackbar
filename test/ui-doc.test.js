@@ -369,3 +369,19 @@ test('docs name pop-ups, authors, overlay text and options, and the limits of gl
     assert.match(text, /Type3 glyph whose procedure paints or a glyph of a font that is not embedded\. An embedded font does not say which glyph it draws, so glyphs of an embedded font that pdf\.js reads as spaces are still read as spaces/, `${name} does not say embedded-font glyphs read as spaces stay spaces`);
   }
 });
+
+test('docs name the places blackbar does not read and the sources it reports only for a hidden word', () => {
+  // src/audit.js reads none of these; LEAK_ONLY, named destinations and a
+  // redaction mark's overlay text need a hidden word to compare with.
+  const audit = read('src/audit.js');
+  assert.doesNotMatch(audit, /'(?:XFA|ContactInfo|Subj|Threads)'/, 'update the docs: a place they call unread is read');
+  assert.match(audit, /const BAR_MAX = 0\.4;/, 'update the docs: the largest bar changed');
+  assert.match(audit, /if \(x1 - x0 < 0\.35 \* \(y1 - y0\)\) return true;/, 'update the docs: the narrow shape rule changed');
+  assert.match(audit, /const page = coverage\(view, im\.box\) >= 0\.9 /, 'update the docs: the page-sized image rule changed');
+  const page = html.replace(/<[^>]*>/g, '');
+  for (const [name, text] of [['README.md', readme], ['how-it-works.html', page]]) {
+    for (const part of ['XFA form', 'digital signature', 'layer names', 'captions of buttons', "attachment's description", 'a name left in one of them raises nothing', 'more than 40% of the image', 'less than 0.35 as wide', 'at least 90% of the page', 'a text box comment drawn in white']) {
+      assert.ok(text.includes(part), `${name} leaves out: ${part}`);
+    }
+  }
+});

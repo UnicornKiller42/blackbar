@@ -210,6 +210,7 @@ test('--help, --version and bad usage', async () => {
   const h = await run(['--help']);
   assert.equal(h.code, 0);
   assert.match(h.stdout, /--fail-on/);
+  assert.ok(h.stdout.includes('./- (.\\- on Windows)'), 'the backslash of the Windows form is lost');
   const v = await run(['--version']);
   assert.equal(v.code, 0);
   assert.equal(v.stdout.trim(), JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version);

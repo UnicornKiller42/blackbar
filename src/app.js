@@ -11,6 +11,41 @@ import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 
 if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
   pdfjs.GlobalWorkerOptions.workerSrc = new URL('../vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
+  pinWorker(pdfjs.GlobalWorkerOptions);
+}
+
+// pdf.js starts a new worker from workerSrc for every file it opens, so the
+// worker file was fetched again long after the page loaded. Once a newer
+// copy of the site was deployed, the service worker took over the open tab
+// and answered that fetch from its new cache: a tab still running the old
+// pdf.js got the new worker, and every file failed with pdf.js's "API
+// version does not match the Worker version" as if the PDF were damaged.
+// The worker file is read once, as the page loads alongside pdf.js itself,
+// and every worker starts from that copy. Where the copy can't be made, or
+// the browser can't start a module worker from it (pdf.js then loads the
+// worker file on the page instead, which a blob: URL isn't allowed to be),
+// workerSrc stays the file's own address.
+export async function pinWorker(opts, env = globalThis) {
+  const { fetch, Blob, Worker } = env;
+  const url = opts.workerSrc;
+  const URLs = env.URL;
+  if (typeof fetch !== 'function' || typeof Blob !== 'function' || typeof Worker !== 'function' || !URLs?.createObjectURL) return false;
+  try {
+    const probe = URLs.createObjectURL(new Blob([''], { type: 'text/javascript' }));
+    try {
+      new Worker(probe, { type: 'module' }).terminate();
+    } finally {
+      URLs.revokeObjectURL?.(probe);
+    }
+    const res = await fetch(url);
+    if (!res?.ok) return false;
+    const blob = new Blob([await res.arrayBuffer()], { type: 'text/javascript' });
+    if (opts.workerSrc !== url) return false;
+    opts.workerSrc = URLs.createObjectURL(blob);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Fixed check order (matches the engine contract). */
@@ -34,6 +69,16 @@ export const SAMPLE_CASE_FILE = 'examples/case-file.pdf';
 
 export function plural(n, word) {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
+}
+
+// The "Fits about N characters." note for a box widths finding, or '' when
+// the finding's own text already gives the count, as the engine's detail
+// ("room for about 9 characters, spaces included") does.
+export function charsNote(f) {
+  if (!Number.isFinite(f?.chars)) return '';
+  const count = plural(Math.round(f.chars), 'character');
+  if (typeof f.detail === 'string' && f.detail.toLowerCase().includes(`about ${count}`)) return '';
+  return `Fits about ${count}.`;
 }
 
 /** Sort the report's checks into the fixed order, filling any that are missing. */
@@ -201,6 +246,17 @@ export function isPdfFile(file) {
 // with the header missing, the catalog or the trailer's /Root that points to it.
 const PDF_MARK = /%PDF-|\/Root|\/Catalog/;
 const SNIFF_CHUNK = 1 << 20;
+
+/** Whether bytes hold PDF_MARK anywhere, decoded a chunk at a time. */
+function bytesHavePdfMark(bytes) {
+  let tail = '';
+  for (let at = 0; at < bytes.length; at += SNIFF_CHUNK) {
+    const text = tail + new TextDecoder('latin1').decode(bytes.subarray(at, at + SNIFF_CHUNK));
+    if (PDF_MARK.test(text)) return true;
+    tail = text.slice(-8);   // a mark across two chunks
+  }
+  return false;
+}
 
 /** Whether file holds PDF_MARK anywhere, read a chunk at a time. */
 async function hasPdfMark(file) {
@@ -382,6 +438,9 @@ export function batchStatusLine(entries, ms, leftOut = {}) {
 // Report export (Markdown)
 // ---------------------------------------------------------------------------
 
+/** The status once a finding's Show it button has shown the recovered text. */
+const REVEALED = 'Recovered text is shown. Turn off Show recovered text to hide it again.';
+
 /** The status when Copy as text can't reach the clipboard. */
 const COPY_FAILED = "Couldn't copy to the clipboard. Use Download report instead.";
 
@@ -523,8 +582,7 @@ export function buildReportText({ name, sha256, date, report, includeRecovered =
     // A paragraph stays in the list item only when indented as far as the
     // item's text: 3 spaces after "9. ", 4 after "10. ".
     const pad = ' '.repeat(`${n}. `.length);
-    const chars = Number.isFinite(f.chars) ? `Fits about ${plural(Math.round(f.chars), 'character')}.` : '';
-    const detail = [md(f.detail), chars].filter(Boolean).join(' ');
+    const detail = [md(f.detail), charsNote(f)].filter(Boolean).join(' ');
     if (detail) out.push('', `${pad}${detail}`);
     if (f.fix) out.push('', `${pad}How to fix: ${md(f.fix)}`);
     out.push('');
@@ -713,7 +771,19 @@ function init() {
     el.showRecovered.checked = on;
     el.body.classList.toggle('show-recovered', on);
   }
-  el.showRecovered.addEventListener('change', () => setShowRecovered(el.showRecovered.checked));
+  // What the bar said before a finding's Show it button put REVEALED there.
+  let beforeReveal = null;
+  el.showRecovered.addEventListener('change', () => {
+    setShowRecovered(el.showRecovered.checked);
+    // Turned off after Show it, the bar still said the text was shown, and
+    // told the user to do what they just did: it goes back to what it said
+    // before. The switch says its own state, so nothing new is read out.
+    if (!el.showRecovered.checked && beforeReveal) {
+      if (el.status.textContent === REVEALED) setStatus(beforeReveal.text, beforeReveal.tone, { announce: false });
+      if (beforeCopyFailed?.text === REVEALED) beforeCopyFailed = beforeReveal;
+      beforeReveal = null;
+    }
+  });
 
   // ---- export ---------------------------------------------------------------
   function reportText() {
@@ -800,6 +870,7 @@ function init() {
     setTitle(name);
     el.showRecovered.checked = false;
     el.body.classList.remove('show-recovered');
+    beforeReveal = null;
   }
 
   function clearPanel(tone, line, sub) {
@@ -811,7 +882,10 @@ function init() {
     el.verdictLine.textContent = line;
     el.verdictSub.textContent = sub;
     el.checks.replaceChildren();
-    el.checksHead.hidden = false;
+    // No checks are listed yet, so the Checks heading and its Show recovered
+    // text switch stay out of view until renderReport fills the list, as
+    // while a file is read and checked.
+    el.checksHead.hidden = true;
   }
 
   function showBusy(name, text) {
@@ -821,10 +895,24 @@ function init() {
   }
 
   function showError(name, message, line = "This file couldn't be checked") {
+    // The verdict area is a live region and says this in full, but a screen
+    // reader often skips a live region shown and filled in the same moment,
+    // as when folders alone are dropped on the start page, and may not read
+    // one again whose words don't change, as when the same folder is dropped
+    // twice. Then the hidden status region says it too.
+    const unheard = el.panel.hidden
+      || (el.verdictLine.textContent === line && el.verdictSub.textContent === message);
     showWorkspace(name);
     clearPanel('none', line, message);
-    // The verdict area is a live region and already says this, in full.
+    // Nothing was checked, so there are no checks to list: the Checks
+    // heading and its Show recovered text switch stay out of view, as they
+    // do for a file of a batch that couldn't be checked.
+    el.checksHead.hidden = true;
     setStatus(message, 'error', { announce: false });
+    if (unheard && el.statusLive) {
+      const said = `${line}. ${message}`;
+      el.statusLive.textContent = el.statusLive.textContent === said ? `${said} ` : said;
+    }
   }
 
   /** Read, fingerprint and audit one file's bytes. Throws a plain sentence. */
@@ -838,9 +926,12 @@ function init() {
     } catch (err) {
       // pdf.js, and so the command line, reads a PDF whose header comes
       // after its first 1024 bytes or is missing, so the header only picks
-      // the message for a file it can't read. An empty file gets its own
-      // message from audit().
-      const notPdf = bytes.length && !looksLikePdf(bytes) && !readerMissing(err);
+      // the message for a file it can't read. A file that holds a PDF's
+      // header or catalog anywhere, as pickPdfs keeps in a batch, is a PDF
+      // and keeps the engine's own message, such as a password or too many
+      // pages. An empty file gets its own message from audit().
+      const notPdf = bytes.length && !looksLikePdf(bytes) && !readerMissing(err)
+        && !bytesHavePdfMark(bytes);
       throw new Error(notPdf ? "This file isn't a PDF." : plainError(err));
     }
     const ms = Number.isFinite(result.stats?.ms) ? result.stats.ms : performance.now() - t0;
@@ -1116,18 +1207,17 @@ function init() {
     }
     li.append(head);
 
+    const note = charsNote(f);
     if (f.detail) {
       const p = document.createElement('p');
       p.className = 'finding-detail';
       p.textContent = showBidi(f.detail);
-      if (Number.isFinite(f.chars)) {
-        p.append(' ', span('chars', `Fits about ${plural(Math.round(f.chars), 'character')}.`));
-      }
+      if (note) p.append(' ', span('chars', note));
       li.append(p);
-    } else if (Number.isFinite(f.chars)) {
+    } else if (note) {
       const p = document.createElement('p');
       p.className = 'finding-detail';
-      p.append(span('chars', `Fits about ${plural(Math.round(f.chars), 'character')}.`));
+      p.append(span('chars', note));
       li.append(p);
     }
 
@@ -1151,7 +1241,15 @@ function init() {
       reveal.setAttribute('aria-describedby', label.id);
       reveal.addEventListener('click', () => {
         setShowRecovered(true);
-        setStatus('Recovered text is shown. Turn off Show recovered text to hide it again.');
+        // A failed copy's message is not one to go back to: a later copy may
+        // work before the switch is turned off.
+        if (beforeCopyFailed && el.status.textContent === COPY_FAILED) {
+          setStatus(beforeCopyFailed.text, beforeCopyFailed.tone, { announce: false });
+        }
+        if (el.status.textContent !== REVEALED) {
+          beforeReveal = { text: el.status.textContent, tone: el.status.dataset.tone || '' };
+        }
+        setStatus(REVEALED);
         pre.focus({ preventScroll: true });
       });
       const pre = document.createElement('p');

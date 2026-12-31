@@ -8,7 +8,7 @@
 // 2 a file could not be read, no PDF was found, the --sarif file could not be
 // written, or bad usage.
 
-import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -26,7 +26,7 @@ doesn't change the exit code unless no path given holds a PDF.
 Everything after -- is read as a path, even if it starts with "-", but
 a - there is still standard input. A path of - reads one PDF from
 standard input, as in "curl -s URL | blackbar -". A file named - is
-reached as ./-, and shown as ./- (.\- on Windows) so it differs from
+reached as ./-, and shown as ./- (.\\- on Windows) so it differs from
 standard input.
 
 Options:
@@ -44,7 +44,8 @@ Options:
                      output). Handle the output like the unredacted document.
   --fail-on <level>  leak (default), warn or none. Exit 1 if any finding is at
                      or above this level.
-  -q, --quiet        Only print files that have findings (and read errors).
+  -q, --quiet        Only print files that have findings (and read errors
+                     and warnings about folders with no PDF).
   -h, --help         Show this help.
   -v, --version      Show the version.
 
@@ -113,16 +114,27 @@ const clean = (s) => showBidi(s).replace(CONTROL, (c) => {
 const jsonForLog = (json) => json.replace(/##\[/g, '##\\u005b');
 
 // Node's errors from reading a file, as plain sentences. Node reads at most
-// 2 GB into memory at once.
+// 2 GB into memory at once. ENOTDIR comes from a path that goes on past a
+// file, as "good.pdf/" does, ENAMETOOLONG from a name the system won't take,
+// and EBUSY from a file another program holds open on Windows.
 const READ_ERRORS = {
   ENOENT: 'No such file.',
   EISDIR: 'Is a directory.',
+  ENOTDIR: 'Part of this path is a file, not a folder, so there is nothing here to check. Give the file name with no / after it.',
+  ENAMETOOLONG: 'This file name is too long for the system to open. Rename the file or move it to a shorter path.',
+  EBUSY: "Another program is using this file, so blackbar can't read it. Close it there and try again.",
   EACCES: "Permission denied, so blackbar can't read this file.",
   EPERM: "Permission denied, so blackbar can't read this file.",
   ERR_FS_FILE_TOO_LARGE: 'This file is over 2 GB, too large for blackbar to check.',
   STDIN_TTY: 'Nothing was piped in. Pipe a PDF in, as in blackbar - < file.pdf, or give its file name.',
   STDIN_EMPTY: 'Nothing was piped in: standard input was empty. Pipe a PDF in, as in blackbar - < file.pdf, or give its file name.',
+  EMPTY_NAME: 'This file name is empty, so there is nothing to check. A variable or quote in the command may have left it empty.',
 };
+
+// An empty argument ("" or an unset "$FILE") was printed as "error  : No
+// such file." with nothing before the colon. It is shown as "" and told
+// apart from a missing file.
+const EMPTY_SHOWN = '""';
 
 // "-" is standard input, as for most command-line tools: "curl -s URL |
 // blackbar -" checks the download. It was read as a file named "-", which
@@ -186,6 +198,8 @@ function isPdfFile(file) {
 // A path as the disk names it, through links and letter case, or resolved
 // when it doesn't exist; expand() tells files apart the same way.
 function diskName(p) {
+  // An empty name resolves to the current folder, which it is not.
+  if (p === '') return p;
   try { return realpathSync.native(p); } catch { return resolve(p); }
 }
 
@@ -195,6 +209,20 @@ function sameFile(file, set) {
 }
 
 const NO_PDF = 'No PDF files in this folder, so nothing in it was checked.';
+
+// A symbolic link whose target is gone gave "No such file." for a file that
+// ls lists, and a link that leads round to itself gave Node's own "ELOOP:
+// too many symbolic links encountered" text. Both say what the link is.
+const LINK_ERRORS = {
+  ENOENT: "This is a symbolic link to a file that doesn't exist, so there is nothing to check. Point the link at the PDF again, or remove it.",
+  ELOOP: 'This is a symbolic link that leads back round to itself, so there is no file to check. Point the link at the PDF, or remove it.',
+};
+
+// Whether path itself is a symbolic link (not standard input).
+function isLink(path) {
+  if (path === STDIN) return false;
+  try { return lstatSync(path).isSymbolicLink(); } catch { return false; }
+}
 
 const FOLDER_DENIED = "Permission denied, so blackbar can't list the PDFs in this folder. Give yourself read access to it, or name its PDFs directly.";
 
@@ -373,7 +401,8 @@ function expand(paths) {
   const empty = new Set();
   const listed = new Set();
   const add = (p) => {
-    const key = diskName(p);
+    // "a.pdf/" can't be opened, and must not take the place of a.pdf.
+    const key = existsSync(p) ? diskName(p) : `\0${diskName(p)}`;
     if (listed.has(key)) return;
     listed.add(key);
     out.push(p);
@@ -560,6 +589,7 @@ async function main() {
     }
     let bytes, report;
     try {
+      if (path === '') throw Object.assign(new Error('empty file name'), { code: 'EMPTY_NAME' });
       bytes = new Uint8Array(path === STDIN ? await readStdin() : readFileSync(path));
       report = await audit(bytes, { pdfjs });
     } catch (err) {
@@ -571,14 +601,18 @@ async function main() {
         try { dir = statSync(path).isDirectory(); } catch { /* keep the file sentence */ }
         if (dir) message = FOLDER_DENIED;
       }
+      if (Object.hasOwn(LINK_ERRORS, err?.code ?? '') && isLink(path)) message = LINK_ERRORS[err.code];
+      // --json keeps the name as given, "".
+      const shown = path === '' ? EMPTY_SHOWN : file;
       if (json) process.stdout.write(jsonForLog(JSON.stringify({ file, error: message })) + '\n');
-      else process.stderr.write(`${errorTag}  ${clean(file)}: ${clean(message)}\n`);
+      else process.stderr.write(`${errorTag}  ${clean(shown)}: ${clean(message)}\n`);
       if (annotate) process.stdout.write(annotation('error', file, 'blackbar could not read this file', message));
       if (sarif) {
         notifications.push({
           level: 'error',
-          message: { text: showBidi(`${file}: ${message}`) },
-          locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }],
+          message: { text: showBidi(`${shown}: ${message}`) },
+          // An empty name has no file for a location to point at.
+          ...(path === '' ? {} : { locations: [{ physicalLocation: { artifactLocation: { uri: artifactUri(file) } } }] }),
         });
       }
       continue;
