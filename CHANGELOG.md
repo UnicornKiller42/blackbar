@@ -43,6 +43,7 @@ All notable changes to blackbar are listed here. The format follows [Keep a Chan
 - A removed form field value found in an earlier version is now named as one, instead of as a removed comment, and several removed comments are counted. These findings get a new title, so their code scanning alerts are matched afresh once.
 - The "Text too small to read" finding now says the text is drawn smaller than 2 points, which also fits normal text flattened by its matrix.
 - The "Invisible text" finding now says that text drawn so faint, or in a blend mode, that nothing shows counts too, and the summaries of Hidden text, Unapplied redactions and Text outside the page name the rest of what those checks report.
+- The licences of the code inside pdf.js are now in `vendor/pdfjs/licenses/`, and CREDITS.md names them.
 - The "Invisible text" finding now says that text shown in a colour that paints nothing (`/None`) counts too.
 - The summaries of Text under boxes and Earlier versions now name damaged pages and files cut off at the end, which those checks warn about.
 

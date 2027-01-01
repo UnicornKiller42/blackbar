@@ -9,6 +9,7 @@
     "blackbar": "bin/blackbar.mjs"
   },
   "files": [
+    "CREDITS.md",
     "bin/",
     "src/",
     "vendor/",

@@ -204,3 +204,5 @@ blackbar puts these checks together in one private page, for the person publishi
 ## Licence
 
 MIT. pdf.js is Apache-2.0 (see `vendor/pdfjs/LICENSE`).
+
+The two pdf.js files contain code from other projects, listed in [CREDITS.md](CREDITS.md).
