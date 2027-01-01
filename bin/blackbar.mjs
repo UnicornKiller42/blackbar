@@ -69,7 +69,8 @@ A file read only in part ("Check incomplete") has only warnings, so it exits
 warnings that make a check incomplete are "File is cut off or damaged at the
 end", "Page N is damaged and could only be read in part", "Page N nests
 content too deep to read in full", "Page N has too many drawing instructions
-to read" and "Pages left out of the page count".
+to read", "Pages left out of the page count" and "Parts of the file were too
+tangled to read in full".
 
 "No leaks found by these checks" is the strongest result it gives, and it
 never promises more than that.
@@ -535,7 +536,11 @@ async function main() {
         // name or header: "--sarif scan b.pdf" meant to check scan too.
         if (sameFile(opts.sarifFile, checked)) throw Object.assign(new Error('checked'), { code: 'CHECKED' });
         if (isPdfFile(opts.sarifFile)) throw Object.assign(new Error('a PDF'), { code: 'ISPDF' });
-        writeFileSync(opts.sarifFile, log);
+        // Linux can't open these names when another program reads the output
+        // through a socket, as Node does: writing failed with ENXIO.
+        const stream = { '/dev/stdout': process.stdout, '/dev/stderr': process.stderr }[opts.sarifFile];
+        if (stream) stream.write(log);
+        else writeFileSync(opts.sarifFile, log);
       } catch (err) {
         const why = Object.hasOwn(WRITE_ERRORS, err?.code ?? '') ? WRITE_ERRORS[err.code] : err?.message || String(err);
         process.stderr.write(`blackbar: could not write ${clean(opts.sarifFile)}: ${clean(why)}\n`);

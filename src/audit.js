@@ -984,7 +984,7 @@ const VOWEL = /[aeiouyàáâãäåæèéêëìíîïòóôõöøœùúûüý]/i;
 function wordsIn(s) {
   const out = [];
   for (const raw of s.split(/[^\p{L}\p{N}'’-]+/u)) {
-    const t = raw.replace(/^['’-]+|['’-]+$/g, '');
+    const t = raw.replace(/^['’-]+|(?<!['’-])['’-]+$/g, '');
     const letters = /^\p{L}+(?:['’-]\p{L}+)*$/u.test(t) && t.replace(/['’-]/g, '').length >= 3;
     if ((letters && VOWEL.test(t) && !/^(\p{L})\1+$/iu.test(t)) || /\d{4}/.test(t)) out.push(t);
   }
@@ -2581,6 +2581,35 @@ function paintsColour(r) {
   return r.alpha * r.lum + (1 - r.alpha) <= LIGHT;
 }
 
+// Whether run lies, around (x, y), on thin coloured lines laid side by side
+// (a gradient that a design tool flattened into lines of one colour each):
+// two or more of them that together paint at least half of a square one type
+// size wide. A rule through or under the letters, ruled paper and a grid
+// paint far less. keep(line): whether a line counts. The last LINES_NEAR of
+// them are looked at, and up to LINES_WORK lines per page in all.
+const LINES_NEAR = 200;
+const LINES_WORK = 1e7;
+function onLines(p, run, x, y, keep) {
+  if (!p.lines?.length || p.linesDone > LINES_WORK) return false;
+  p.nearLines ??= bandIndex(p.lines);
+  p.linesDone ??= 0;
+  const h = run.size / 2;
+  const box = [x - h, y - h, x + h, y + h];
+  const near = p.nearLines(box, (l) => (p.linesDone++, overlaps(l.box, box) && paintsColour(l) && keep(l))).slice(-LINES_NEAR);
+  p.linesDone += near.length * SAMPLES;
+  if (near.length < 2) return false;
+  const hit = new Set();
+  let n = 0;
+  for (let i = 0; i < SAMPLES; i++) {
+    for (let j = 0; j < SAMPLES; j++) {
+      const at = [x - h + (2 * h * (i + 0.5)) / SAMPLES, y - h + (2 * h * (j + 0.5)) / SAMPLES];
+      const l = near.find((b) => (!b.clip || contains(b.clip, ...at)) && inBand(b, ...at));
+      if (l) n++, hit.add(l);
+    }
+  }
+  return hit.size >= 2 && n >= 0.5 * SAMPLES * SAMPLES;
+}
+
 // Lines of text a reader sees on page p: shown, readable, on the page and
 // inside their clip. Used to tell pagination overflow from hidden text.
 function shownLines(p) {
@@ -2664,7 +2693,8 @@ function unseenInAnnots(p, underGlyphs) {
     return (
       near[0](at, fill).length > 0 || near[1](at, fill).length > 0 || near[2](at, (o) => fill(o) && paints(o, x, y)).length > 0 ||
       p.images.some((im) => first(im) && !im.whiteUnder?.runs.has(run.idx) && (!im.paint || paintsColour(im.paint)) && contains(im.box, x, y)) ||
-      near[3](at, (b) => b.id !== run.annot && contains(b.box, x, y)).length > 0
+      near[3](at, (b) => b.id !== run.annot && contains(b.box, x, y)).length > 0 ||
+      onLines(p, run, x, y, first)
     );
   };
   for (const [id, runs] of byAnnot) {
@@ -2797,7 +2827,8 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
   // lie, so text beside the line or past its end is not on it.
   const onStroke = (run, x, y) => {
     nearStrokes ??= bandIndex(p.strokes || []);
-    return nearStrokes([x, y, x, y], (s) => s.idx < run.idx && !s.annot && !s.ocHidden && paintsColour(s) && contains(s.box, x, y) && paints(s, x, y)).length > 0;
+    return nearStrokes([x, y, x, y], (s) => s.idx < run.idx && !s.annot && !s.ocHidden && paintsColour(s) && contains(s.box, x, y) && paints(s, x, y)).length > 0 ||
+      onLines(p, run, x, y, (l) => l.idx < run.idx && !l.annot && !l.ocHidden);
   };
   const add = (cat, run, glyphList = null) => {
     if (!groups.has(cat)) groups.set(cat, { lines: [], box: null, fields: new Set() });
@@ -3485,15 +3516,30 @@ const CP1252_BACK = new Map(
 const CP1252_CHAR = new RegExp(`[${[...CP1252_BACK.keys()].join('')}]`, 'g');
 const latin1 = (bytes) => new TextDecoder('latin1').decode(bytes).replace(CP1252_CHAR, (c) => CP1252_BACK.get(c));
 
-// Inflate with the platform's DecompressionStream; null on any error.
-async function inflate(data) {
-  if (typeof DecompressionStream !== 'function') return null;
+// Flate data unpacked with the platform's DecompressionStream into `out`, a
+// byteSink: true if all of it reads, false if it breaks off. Throws past
+// the sink's limit.
+async function unpackFlate(data, out, format = 'deflate') {
+  const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream(format)).getReader();
   try {
-    const out = new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate')));
-    return new Uint8Array(await out.arrayBuffer());
-  } catch {
-    return null;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      out.put(value);
+    }
+  } catch (err) {
+    if (err?.plain) throw err;
+    return false;
+  } finally {
+    reader.cancel().catch(() => {});
   }
+}
+
+// The data unpacked; null if it does not read.
+async function inflate(data, format) {
+  if (typeof DecompressionStream !== 'function') return null;
+  const out = byteSink();
+  return (await unpackFlate(data, out, format)) ? out.done() : null;
 }
 
 // Undo a PNG predictor (10..15). row is the bytes in one row of pixels,
@@ -3525,8 +3571,22 @@ function unpredict(data, row, bpp = 1) {
   return out;
 }
 
+// Where the next `endstream` from `from` on is, or -1. The last answer is
+// kept, so thousands of streams before one far `endstream`, or with none, are
+// not each searched to the end of the file.
+const endstreams = new WeakMap(); // file bytes -> { from, at }
+function endstreamAt(src, bytes, from) {
+  const last = endstreams.get(bytes);
+  if (last && last.from <= from && (last.at < 0 || last.at >= from)) return last.at;
+  const at = src.indexOf('endstream', from);
+  endstreams.set(bytes, { from, at });
+  return at;
+}
+
 // Dictionary text and raw (still encoded) data of the stream object at `at`.
-function streamBytes(src, bytes, at, num) {
+// null if its /Length does not end at `endstream`, or with `loose` its data
+// up to the next `endstream`, which pdf.js reads then.
+function streamBytes(src, bytes, at, num, loose = false) {
   const head = /^(\d+)\s+(\d+)\s+obj\b/.exec(src.slice(at, at + 32));
   if (!head || (num != null && +head[1] !== num)) return null;
   const kw = src.indexOf('stream', at + head[0].length);
@@ -3536,13 +3596,14 @@ function streamBytes(src, bytes, at, num) {
   let start = kw + 6;
   if (src[start] === '\r') start++;
   if (src[start] === '\n') start++;
-  let end;
   const len = /\/Length\s+(\d+)(\s+\d+\s+R)?/.exec(dict);
-  if (len && !len[2]) {
-    end = start + +len[1];
-    if (!/^\s*endstream/.test(src.slice(end, end + 32))) return null;
-  } else {
-    end = src.indexOf('endstream', start);
+  let end = len && !len[2] ? start + +len[1] : null;
+  if (end != null && !/^\s*endstream/.test(src.slice(end, end + 32))) {
+    if (!loose) return null;
+    end = null;
+  }
+  if (end == null) {
+    end = endstreamAt(src, bytes, start);
     if (end < 0) return null;
     if (src[end - 1] === '\n') end--;
     if (src[end - 1] === '\r') end--;
@@ -3553,9 +3614,8 @@ function streamBytes(src, bytes, at, num) {
 // LZW data decoded the way PDF writes it: codes of 9 to 12 bits, most
 // significant bit first, 256 clears the table and 257 ends the data. With
 // EarlyChange 1 (the default) the code grows one entry early. null if a
-// code is out of range.
-function lzwDecode(d, early = 1) {
-  const out = byteSink();
+// code is out of range. out: the byteSink the data goes to.
+function lzwDecode(d, early = 1, out = byteSink()) {
   let table, width, prev;
   const reset = () => {
     table = [];
@@ -3600,8 +3660,7 @@ function lzwDecode(d, early = 1) {
 
 // RunLength data decoded: a length byte n, then n + 1 bytes to copy (n <
 // 128) or one byte to repeat 257 - n times (n > 128); 128 ends the data.
-function runLengthDecode(d) {
-  const out = byteSink();
+function runLengthDecode(d, out = byteSink()) {
   for (let i = 0; i < d.length; ) {
     const n = d[i++];
     if (n === 128) break;
@@ -3617,24 +3676,48 @@ function runLengthDecode(d) {
   return out.done();
 }
 
-// A growing byte buffer.
-function byteSink() {
-  let buf = new Uint8Array(1024);
+// A growing byte buffer that throws past MAX_UNPACKED. With keep false the
+// bytes are only counted.
+function byteSink(keep = true) {
+  let buf = new Uint8Array(keep ? 1024 : 0);
   let len = 0;
   return {
     put(b) {
-      if (len + b.length > buf.length) {
-        const more = new Uint8Array(Math.max(buf.length * 2, len + b.length));
-        more.set(buf.subarray(0, len));
-        buf = more;
+      if (len + b.length > MAX_UNPACKED) throw unpacksTooFar();
+      if (keep) {
+        if (len + b.length > buf.length) {
+          const more = new Uint8Array(Math.max(Math.min(buf.length * 2, MAX_UNPACKED), len + b.length));
+          more.set(buf.subarray(0, len));
+          buf = more;
+        }
+        buf.set(b, len);
       }
-      buf.set(b, len);
       len += b.length;
     },
+    size: () => len,
     done: () => buf.slice(0, len),
   };
 }
 
+// The first value `re` finds in dict text `text` whose brackets close: group
+// 1 of `re` is the whole value, or the [ or << that opens it. Once one never
+// closes, no later one does, and the rest of the text is not searched again.
+function closedValue(text, re) {
+  const open = new Set();
+  for (const m of text.matchAll(re)) {
+    const close = m[1] === '[' ? ']' : m[1] === '<<' ? '>>' : null;
+    if (!close) return m[1];
+    if (open.has(close)) continue;
+    const from = m.index + m[0].length;
+    const end = text.indexOf(close, from);
+    if (end >= 0) return text.slice(from - m[1].length, end + close.length);
+    open.add(close);
+  }
+  return null;
+}
+
+const FILTER_VALUE = /\/Filter\s*(\/[^\s/[\]<>()]+|\[)/g;
+const STREAM_FILTERS = { Fl: 'FlateDecode', LZW: 'LZWDecode', RL: 'RunLengthDecode', A85: 'ASCII85Decode', AHx: 'ASCIIHexDecode' };
 // Dictionary and decoded data of the stream object at `at`: no filter, or
 // any chain of FlateDecode, LZWDecode, RunLengthDecode, ASCII85Decode and
 // ASCIIHexDecode (ReportLab writes ASCII85 over Flate, older tools LZW),
@@ -3642,7 +3725,6 @@ function byteSink() {
 // image codecs (DCT, CCITT, JBIG2, JPX), Crypt and anything unknown.
 // With `objs`, a /Filter written as a reference is followed (see
 // filterNames).
-const STREAM_FILTERS = { Fl: 'FlateDecode', LZW: 'LZWDecode', RL: 'RunLengthDecode', A85: 'ASCII85Decode', AHx: 'ASCIIHexDecode' };
 async function readStream(src, bytes, at, num, objs) {
   const s = streamBytes(src, bytes, at, num);
   if (!s) return null;
@@ -3651,8 +3733,8 @@ async function readStream(src, bytes, at, num, objs) {
   let names;
   if (objs) names = filterNames(objs, num, dict);
   else {
-    const filter = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(dict);
-    names = filter ? [...filter[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[unescName(m[1])] || unescName(m[1])) : [];
+    const filter = closedValue(dict, FILTER_VALUE);
+    names = filter ? [...filter.matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => STREAM_FILTERS[unescName(m[1])] || unescName(m[1])) : [];
     if (filter && !names.length) return null;
   }
   if (!names) return null;
@@ -3676,7 +3758,7 @@ async function readStream(src, bytes, at, num, objs) {
     data = unpredict(data, cols ? +cols[1] : 1);
     if (!data) return null;
   }
-  return { dict, data };
+  return { dict, data, packed: s.data.length };
 }
 
 // ---- the strict raw reader
@@ -4043,7 +4125,9 @@ async function objectStream(ctx, num, entry) {
 // checks that only look for things, where reading more is the safe side.
 async function lenientObjectStream(ctx, num, entry) {
   const s = await readStream(ctx.src, ctx.bytes, entry.offset, num);
-  if (!s || !/\/Type\s*\/ObjStm\b/.test(s.dict)) return null;
+  if (!s || (!ctx.untyped && !/\/Type\s*\/ObjStm\b/.test(s.dict))) return null;
+  // What its objects say stays in memory (see checkUnpackedSizes).
+  if (s.data.length > PADDED_RATIO * s.packed && (ctx.padded = (ctx.padded ?? 0) + s.data.length) > paddedLimit(ctx.src, MAX_PADDED)) throw padsTooFar();
   const get = (key) => +(new RegExp(`/${key}\\s+(\\d+)(?!\\d)(?!\\s+\\d+\\s+R)`).exec(s.dict)?.[1] ?? NaN);
   const n = get('N');
   const first = get('First');
@@ -4255,10 +4339,10 @@ async function shownWhole(raw, p) {
     const entry = latestEntry(raw.sections, num);
     const body = entry && !entry.free ? await objectBody(raw.ctx, num, entry, raw.sections) : null;
     if (body == null) return null;
-    const m = /\/MediaBox\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(body);
+    const m = closedValue(body, /\/MediaBox\s*(\[|\d+\s+\d+\s+R)/g);
     if (m) {
-      const box = m[1].slice(1, -1).trim().split(/\s+/).map(Number);
-      if (m[1][0] !== '[' || box.length !== 4 || box.some((v) => !Number.isFinite(v))) return null;
+      const box = m.slice(1, -1).trim().split(/\s+/).map(Number);
+      if (m[0] !== '[' || box.length !== 4 || box.some((v) => !Number.isFinite(v))) return null;
       return normRect(box).every((v, i) => Math.abs(v - p.view[i]) < 0.5);
     }
     const parent = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(body);
@@ -4274,8 +4358,9 @@ async function shownWhole(raw, p) {
 // written the way pdf.js still reads them (6 0R, 6.0 0 R, +6 0 R) count.
 function looseRefs(text, fn) {
   // A comment runs to the end of its line, never shorter: otherwise a run
-  // of % could be split into comments in exponentially many ways.
-  const re = /(?:\/([^\s\0()<>[\]{}/%]*)(?:[\s\0]|%[^\r\n]*(?![^\r\n]))*)?([+\-.\d]+)(?:[\s\0]|%[^\r\n]*(?![^\r\n]))+[+\-.\d]+(?:[\s\0]|%[^\r\n]*(?![^\r\n]))*R/g;
+  // of % could be split into comments in exponentially many ways. A number
+  // is read from its first digit or sign only.
+  const re = /(?:\/([^\s\0()<>[\]{}/%]*)(?:[\s\0]|%[^\r\n]*(?![^\r\n]))*)?(?<![+\-.\d])([+\-.\d]+)(?:[\s\0]|%[^\r\n]*(?![^\r\n]))+[+\-.\d]+(?:[\s\0]|%[^\r\n]*(?![^\r\n]))*R/g;
   for (const m of text.matchAll(re)) {
     const num = pdfNumber(m[2]);
     if (Number.isInteger(num) && num >= 0) fn(num, m[1], m.index);
@@ -4888,7 +4973,7 @@ async function undrawnForms(objs, reached, stream) {
     if (o) for (const b of bodies(o)) for (const m of b.matchAll(/\/XObject\s+(\d+)\s+\d+\s+R\b/g)) dictObjs.add(+m[1]);
   }
   const list = (d) => {
-    for (const r of d.matchAll(/\/([^\s/<>[\]()]+)\s*(\d+)\s+\d+\s+R\b/g)) (listed.get(+r[2]) ?? listed.set(+r[2], new Set()).get(+r[2])).add(name(r[1]));
+    for (const r of d.matchAll(/\/([^\s/<>[\]()]+)(?:\s+|(?=\d\s))(\d+)\s+\d+\s+R\b/g)) (listed.get(+r[2]) ?? listed.set(+r[2], new Set()).get(+r[2])).add(name(r[1]));
   };
   for (const num of reached) {
     const o = objs.get(num);
@@ -4902,12 +4987,15 @@ async function undrawnForms(objs, reached, stream) {
           b = b.replace(d, ' ');
         }
       }
-      // Indexes are into b as matched: take every dict out after.
-      const ds = [...b.matchAll(/\/XObject\s*<</g)].map((m) => balancedDict(b, m.index + m[0].length - 2)).filter(Boolean);
-      for (const d of ds) {
+      // Take every dict out of b in one pass: one inside another goes with it.
+      let rest = '', at = 0;
+      for (const [d, , from] of dictsAfter(b, /\/XObject\s*<</g, objs)) {
         list(d);
-        b = b.replace(d, ' ');
+        if (from < at) continue;
+        rest += b.slice(at, from) + ' ';
+        at = from + d.length;
       }
+      b = rest + b.slice(at);
       refNums(b.replace(/\/XObject\s+\d+\s+\d+\s+R\b/g, ' '), (n) => elsewhere.add(n));
     }
   }
@@ -4919,7 +5007,7 @@ async function undrawnForms(objs, reached, stream) {
     const o = objs.get(num);
     // A form with an inline shading or function in its resources is not
     // contentLike, but it still draws.
-    if (o?.stream == null || !(contentLike(o.body, objs) || /\/PatternType(?![\w#.+-])/.test(o.body) || isForm(objs, o.body))) continue;
+    if (o?.stream == null || !(contentLike(o.body, objs) || /\/PatternType(?![\w#.+-])/.test(o.body) || isForm(objs, o.body)) || attachedFiles(objs)(num, o.body)) continue;
     if (++n > UNUSED_DRAWN) return none;
     const data = await stream(num);
     if (data == null) return none;
@@ -4939,9 +5027,32 @@ async function undrawnForms(objs, reached, stream) {
 // "(" by chance, so a stream with many control bytes is not read as content.
 // The data of inline images (BI, a dict of printable text, ID ... EI) is
 // left out of the count: their bytes are binary, the text around them not.
-const INLINE_IMAGE = /(?:^|\s)BI\s[\t\n\f\r\x20-\x7e]{0,2048}?\sID\s[\s\S]*?\sEI(?=[\s%/[<(]|$)/g;
+const INLINE_DICT = 2048; // most characters of the dict between BI and ID
+const withoutInlineImages = (data) => {
+  const next = (re, from) => {
+    re.lastIndex = from;
+    return re.exec(data);
+  };
+  const start = /(?:^|\s)BI\s/g, dataStart = /\sID\s/g, end = /\sEI(?=[\s%/[<(]|$)/g, binary = /[^\t\n\f\r\x20-\x7e]/g;
+  let out = '', at = 0;
+  // The next ID and the next binary character, kept until passed.
+  let id = null, bin = null;
+  for (let bi, from = 0; (bi = next(start, from)); ) {
+    const dict = start.lastIndex;
+    if (!id || id.index < dict) id = next(dataStart, dict);
+    if (!id) break;
+    if (!bin || bin.index < dict) bin = next(binary, dict) ?? { index: Infinity };
+    from = bi.index + 1;
+    if (id.index - dict > INLINE_DICT || bin.index < id.index) continue;
+    const ei = next(end, id.index + id[0].length);
+    if (!ei) break;
+    out += data.slice(at, bi.index) + ' ';
+    at = from = end.lastIndex;
+  }
+  return out + data.slice(at);
+};
 const binaryData = (data) => {
-  const d = data.replace(INLINE_IMAGE, ' ');
+  const d = withoutInlineImages(data);
   return (d.match(/[\x01-\x08\x0b\x0e-\x1f\x7f]/g)?.length ?? 0) > 0.05 * d.length;
 };
 const PIECE_DEPTH = 8; // dicts and arrays followed inside one /PieceInfo
@@ -4967,7 +5078,7 @@ async function pieceInfoText(objs, reached, stream, limit) {
         // and no digits are compared.
         if (!PIECE_SKIP.test(text.slice(Math.max(0, i - 24), i))) {
           const t = decodeTextString(s.raw);
-          if (/^[\s\p{L}\p{M}\p{P}]*\p{L}[\s\p{L}\p{M}\p{P}]*$/u.test(t)) words([t]);
+          if (/\p{L}/u.test(t) && /^[\s\p{L}\p{M}\p{P}]*$/u.test(t)) words([t]);
         }
         i = s.end - 1;
         continue;
@@ -5017,9 +5128,8 @@ async function checkUnusedContent(raw, getFinalText, out) {
     }
   };
   let roots = 0;
-  for (const m of src.matchAll(/\btrailer\s*<</g)) {
-    const d = balancedDict(src, m.index + m[0].length - 2);
-    if (d && /\/Root(?![\w#.+-])/.test(d)) {
+  for (const [d] of dictsAfter(src, /\btrailer\s*<</g, objs)) {
+    if (/\/Root(?![\w#.+-])/.test(d)) {
       roots++;
       refNums(d, add);
     }
@@ -5050,7 +5160,7 @@ async function checkUnusedContent(raw, getFinalText, out) {
   const found = [];
   let finalWords = null;
   for (const [num, o] of objs) {
-    if (o.stream == null || (reached.has(num) && !listedOnly.has(num)) || !contentLike(o.body, objs)) continue;
+    if (o.stream == null || (reached.has(num) && !listedOnly.has(num)) || !contentLike(o.body, objs) || attachedFiles(objs)(num, o.body)) continue;
     if (++read > UNUSED_STREAMS) break;
     const data = await stream(num);
     const shown = data && shownText(data);
@@ -5081,7 +5191,7 @@ async function checkUnusedContent(raw, getFinalText, out) {
   let n = 0;
   for (const num of reached) {
     const o = objs.get(num);
-    if (o?.stream == null || listedOnly.has(num) || pieces.streams.has(num) || !contentLike(o.body, objs)) continue;
+    if (o?.stream == null || listedOnly.has(num) || pieces.streams.has(num) || !contentLike(o.body, objs) || attachedFiles(objs)(num, o.body)) continue;
     if (++n > UNUSED_DRAWN) break;
     const data = await stream(num);
     const shown = data && shownText(data);
@@ -5441,7 +5551,14 @@ const XMP_FIELDS = {
 };
 // App fields only matter when they name a person: a user folder, an e-mail
 // address or a "by Name" credit.
-const looksPersonal = (v) => /[\\/](users|home|documents and settings)[\\/]/i.test(v) || /\S+@\S+\.\w+/.test(v) || /\bby\s+[A-Z][a-z]+/.test(v);
+// An e-mail address: in one word, an @ after its first character, and a dot
+// with a letter after it further on.
+const hasAddress = (v) =>
+  v.split(/\s+/).some((w) => {
+    const at = w.indexOf('@', 1);
+    return at > 0 && /\.\w/.test(w.slice(at + 2));
+  });
+const looksPersonal = (v) => /[\\/](users|home|documents and settings)[\\/]/i.test(v) || hasAddress(v) || /\bby\s+[A-Z][a-z]+/.test(v);
 
 // XMP may write a simple property as an attribute of rdf:Description
 // (pdf:Keywords="..."), as Adobe's XMP toolkit does, and pdf.js reads only
@@ -5450,7 +5567,7 @@ function xmpAttributes(raw) {
   const out = [];
   if (typeof raw !== 'string') return out;
   for (const tag of raw.matchAll(/<rdf:description\b([^<>]*)>/gi)) {
-    for (const a of tag[1].matchAll(/([\w.-]+:[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    for (const a of tag[1].matchAll(/(?<![\w.-])([\w.-]+:[\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
       const value = (a[2] ?? a[3]).replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos));/gi, (m, d, h, n) =>
         n ? ENTITIES[n.toLowerCase()] : String.fromCodePoint(Math.min(parseInt(d ?? h, d ? 10 : 16), 0x10ffff)),
       );
@@ -5711,13 +5828,9 @@ const EMBED_SCAN_MAX = 200000; // objects looked at per document
 const EMBED_REPORT_MAX = 20; // files named one by one; the rest are counted
 const baseName = (s) => String(s).replace(/\\/g, '/').split('/').pop();
 
-async function checkUnlistedFiles(raw, out) {
-  const src = raw.src();
-  if (!/\/EF\b|\/EmbeddedFile(?![\w#.+-])|\/ObjStm\b/.test(src)) return;
-  const objs = await raw.objs();
-  const isStream = (n) => objs.get(n)?.stream != null;
-  // Filespecs: dicts with an /EF dict, at any depth of any object (inline
-  // in an /AF array or an annotation as well as on their own).
+// Filespecs: dicts with an /EF dict, at any depth of any object (inline in
+// an /AF array or an annotation as well as on their own).
+function fileSpecs(objs) {
   const specs = [];
   const walk = (v, depth) => {
     if (depth > 12 || specs.length > EMBED_SCAN_MAX) return;
@@ -5728,12 +5841,70 @@ async function checkUnlistedFiles(raw, out) {
       for (const [k, x] of v) if (k !== 'EF') walk(x, depth + 1);
     }
   };
+  let seen = 0;
+  for (const o of objs.values()) {
+    if (++seen > EMBED_SCAN_MAX) break;
+    if (o.body.includes('/EF')) walk(parseValue(o.body, 0)?.v, 0);
+  }
+  return specs;
+}
+
+// A function telling whether stream object `num` with dict text `dict` is an
+// attached file, which nothing here opens: a filespec names it, or its /Type
+// says so, and nothing else in the file refers to it. pdf.js unpacks what a
+// font names as its character map, or an object stream, whatever else names
+// it and whatever its /Type. When an object stream lacks its /Type, what it
+// holds is not known, so no stream counts as an attached file; when one can't
+// be read, only a stream whose /Type says so does.
+const EF_ENTRY = String.raw`\s*\/(?:UF|F|DOS|Mac|Unix)\s+\d+\s+\d+\s+R(?![\w#])`;
+const EF_DICT = new RegExp(`/EF\\s*<<(?:${EF_ENTRY})*\\s*>>`, 'g');
+const EF_OBJECT = new RegExp(`^\\s*<<(?:${EF_ENTRY})+\\s*>>\\s*$`);
+const LIST_KEYS = /\/(?:First|W)(?![\w#.+-])/; // of an object stream or a cross-reference stream
+// A dict text as written, and without the comments a reference may hold.
+const withoutComments = (body) =>
+  /[\0%]/.test(body) ? [body, body.replace(/\([^\\()]*(?:\\[^][^\\()]*)*\)?|\0|%[^\r\n]*/g, ' ')] : [body];
+const attachedIn = new WeakMap(); // objects of a file -> the function
+function attachedFiles(objs) {
+  if (attachedIn.has(objs)) return attachedIn.get(objs);
+  const named = new Set(fileSpecs(objs).flatMap(({ ef }) => [...ef.values()].map((r) => r?.ref)));
+  const used = new Set();
+  const add = (n) => used.add(n);
+  const refs = (body) => {
+    for (const t of withoutComments(body)) refNums(t, add);
+  };
+  const efDicts = new Map(); // object number -> texts that are an /EF dict, if /EF alone refers to it
+  let unknown = false;
+  for (const [num, o] of objs) {
+    if (o.stream != null && !/\/Type\s*\/ObjStm\b/.test(o.body) && /\/First(?![\w#.+-])/.test(unescName(o.body))) unknown = true;
+    for (const b of [o.body, ...(o.older || [])]) {
+      if (EF_OBJECT.test(b)) {
+        const had = efDicts.get(num);
+        if (had) had.push(b);
+        else efDicts.set(num, [b]);
+      } else refs(b.replace(EF_DICT, ' ').replace(/\/EF\s+\d+\s+\d+\s+R(?![\w#])/g, ' '));
+    }
+  }
+  // `used` grows on the way, and what is added is visited too.
+  for (const num of used) for (const b of efDicts.get(num) ?? []) refs(b);
+  const isFile = (num, dict) => {
+    if (unknown || used.has(num) || LIST_KEYS.test(unescName(dict))) return false;
+    return nameIs(objs, dict, 'Type', 'EmbeddedFile') || (named.has(num) && !objs.unread && !/\/Type(?![\w#.+-])/.test(unescName(dict)));
+  };
+  attachedIn.set(objs, isFile);
+  return isFile;
+}
+
+async function checkUnlistedFiles(raw, out) {
+  const src = raw.src();
+  if (!/\/EF\b|\/EmbeddedFile(?![\w#.+-])|\/ObjStm\b/.test(src)) return;
+  const objs = await raw.objs();
+  const isStream = (n) => objs.get(n)?.stream != null;
+  const specs = fileSpecs(objs);
   const loose = [];
   let seen = 0;
   for (const [num, o] of objs) {
     if (++seen > EMBED_SCAN_MAX) break;
     if (o.stream != null && /\/Type\s*\/EmbeddedFile(?![\w#.+-])/.test(o.body)) loose.push(num);
-    if (o.body.includes('/EF')) walk(parseValue(o.body, 0)?.v, 0);
   }
   // One file per filespec, made of the streams its /EF points at; a stream
   // no filespec names is a file of its own, without a name.
@@ -6093,7 +6264,7 @@ const scriptStrings = (code) => {
 // The description of a link that only spells out the address it opens
 // ("https://www.example.org/" or "www.example.org" on a link to it).
 const sameAddress = (a, b) => {
-  const plain = (u) => clean(u).toLowerCase().replace(/^[a-z][\w+.-]*:\/\//, '').replace(/\/+$/, '');
+  const plain = (u) => clean(u).toLowerCase().replace(/^[a-z][\w+.-]*:\/\//, '').replace(/(?<!\/)\/+$/, '');
   return typeof a === 'string' && typeof b === 'string' && plain(a) !== '' && plain(a) === plain(b);
 };
 // A description that is an address itself: one word with a scheme
@@ -6322,15 +6493,31 @@ export function readPdfString(src, at) {
   return null;
 }
 
+// How many characters may be read in all for strings or dictionaries that
+// each start at a match in `text`. They lie one after the other in a real
+// file, so once through is enough; in a crafted one each may hold all that
+// follow, or never close, and reading every one to its end would take hours.
+// Where that stops the reading, objs.tangled is set (see checkTangled).
+const readAllowance = (text) => 4 * text.length + 1e6;
+
 // Tag text in a stretch of PDF syntax: every /Alt, /ActualText or /E whose
 // value is a string.
 const TAG_KEY = /\/(?:Alt|ActualText|E)(?![\w#.+-])\s*(?=[(<])/g;
-function tagStrings(text) {
+function tagStrings(text, objs = {}) {
   const out = [];
   if (!/\/(?:Alt|ActualText|E)\b/.test(text)) return out;
+  let left = readAllowance(text);
   for (const m of text.matchAll(TAG_KEY)) {
-    const s = readPdfString(text, m.index + m[0].length);
+    if (left < 0) {
+      objs.tangled = true;
+      break;
+    }
+    const at = m.index + m[0].length;
+    const s = readPdfString(text, at);
     if (s) out.push(decodeTextString(s.raw));
+    let end = s ? s.end : text.length;
+    if (!s && text[at] === '<') end = (text.indexOf('>', at) + 1) || end;
+    left -= end - at;
   }
   return out;
 }
@@ -6391,9 +6578,20 @@ export function markedTags(data) {
 // dict text (stream data left out) and, for a stream, its offset. The last
 // copy of a number wins, as in the newest revision. Objects inside object
 // streams are read too. This needs no cross-reference data, so a damaged
-// file is read as far as it goes.
+// file is read as far as it goes. objs.streams lists every copy of every
+// stream object, for checkUnpackedSizes; objs.unread says that an object
+// stream could not be read, as in an encrypted file.
 async function rawObjects(src, bytes) {
   const objs = new Map();
+  objs.streams = [];
+  // The copies before `had` and `had` itself, in the list `had` kept: a new
+  // list for each of many thousand copies would fill memory.
+  const olderOf = (had) => {
+    if (!had) return null;
+    const list = had.older ?? [];
+    list.push(had.body);
+    return list;
+  };
   const heads = /(?<![\d.])(\d+)\s+(\d+)\s+obj\b/g;
   const stms = [];
   for (let m; (m = heads.exec(src)); ) {
@@ -6416,16 +6614,21 @@ async function rawObjects(src, bytes) {
     // An object written again later (an incremental save) keeps the dict
     // texts of its earlier copies, for what earlier versions referenced.
     const had = objs.get(+m[1]);
-    objs.set(+m[1], { body, stream: kw ? m.index : null, at: m.index, older: had ? [...(had.older || []), had.body] : null });
+    objs.set(+m[1], { body, stream: kw ? m.index : null, at: m.index, older: olderOf(had) });
+    if (kw) objs.streams.push({ num: +m[1], at: m.index });
     if (kw && /\/Type\s*\/ObjStm\b/.test(body)) stms.push({ num: +m[1], at: m.index });
     heads.lastIndex = end + 6;
   }
   const ctx = { src, bytes, stms: new Map(), lenient: true };
   for (const { num, at } of stms) {
-    const list = await objectStream(ctx, num, { offset: at }).catch(() => null);
+    const list = await objectStream(ctx, num, { offset: at }).catch((err) => {
+      if (err?.plain) throw err; // unpacks too far: the file is turned away
+      return null;
+    });
+    if (!list) objs.unread = true;
     for (const o of list || []) {
       const had = objs.get(o.num);
-      if (!had || had.at < at) objs.set(o.num, { body: o.body, stream: null, at, older: had ? [...(had.older || []), had.body] : null });
+      if (!had || had.at < at) objs.set(o.num, { body: o.body, stream: null, at, older: olderOf(had) });
       else (had.older ??= []).push(o.body);
     }
   }
@@ -6533,10 +6736,9 @@ function rootCatalog(src, objs) {
   const ROOT = /\/Root\s*(\d+)\s+\d+\s+R(?![\w#])/;
   let at = -1;
   let root = null;
-  for (const m of src.matchAll(/\btrailer\s*<</g)) {
-    const d = balancedDict(src, m.index + m[0].length - 2);
-    const r = d && ROOT.exec(d);
-    if (r && m.index > at) [at, root] = [m.index, +r[1]];
+  for (const [d, index] of dictsAfter(src, /\btrailer\s*<</g, objs)) {
+    const r = ROOT.exec(d);
+    if (r && index > at) [at, root] = [index, +r[1]];
   }
   for (const o of objs.values()) {
     if (o.stream == null || o.at <= at || !/\/Type\s*\/XRef(?![\w#.+-])/.test(o.body)) continue;
@@ -6787,8 +6989,8 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
   };
   const contentsOf = (p) => {
     const body = p.ref && objs.get(p.ref.num)?.body;
-    const c = body && /\/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(body);
-    return c ? [...c[1].matchAll(/(\d+)\s+\d+\s+R/g)].map((r) => +r[1]) : [];
+    const c = body && closedValue(body, /\/Contents\s*(\[|\d+\s+\d+\s+R)/g);
+    return c ? [...c.matchAll(/(\d+)\s+\d+\s+R/g)].map((r) => +r[1]) : [];
   };
   // Tag text on a marked-content sequence that draws a black box, by page:
   // written in the BDC dict, or in a structure element that names the
@@ -6811,9 +7013,9 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
   // in an array, or marked-content references.
   const mcidsOf = (body) => {
     const out = [];
-    const k = /\/K(?![\w#.+-])\s*(\[[^\]]*\]|<<[^]*?>>|\d+(?![\d.])(?!\s+\d+\s+R))/.exec(body);
+    const k = closedValue(body, /\/K(?![\w#.+-])\s*(\[|<<|\d+(?![\d.])(?!\s+\d+\s+R))/g);
     if (!k) return out;
-    const v = k[1].replace(/\d+\s+\d+\s+R\b/g, ' ');
+    const v = k.replace(/\d+\s+\d+\s+R\b/g, ' ');
     if (v.startsWith('<<') || v.includes('/MCID')) for (const m of v.matchAll(/\/MCID\s+(\d+)/g)) out.push(+m[1]);
     else for (const m of v.matchAll(/\d+/g)) out.push(+m[0]);
     return out;
@@ -6869,7 +7071,7 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
   }
   const pageOf = new Map(pages.filter((p) => p.ref).map((p) => [p.ref.num, p.n]));
   for (const { body } of objs.values()) {
-    const found = tagStrings(body);
+    const found = tagStrings(body, objs);
     if (!found.length) continue;
     const pg = /\/Pg\s+(\d+)\s+\d+\s+R/.exec(body);
     const mcids = pg && coverMcids.get(+pg[1]);
@@ -6897,7 +7099,7 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
       formsLeft--;
       const inner = await stream(num);
       if (!inner) continue;
-      for (const t of tagStrings(inner)) if (!add('alt', page, t)) return false;
+      for (const t of tagStrings(inner, objs)) if (!add('alt', page, t)) return false;
       const own = dictEntry(objs, body, 'Resources');
       if (!(await forms(inner, own ?? resources, page, depth + 1))) return false;
     }
@@ -6905,13 +7107,13 @@ async function rawText(src, bytes, pages, widgets, add, objs, links = [], script
   };
   for (const p of pages) {
     const body = p.ref && objs.get(p.ref.num)?.body;
-    const nums = contentsOf(p);
-    if (!nums.length) continue;
+    const nums = new Set(contentsOf(p)); // one named again holds the same tags
+    if (!nums.size) continue;
     let all = '';
     for (const num of nums) {
       const data = await stream(num);
       if (!data) continue;
-      for (const t of tagStrings(data)) if (!add('alt', p.n, t, null, null, onCover(p.n, t))) return;
+      for (const t of tagStrings(data, objs)) if (!add('alt', p.n, t, null, null, onCover(p.n, t))) return;
       all += data + '\n';
     }
     if (!(await forms(all, pageResources(objs, body), p.n, 0))) return;
@@ -7163,6 +7365,22 @@ function balancedDict(text, at) {
   return null;
 }
 
+// The dictionaries whose << ends a match of `re` in text: [dict text, index
+// of the match, index of the dict] for each that closes, up to readAllowance.
+function* dictsAfter(text, re, objs) {
+  let left = readAllowance(text);
+  for (const m of text.matchAll(re)) {
+    if (left < 0) {
+      objs.tangled = true;
+      return;
+    }
+    const at = m.index + m[0].length - 2;
+    const d = balancedDict(text, at);
+    if (d) yield [d, m.index, at];
+    left -= d ? d.length : text.length - at;
+  }
+}
+
 // A page's resources, inherited from the page tree when the page has none.
 function pageResources(objs, body) {
   for (let i = 0; body && i < 32; i++) {
@@ -7231,6 +7449,37 @@ const foldAt = (s) => {
 // split across text runs, hyphenated across lines or written without
 // spaces (Chinese, Japanese, Thai) can be found inside it.
 const squash = (s) => fold(s).replace(/[^\p{L}\p{M}\p{N}]+/gu, '');
+// A function telling whether text holds a string, for very many strings: a
+// table of the pairs and runs of six characters in the text (by a hash, so
+// it may say yes to one it lacks) answers most no's without a search. Built
+// at the first question.
+const holds = (text) => {
+  const BITS = 23;
+  let table = null;
+  const hash = (s, at, n) => {
+    let h = n;
+    for (let i = at; i < at + n; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x9e3779b1) ^ (h >>> 15);
+    return (h ^ (h >>> 9)) & ((1 << BITS) - 1);
+  };
+  return (s) => {
+    if (!table) {
+      table = new Uint8Array(1 << (BITS - 3));
+      for (const n of [2, 6]) {
+        for (let i = 0; i + n <= text.length; i++) {
+          const h = hash(text, i, n);
+          table[h >> 3] |= 1 << (h & 7);
+        }
+      }
+    }
+    for (const n of [2, 6]) {
+      for (let i = 0; i + n <= s.length; i++) {
+        const h = hash(s, i, n);
+        if (!(table[h >> 3] & (1 << (h & 7)))) return false;
+      }
+    }
+    return text.includes(s);
+  };
+};
 // Words of a text that can say something, folded. Latin words follow
 // wordsIn (three letters with a vowel, or four digits). A word in another
 // script counts from two letters on, since a name in Chinese is often two.
@@ -7241,7 +7490,7 @@ const tokenKeys = new Map();
 const tokenKey = (w) => {
   let k = tokenKeys.get(w);
   if (k === undefined) {
-    const t = w.replace(/^['’-]+|['’-]+$/g, '');
+    const t = w.replace(/^['’-]+|(?<!['’-])['’-]+$/g, '');
     k = t && (LATIN_ONLY.test(t) ? wordsIn(t).length : [...t.replace(/[\p{N}\p{M}'’-]/gu, '')].length >= 2) ? t : null;
     if (tokenKeys.size >= 100000) tokenKeys.clear();
     tokenKeys.set(w, k);
@@ -7312,8 +7561,14 @@ const partsOf = (k) => {
 // A zero-width space ends the word as a space does (see keysOf), so the
 // joined word takes only the letters after the last one on the first
 // line and before the first one on the next.
-const LINE_HYPHEN = /([^\s\u200b]*\p{L}\p{M}*)[-\u00ad\u2010]\s*$/u;
+const LINE_HYPHEN = /(?<![^\s\u200b])([^\s\u200b]*\p{L}\p{M}*)[-\u00ad\u2010]\s*$/u;
 const LINE_START = /^\s*(\p{L}[^\s\u200b]*)/u;
+// The word that ends right before index `end` of s, or ''.
+const wordBefore = (s, end = s.length) => {
+  let i = end;
+  while (i > 0 && !/\s/.test(s[i - 1])) i--;
+  return s.slice(i, end);
+};
 // What lineJoins needs of a run, kept when its glyphs are dropped (see
 // slimPage): the unit vectors along its line and up across it, the way
 // its letters go along the line (-1 under a negative font size, 0 when
@@ -7493,10 +7748,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
       const flush =
         prev && r.box && prev.box && !/\s$/.test(prev.str) && !/^\s/.test(str) && Math.abs(r.box[1] - prev.box[1]) < 0.2 * h && r.box[0] - prev.box[2] < 0.15 * h && r.box[0] - prev.box[2] > -h;
       if (flush && parts.length) {
-        const last = /\S*$/.exec(parts[parts.length - 1])[0];
+        const last = wordBefore(parts[parts.length - 1]);
         joins.push(last + /^\S*/.exec(str)[0]);
       }
-      for (const i of r.gapAt || []) joins.push(/\S*$/.exec(str.slice(0, i))[0] + /^\S*/.exec(str.slice(i + 1))[0]);
+      for (const i of r.gapAt || []) joins.push(wordBefore(str, i) + /^\S*/.exec(str.slice(i + 1))[0]);
       parts.push(flush ? str : ` ${str}`);
       plain.push(r.str);
       read.push(r);
@@ -7522,13 +7777,21 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     for (const [k, n] of page) visible.set(k, (visible.get(k) || 0) + n);
     shownParts.push(squash(logicalOrder(all)));
   }
-  const shownText = shownParts.join('\n');
+  const inShownText = holds(shownParts.join('\n'));
   // loose: any word may be found inside the squashed page text. Used for
   // link addresses, whose paths abbreviate words ("tut", "eng").
-  const isShown = (k, loose = false) => {
-    if (visible.has(k) || ((loose || squashMatch(k)) && shownText.includes(squash(k)))) return true;
+  const onPages = (k, loose) => {
+    if (visible.has(k) || ((loose || squashMatch(k)) && inShownText(squash(k)))) return true;
     const parts = partsOf(k);
     return parts.length > 0 && parts.every((x) => visible.has(x));
+  };
+  // Each word is looked up once: all the parts of a word joined across
+  // zero-width spaces ask for that whole word.
+  const lookups = [new Map(), new Map()];
+  const isShown = (k, loose = false) => {
+    const known = lookups[loose ? 1 : 0];
+    if (!known.has(k)) known.set(k, onPages(k, loose));
+    return known.get(k);
   };
   // Words found hidden under a box or redaction mark, or drawn so they do
   // not show (white, tiny, clipped or cropped text; leaks only), counted as
@@ -7614,7 +7877,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     // its string literals only.
     const words = source === 'uri' ? linkWords(text) : source === 'script' || source === 'action' ? scriptStrings(value) : text;
     const links = { halves: new Map(), parts: new Map() };
-    const keys = keysOf(words, links).filter((k) => !under?.includes(k));
+    const keys = keysOf(words, links).filter((k) => !under?.has(k));
     if (!keys.length) return true;
     // Part of a word joined across a zero-width space counts as shown when
     // the joined word is ("wit<ZWSP>ness" for "witness"), and the joined
@@ -7656,7 +7919,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
     if (!leak.length && (leakOnly || source === 'dest' || source === 'meta' || source === 'redact')) return true;
     const loose = source === 'uri';
     const shownKey = (k) => shownOrJoined(k, loose);
-    if (!leak.length && (keys.every(shownKey) || (squashText(keys) && shownText.includes(squash(text))))) return true;
+    if (!leak.length && (keys.every(shownKey) || (squashText(keys) && inShownText(squash(text))))) return true;
     items.push({ source, page: lazy ? null : page, find: lazy ? page : null, text, label, rect, leak, covers, miss: keys.filter((k) => !shownKey(k)) });
     return true;
   };
@@ -7769,7 +8032,7 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
         // note: words in it that no page shows are taken for the covered
         // ones, as tag text on a black box is.
         const f = byChecks.unapplied.find((x) => x.page === p.n && x.severity === 'leak' && /^Redaction marked/.test(x.title) && String(x.rect) === String(rect));
-        const under = f && typeof f.recovered === 'string' ? keysOf(f.recovered) : null;
+        const under = f && typeof f.recovered === 'string' ? new Set(keysOf(f.recovered)) : null;
         add('redact', p.n, a.contentsObj?.str, rect, null, true, under);
         add('redact', p.n, a.richText?.str, rect, null, true, under);
         const num = /^(\d+)R/.exec(a.id || '');
@@ -7957,8 +8220,10 @@ async function checkOutside(doc, pages, input, byChecks, out, raw, props = []) {
   const cut = (s) => (s.length > OUTSIDE_LEN ? `${s.slice(0, OUTSIDE_LEN - 1)}…` : s);
   // A long text cut to the part around the first hidden word it repeats,
   // so the excerpt shows the word (a script often names it far in).
-  const around = (s, words) => {
+  const around = (s, all) => {
     if (s.length <= OUTSIDE_LEN) return s;
+    // The words come in the order of the text: the first is among these.
+    const words = all.slice(0, 1000);
     // The words are folded (see fold): one that lower case alone does not
     // find, such as "strauss" in "Strauß", is looked for in the folded text
     // and its place mapped back to s.
@@ -8182,9 +8447,9 @@ const isForm = (objs, d) =>
 // written with `#` escapes, the key /Filter too. null if a filter can't be
 // read.
 function filterNames(objs, num, dict) {
-  const direct = /\/Filter\s*(\/[^\s/[\]<>()]+|\[[^\]]*\])/.exec(dict);
+  const direct = closedValue(dict, FILTER_VALUE);
   let names;
-  if (direct && !/\d\s+\d+\s+R(?![\w#])/.test(direct[1])) names = [...direct[1].matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => unescName(m[1]));
+  if (direct && !/\d\s+\d+\s+R(?![\w#])/.test(direct)) names = [...direct.matchAll(/\/([^\s/[\]<>()]+)/g)].map((m) => unescName(m[1]));
   else if (!/\/Filter(?![\w#.+-])/.test(dict) && !dict.includes('#')) return [];
   else {
     const d = objDict(objs, num);
@@ -8386,20 +8651,27 @@ function pixelsToLum(img) {
 // only those 4 bytes come out wrong; with `strict` it gives null instead,
 // for the check that names damaged pages.
 function ascii85(d, strict = false) {
-  const out = [];
+  let most = 0; // bytes it can give: 4 for a z, and for 5 other characters
+  for (let i = 0; i < d.length && d[i] !== 0x7e; i++) most += d[i] === 0x7a ? 4 : 0.8;
+  if (most > MAX_UNPACKED) throw unpacksTooFar();
+  const out = new Uint8Array(Math.ceil(most) + 4);
+  let len = 0;
+  const put = (v, k = 4) => {
+    for (let j = 0; j < k; j++) out[len++] = (v >>> (24 - 8 * j)) & 255;
+  };
   let group = 0, n = 0;
   for (let i = 0; i < d.length; i++) {
     const c = d[i];
     if (c === 0x7e) break; // ~> ends it
     if (c <= 0x20) continue;
     if (c === 0x7a && n === 0) {
-      out.push(0, 0, 0, 0);
+      put(0);
       continue;
     }
     if (c > 0x75 && strict) return null;
     group = group * 85 + (c - 0x21);
     if (++n === 5) {
-      out.push((group >>> 24) & 255, (group >>> 16) & 255, (group >>> 8) & 255, group & 255);
+      put(group);
       group = 0;
       n = 0;
     }
@@ -8407,10 +8679,9 @@ function ascii85(d, strict = false) {
   if (n === 1 && strict) return null;
   if (n > 1) {
     for (let k = n; k < 5; k++) group = group * 85 + 84;
-    const tail = [(group >>> 24) & 255, (group >>> 16) & 255, (group >>> 8) & 255, group & 255];
-    out.push(...tail.slice(0, n - 1));
+    put(group, n - 1);
   }
-  return Uint8Array.from(out);
+  return out.slice(0, len);
 }
 
 // Bytes that are not hex digits (NUL padding, a stray letter) are skipped,
@@ -8729,14 +9000,6 @@ const DAMAGE_FIX = 'Get an undamaged copy of the file, or open it in a PDF edito
 // needed, and bytes after the end of the data are ignored. The data, false
 // if it doesn't read, true if it can't be told.
 async function inflates(data) {
-  const raw = async (d) => {
-    try {
-      const out = new Response(new Blob([d]).stream().pipeThrough(new DecompressionStream('deflate-raw')));
-      return new Uint8Array(await out.arrayBuffer());
-    } catch {
-      return null;
-    }
-  };
   const whole = await inflate(data);
   if (whole) return whole;
   if (typeof DecompressionStream !== 'function') return true; // can't tell
@@ -8750,7 +9013,7 @@ async function inflates(data) {
   // the end, so try each end it could have.
   if (ws > 60) return true; // can't tell
   for (let k = 0; k <= ws + 4 && data.length - k > 2; k++) {
-    const out = await raw(data.subarray(2, data.length - k));
+    const out = await inflate(data.subarray(2, data.length - k), 'deflate-raw');
     if (out) return out;
   }
   return false;
@@ -9007,6 +9270,9 @@ async function checkDeepForms(pages, raw, out) {
 // seconds and over a gigabyte when they are filled shapes.
 
 const MAX_PAGE_OPS = 2000000;
+// Reading this many bytes of content counts as one instruction at least: a
+// page can name one long comment or string thousands of times over.
+const BYTES_PER_OP = 128;
 
 // 0 white space, 1 delimiter, 2 regular character (as in PDF_WS, PDF_DELIM).
 const BYTE_CLASS = new Uint8Array(256).fill(2);
@@ -9024,7 +9290,7 @@ function opCounter(onOp) {
   let tok = '', isOp = false;
   let name = '', lastName = null;
   let ei = 0; // in image data: 1 after white space, 2 after "E", 3 after "EI"
-  const c = { ops: 0, dos: new Map() };
+  const c = { ops: 0, bytes: 0, dos: new Map() };
   const endToken = () => {
     if (state === 5) {
       lastName = unescName(name);
@@ -9040,6 +9306,7 @@ function opCounter(onOp) {
     lastName = null;
   };
   c.feed = (d) => {
+    c.bytes += d.length;
     for (let i = 0; i < d.length; i++) {
       const b = d[i];
       switch (state) {
@@ -9166,9 +9433,10 @@ async function streamOps(raw, num, budget, onOp) {
 }
 
 // A function giving the operators a page (by object number) has pdf.js
-// read, more than MAX_PAGE_OPS meaning too many: its content streams, each
-// form drawn by them (as often as it is drawn, down to FORM_NEST levels),
-// and the normal appearance of each annotation on it.
+// read (or its bytes by BYTES_PER_OP, where that is more), more than
+// MAX_PAGE_OPS meaning too many: its content streams, each form drawn by
+// them (as often as it is drawn, down to FORM_NEST levels), and the normal
+// appearance of each annotation on it.
 function pageOpsCounter(raw) {
   const memo = new Map(); // form object number -> operators it draws
   const onPath = new Set();
@@ -9180,7 +9448,7 @@ function pageOpsCounter(raw) {
     for (const num of nums) {
       const c = await streamOps(raw, num, cap - total);
       if (!c) continue;
-      total += c.ops;
+      total += Math.max(c.ops, Math.floor(c.bytes / BYTES_PER_OP));
       if (total > cap) return total;
       for (const [k, v] of c.dos) dos.set(k, (dos.get(k) || 0) + v);
     }
@@ -9207,13 +9475,21 @@ function pageOpsCounter(raw) {
     memo.set(num, t);
     return t;
   };
+  // The content streams of a page, in order. A list of more than RES_MAX, in
+  // the page or an object of its own, is read from the text.
+  const contentsOf = (objs, page, pageNum) => {
+    const v = page instanceof Map ? page.get('Contents') : null;
+    const list = deref(objs, v, 0, RES_MAX);
+    if (Array.isArray(list)) return list.map((x) => x?.ref).filter((x) => x != null);
+    if (list instanceof Map) return v.ref != null ? [v.ref] : [];
+    const text = v?.ref != null ? objs.get(v.ref)?.body : page === null && closedValue(objs.get(pageNum)?.body ?? '', /\/Contents\s*(\[)/g);
+    return text ? [...text.matchAll(/(\d+)\s+\d+\s+R/g)].map((m) => +m[1]) : [];
+  };
   return async (pageNum) => {
     const objs = await raw.objs();
     const { page, resources } = pageAndResources(objs, pageNum);
-    if (!(page instanceof Map)) return 0;
-    const contents = page.get('Contents');
-    const list = Array.isArray(contents) ? contents : Array.isArray(deref(objs, contents)) ? deref(objs, contents) : [contents];
-    const nums = list.map((v) => v?.ref).filter((v) => v != null);
+    const nums = contentsOf(objs, page, pageNum);
+    if (!(page instanceof Map)) return drawn(objs, nums, resources, 0);
     let total = await drawn(objs, nums, resources, 0);
     const annots = entry(objs, page, 'Annots');
     for (const a of Array.isArray(annots) ? annots : []) {
@@ -9655,60 +9931,182 @@ const genAt = (src, at) => +(/^\d+\s+(\d+)\s+obj\b/.exec(src.slice(at, at + 32))
 const MAX_PAGES = 10000;
 const MAX_PAGE_GLYPHS = 300000;
 const MAX_UNPACKED = 256 * 1024 * 1024;
-const MAX_DEFLATE_RATIO = 1032; // the most Flate data can grow
+// Data that grows more than PADDED_RATIO times is mostly padding. One stream
+// may hold MAX_PADDED of it, and so may all object streams together, which
+// stay in memory; the other streams are read one after the other and may hold
+// MAX_PADDED_ALL together. A file that is larger may hold PADDED_RATIO times
+// its own size: nearly blank scans, the character maps of many hundred fonts
+// and the index of a million objects all grow that far.
+const PADDED_RATIO = 100;
+const MAX_PADDED = 64 * 1024 * 1024;
+const MAX_PADDED_ALL = 256 * 1024 * 1024;
+const paddedLimit = (src, least) => Math.max(least, PADDED_RATIO * src.length);
+const XREF_WEIGHT = 8; // memory a byte of a cross-reference stream takes, next to one of content
+// The most each filter can grow its data; ASCIIHex shrinks it.
+const GROWTH = { FlateDecode: 1032, LZWDecode: 2560, RunLengthDecode: 64, ASCII85Decode: 4, ASCIIHexDecode: 1 };
 
 const tooLarge = (message) => Object.assign(new Error(message), { plain: true });
+const TOO_MUCH = 'too much for blackbar to check. A PDF reader may freeze on it too.';
+const unpacksTooFar = (num = null) =>
+  tooLarge(`This PDF holds compressed data that unpacks to more than ${MAX_UNPACKED >> 20} MB${num != null ? ` (object ${num})` : ''}, ${TOO_MUCH}`);
+const padsTooFar = () =>
+  tooLarge(`This PDF holds compressed data that unpacks to more than ${PADDED_RATIO} times the size of the file, ${TOO_MUCH}`);
 
-// Whether Flate data unpacked through `flates` Flate steps in a row comes
-// to more than `cap` bytes. Counted as it streams, and stopped there.
-async function unpacksOver(data, flates, cap) {
-  if (typeof DecompressionStream !== 'function') return false;
-  let stream = new Blob([data]).stream();
-  for (let i = 0; i < flates; i++) stream = stream.pipeThrough(new DecompressionStream('deflate'));
-  const reader = stream.getReader();
-  let n = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return false;
-      n += value.length;
-      if (n > cap) return true;
+// How many bytes `data` comes to behind the filters `names`, counted as it
+// is unpacked. Data that breaks off counts as far as it goes. Throws past
+// MAX_UNPACKED, at any step.
+async function unpackedSize(data, names, early) {
+  for (const [i, f] of names.entries()) {
+    if (f === 'ASCII85Decode' || f === 'ASCIIHexDecode') {
+      data = f === 'ASCII85Decode' ? ascii85(data) : asciiHex(data);
+      continue;
     }
-  } catch {
-    return n > cap;
-  } finally {
-    reader.cancel().catch(() => {});
+    const last = i === names.length - 1;
+    const out = byteSink(!last);
+    if (f === 'LZWDecode') lzwDecode(data, early, out);
+    else if (f === 'RunLengthDecode') runLengthDecode(data, out);
+    else if (typeof DecompressionStream === 'function') await unpackFlate(data, out);
+    if (last) return out.size();
+    data = out.done();
   }
+  return data.length;
+}
+
+// A function telling whether a stream object marked as an image is unpacked
+// whole by pdf.js all the same: its own keys make it an object stream, a
+// cross-reference stream, a pattern, a shading or a function, or a font names
+// it as its character map, encoding, font file or glyph, or a script as its
+// text. No picture is named so. Where that can't be told, as when an object
+// stream can't be read, the stream is taken for the image it says it is, and
+// so is one named as an appearance or the group of a soft mask, where a
+// careless writer may put a picture.
+const REF = String.raw`\s+(\d+)\s+(\d+)\s+R(?![\w#])`;
+const WHOLE_KEYS = new RegExp(`/(?:ToUnicode|Encoding|CIDToGIDMap|FontFile[23]?|JS)${REF}`, 'g');
+const GLYPH_KEYS = new RegExp(`/CharProcs(?:\\s*<<([^<>]*)>>|${REF})`, 'g');
+// Functions of type 2 and 3 are no streams: the colour space of an ordinary
+// image may hold one.
+const NO_IMAGE = /\/(?:PatternType|ShadingType)(?![\w#.+-])|\/FunctionType\s+[04](?!\d)|\/W\s*\[/;
+const isObjectList = (t) => /\/First\s+\d/.test(t) && /\/N\s+\d/.test(t);
+async function imagesInUse(raw, objs) {
+  const src = raw.src();
+  const texts = (body) => withoutComments(unescName(body));
+  const now = new Set(); // "number generation" of the streams named so
+  const before = new Set(); // the same, in replaced copies of an object
+  const glyphMaps = [];
+  const addAll = (t, to) => {
+    for (const m of t.matchAll(/(?<![\d.])(\d+)\s+(\d+)\s+R(?![\w#])/g)) to.add(`${+m[1]} ${+m[2]}`);
+  };
+  const scan = (body, to) => {
+    if (!/\/(?:ToUnicode|Encoding|CIDToGIDMap|FontFile|JS|CharProcs)|#/.test(body)) return;
+    for (const t of texts(body)) {
+      for (const m of t.matchAll(WHOLE_KEYS)) to.add(`${+m[1]} ${+m[2]}`);
+      for (const m of t.matchAll(GLYPH_KEYS)) {
+        if (m[1] != null) addAll(m[1], to);
+        else glyphMaps.push([+m[2], to]);
+      }
+    }
+  };
+  for (const o of objs.values()) {
+    scan(o.body, now);
+    for (const b of o.older || []) scan(b, before);
+  }
+  // pdf.js reads an object stream without asking for its /Type.
+  const ctx = { src, bytes: raw.bytes, untyped: true };
+  const inside = new Map(); // object number -> text, in such object streams
+  for (const [num, o] of objs) {
+    if (o.stream == null || /\/Type\s*\/ObjStm\b/.test(o.body) || !texts(o.body).some(isObjectList)) continue;
+    const list = await lenientObjectStream(ctx, num, { offset: o.stream }).catch((err) => {
+      if (err?.plain) throw err;
+      return null;
+    });
+    for (const x of list || []) {
+      scan(x.body, now);
+      inside.set(x.num, x.body);
+    }
+  }
+  const mapsRead = new Set();
+  for (const [num, to] of glyphMaps) {
+    const key = `${num} ${to === now}`;
+    if (mapsRead.has(key)) continue;
+    mapsRead.add(key);
+    const o = objs.get(num);
+    for (const b of [o?.body, inside.get(num)]) for (const t of b ? texts(b) : []) addAll(t, to);
+    for (const b of o?.older || []) for (const t of texts(b)) addAll(t, before);
+  }
+  return (num, at, dict) => {
+    if (texts(dict).some((t) => NO_IMAGE.test(t) || isObjectList(t))) return true;
+    const key = `${num} ${genAt(src, at)}`;
+    // An earlier save may have used the number for something else.
+    return now.has(key) || (before.has(key) && !objs.get(num)?.older);
+  };
 }
 
 // Throws for a stream pdf.js would unpack whole that comes to more than
-// MAX_UNPACKED. Images are left out, as pdf.js reads only as many bytes as
-// their size needs, and so are attached files, which nothing here opens.
-// Only Flate can grow that far; ASCII85 or ASCIIHex in front of it shrink.
+// MAX_UNPACKED, and for streams that each grow more than PADDED_RATIO times
+// and come to more than one stream or all may hold (see MAX_PADDED). Images
+// are left out, as pdf.js reads only as many bytes as their size needs, unless
+// something else uses them (see imagesInUse), and so are attached files (see
+// attachedFiles), unless a page or form is drawn from them. The smallest
+// streams are left out too: a file has thousands, and one can grow to half a
+// MB at most.
+// Streams lie one after the other in a real file. Where thousands with a
+// wrong /Length all run to one far `endstream`, each holds all that follow,
+// so the file is turned away past readAllowance.
 // In an encrypted file each stream is decrypted first, as pdf.js does. A
 // /Filter or /Subtype written as a reference or with `#` escapes is read
 // as pdf.js reads it.
 async function checkUnpackedSizes(raw) {
   const src = raw.src();
-  if (!/\/(?:FlateDecode|Fl)\b|#[0-9A-Fa-f]{2}/.test(src)) return;
+  if (!/\/(?:FlateDecode|Fl|LZWDecode|LZW|RunLengthDecode|RL)\b|#[0-9A-Fa-f]{2}/.test(src)) return;
+  const objs = await raw.objs();
   const decrypt = await raw.decrypter();
   if (encrypted(src) && !decrypt) return;
-  const objs = await raw.objs();
-  for (const [num, o] of objs) {
-    if (o.stream == null) continue;
-    const s = streamBytes(src, raw.bytes, o.stream, num);
-    if (!s || nameIs(objs, s.dict, 'Subtype', 'Image') || nameIs(objs, s.dict, 'Type', 'EmbeddedFile')) continue;
-    const names = filterNames(objs, num, s.dict) ?? [];
-    let k = 0;
-    while (k < names.length && /^ASCII(?:85|Hex)Decode$/.test(names[k])) k++;
-    const flates = names.slice(k);
-    if (!flates.length || !flates.every((f) => f === 'FlateDecode')) continue;
-    if (s.data.length * MAX_DEFLATE_RATIO ** flates.length <= MAX_UNPACKED) continue;
-    let data = decrypt ? await decrypt(num, genAt(src, o.stream), s.data, s.dict).catch(() => null) : s.data;
-    for (const f of names.slice(0, k)) data = data && (f === 'ASCII85Decode' ? ascii85(data) : asciiHex(data));
-    if (data && (await unpacksOver(data, flates.length, MAX_UNPACKED))) {
-      throw tooLarge(`This PDF holds compressed data that unpacks to more than ${MAX_UNPACKED >> 20} MB (object ${num}), too much for blackbar to check. A PDF reader may freeze on it too.`);
+  let contents = null; // object numbers of page content
+  const isContent = (num) => {
+    if (!contents) {
+      contents = new Set();
+      const read = new Set(); // lists that many pages share are read once
+      for (const o of objs.values()) {
+        const v = /\/Contents|#/.test(o.body) ? parseObject(o, RES_MAX)?.v : null;
+        const c = v instanceof Map ? v.get('Contents') : null;
+        if (read.has(c?.ref)) continue;
+        if (c?.ref != null) read.add(c.ref);
+        const list = deref(objs, c, 0, RES_MAX);
+        for (const x of Array.isArray(list) ? list : [c]) if (x?.ref != null) contents.add(x.ref);
+      }
     }
+    return contents.has(num);
+  };
+  let inUse = null; // tells whether an image is used as something else
+  const small = Math.max(512, src.length / 10000);
+  let padded = 0;
+  let allowed = readAllowance(src);
+  for (const { num, at } of objs.streams) {
+    const s = streamBytes(src, raw.bytes, at, num, true);
+    if (!s) continue;
+    const all = filterNames(objs, num, s.dict) ?? [];
+    const k = all.findIndex((n) => !(n in GROWTH));
+    const names = k < 0 ? all : all.slice(0, k);
+    const growth = names.reduce((g, n) => g * GROWTH[n], 1);
+    if (s.data.length * growth <= MAX_UNPACKED && (growth <= PADDED_RATIO || s.data.length < small)) continue;
+    const left = nameIs(objs, s.dict, 'Subtype', 'Image')
+      ? !(inUse ??= await imagesInUse(raw, objs))(num, at, s.dict)
+      : !isForm(objs, s.dict) && attachedFiles(objs)(num, s.dict);
+    if (left && !isContent(num)) continue;
+    allowed -= s.data.length;
+    if (allowed < 0) throw tooLarge(`This PDF holds many streams that run on into each other, ${TOO_MUCH}`);
+    const data = decrypt ? await decrypt(num, genAt(src, at), s.data, s.dict).catch(() => null) : s.data;
+    if (!data) continue;
+    let size;
+    try {
+      size = await unpackedSize(data, names, /\/EarlyChange\s+0(?![\d.])/.test(s.dict) ? 0 : 1);
+    } catch (err) {
+      throw err?.plain ? unpacksTooFar(num) : err;
+    }
+    if (size <= PADDED_RATIO * s.data.length) continue;
+    if (nameIs(objs, s.dict, 'Type', 'XRef')) size *= XREF_WEIGHT;
+    padded += size;
+    if (size > paddedLimit(src, MAX_PADDED) || padded > paddedLimit(src, MAX_PADDED_ALL)) throw padsTooFar();
   }
 }
 
@@ -9767,6 +10165,21 @@ async function checkPageCount(raw, numPages, out) {
     rect: null,
     title: 'Pages left out of the page count',
     detail: `This file's page list holds ${plural(held, 'page')}, but it says it has ${numPages}. pdf.js, which blackbar and many browsers use to read PDFs, opens only ${numPages ? `the first ${plural(numPages, 'page')}` : 'none of them'}, so the rest were not checked, in this or any other check. Other PDF readers may show them.`,
+    fix: DAMAGE_FIX,
+  });
+}
+
+// A file made of strings or dictionaries that open again and again inside
+// each other is read only up to readAllowance.
+async function checkTangled(raw, out) {
+  if (!(await raw.objs()).tangled) return;
+  out.push({
+    check: 'outside',
+    severity: 'warn',
+    page: null,
+    rect: null,
+    title: 'Parts of the file were too tangled to read in full',
+    detail: 'Thousands of strings or lists in this file never end or lie inside each other, which no ordinary program writes. blackbar stopped reading them after a set amount, so descriptions of pictures and other text, or old page content, may be left that it did not check.',
     fix: DAMAGE_FIX,
   });
 }
@@ -9940,7 +10353,7 @@ export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
           page: n,
           rect: null,
           title: busyTitle(n),
-          detail: `This page holds more than ${MAX_PAGE_OPS.toLocaleString('en-US')} drawing instructions (lines, curves, fills and the like), where a detailed map or technical drawing holds some hundreds of thousands. pdf.js, which blackbar and many browsers use to read PDFs, can freeze or crash the tab on a page like this, so blackbar skipped what it draws. Its text and boxes were not checked, in this or any other check; its comments and form fields were.`,
+          detail: `This page holds more than ${MAX_PAGE_OPS.toLocaleString('en-US')} drawing instructions (lines, curves, fills and the like), where a detailed map or technical drawing holds some hundreds of thousands, or it draws the same long content again and again. pdf.js, which blackbar and many browsers use to read PDFs, can freeze or crash the tab on a page like this, so blackbar skipped what it draws. Its text and boxes were not checked, in this or any other check; its comments and form fields were.`,
           fix: BUSY_FIX,
         });
       }
@@ -9979,6 +10392,7 @@ export async function audit(bytes, { pdfjs, onProgress, signal } = {}) {
     await checkDeepForms(pages, rawFile, by['under-box']).catch(() => null);
     await checkPageCount(rawFile, doc.numPages, by['under-box']).catch(() => null);
     checkCutOff(rawFile, by.revisions);
+    await checkTangled(rawFile, by.outside).catch(() => null);
     tick();
 
     const status = (id) => {

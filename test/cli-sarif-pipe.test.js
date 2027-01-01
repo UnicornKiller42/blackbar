@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, constants, existsSync, mkdtempSync, openSync, rmSync } from 'node:fs';
+import { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,4 +62,24 @@ test('--sarif /dev/stdout puts the log on stdout', { skip: !existsSync('/dev/std
   const [line, ...rest] = r.stdout.split('\n');
   assert.equal(JSON.parse(line).file, join('examples', 'good.pdf'));
   assert.equal(JSON.parse(rest.join('\n')).version, '2.1.0');
+});
+
+test('--sarif /dev/stdout keeps what is already in the output file', { skip: !existsSync('/dev/stdout') }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'blackbar-sarif-file-'));
+  try {
+    const out = join(dir, 'out.txt');
+    const r = await run('sh', ['-c', '"$0" "$1" --format json --sarif /dev/stdout examples/good.pdf > "$2"', process.execPath, cli, out], root);
+    assert.equal(r.code, 0, r.stderr);
+    const [line, ...rest] = readFileSync(out, 'utf8').split('\n');
+    assert.equal(JSON.parse(line).file, 'examples/good.pdf');
+    assert.equal(JSON.parse(rest.join('\n')).version, '2.1.0');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--sarif /dev/stderr puts the log on stderr', { skip: !existsSync('/dev/stderr') }, async () => {
+  const r = await run(process.execPath, [cli, '--quiet', '--sarif', '/dev/stderr', join(root, 'examples', 'good.pdf')], root);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(JSON.parse(r.stderr.slice(r.stderr.indexOf('{'))).version, '2.1.0');
 });

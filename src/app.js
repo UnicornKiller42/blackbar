@@ -119,7 +119,7 @@ function warnScanText(warns) {
 }
 // Findings that say part of the file was never read, so a clean result
 // covers only the rest of it.
-const isUnread = (f) => /^File is cut off or damaged at the end$|^Page \d+ is damaged and could only be read in part$|^Page \d+ nests content too deep to read in full$|^Page \d+ has too many drawing instructions to read$|^Pages left out of the page count$/.test(f.title || '');
+const isUnread = (f) => /^File is cut off or damaged at the end$|^Page \d+ is damaged and could only be read in part$|^Page \d+ nests content too deep to read in full$|^Page \d+ has too many drawing instructions to read$|^Pages left out of the page count$|^Parts of the file were too tangled to read in full$/.test(f.title || '');
 
 // The one-line verdict. The strongest positive is "No leaks found by these checks".
 export function verdictFor(report) {

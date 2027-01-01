@@ -1,7 +1,7 @@
 // A stamp, text box or other annotation can draw words in its appearance
 // that never show: white on a white page, set at 1 pt, or in render mode 3.
 // Nothing on the page tells they are there, but they are in the file. White
-// letters on a dark fill, image or field, small print in a scaled-down seal
+// letters on a dark fill, image, field or gradient of thin lines, small print in a scaled-down seal
 // and a white halo behind shown letters are ordinary, and raise nothing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,6 +35,13 @@ const image = (level) => (pdf) => `/XObject << /Im ${pdf.add(stream('/Type /XObj
 // A fill faded by a soft mask, as design tools draw soft edges; here it shows in full.
 const softMask = (pdf) => `/ExtGState << /G << /SMask << /S /Luminosity /G ${pdf.add(stream('/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Group << /S /Transparency /CS /DeviceGray >> /Resources << >>', '1 g 0 0 612 792 re f'))} 0 R >> >> >>`;
 const seal = (size) => (pdf) => `/XObject << /Seal ${pdf.add(stream(`/Type /XObject /Subtype /Form /BBox [0 0 1000 1000] /Resources << /Font << /F1 ${pdf.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')} 0 R >> >>`, text(60, 500, size, 'STATE OF OREGON REGISTERED ENGINEER')))} 0 R >>`;
+// A gradient as design tools flatten it: thin lines side by side, each in a colour of its own.
+const LINES = (dy = 1, w = 1.05) => {
+  let s = '';
+  for (let y = 596, k = 0; y < 612; y += dy, k++) s += `q 0.${20 + k} 0.3 0.${60 + k} RG ${w} w 70 ${y + dy / 2} m 260 ${y + dy / 2} l S Q\n`;
+  return s;
+};
+const UPRIGHT = Array.from({ length: 95 }, (_, k) => `q 0 0.4 0.${10 + (k >> 1)} RG 2 w ${71 + 2 * k} 596 m ${71 + 2 * k} 612 l S Q\n`).join('');
 const PLACE = 'q 190 0 0 16 70 596 cm /Im Do Q\n';
 
 const WHITE = text(72, 600, 12, NAME, '1 g ');
@@ -88,6 +95,10 @@ const clean = {
   'a text box with white letters on a dark button listed after it': [[{ subtype: 'FreeText', ap: WHITE }, { subtype: 'Widget', extra: '/FT /Btn /Ff 65536 /T (b1)', ap: box(70, 596, 190, 16) }]],
   'a stamp with white letters on its own soft-masked fill': [{ ap: `q /G gs 0 0 0.6 rg 70 596 190 16 re f Q\n${WHITE}` }, { res: softMask }],
   'a text box with white letters on a soft-masked shape of the page': [{ subtype: 'FreeText', ap: WHITE }, { content: `${SHOWN}q /G gs 0 0 0.6 rg 74 596 m 256 596 l 260 604 l 256 612 l 74 612 l 70 604 l f Q\n`, res: softMask }],
+  'a stamp with white letters on a gradient of thin lines': [{ ap: LINES() + WHITE }],
+  'a stamp with white letters on a gradient of thin upright lines': [{ ap: UPRIGHT + WHITE }],
+  'a stamp with white letters on a gradient of thin slanted lines': [{ ap: Array.from({ length: 220 }, (_, k) => `q 0.5 0 0.${10 + (k >> 2)} RG 1 w ${50 + k} 596 m ${66 + k} 612 l S Q\n`).join('') + WHITE }],
+  'a text box with white letters on a gradient of thin lines on the page': [{ subtype: 'FreeText', ap: WHITE }, { content: SHOWN + LINES(0.5, 0.5) }],
   'white letters with a dark outline': [{ ap: text(72, 600, 12, NAME, '2 Tr 1 g 0 G ') }],
   'a white halo behind the same words': [{ ap: text(72, 600, 12, NAME, '1 g ') + text(72.5, 600, 12, NAME, '0 g ') }],
   'a seal scaled down to a tenth': [{ bbox: '0 0 1000 1000', rect: '70 560 170 660', ap: text(60, 500, 14, 'STATE OF OREGON REGISTERED ENGINEER') }],
@@ -106,6 +117,20 @@ for (const [name, args] of Object.entries(clean)) {
     assert.deepEqual(r.findings.filter((f) => f.check === 'hidden').map((f) => f.title), []);
   });
 }
+
+test('white letters of the page itself on a gradient of thin lines raise nothing, on a rule they do', async () => {
+  const hidden = (r) => r.findings.filter((f) => f.check === 'hidden').map((f) => f.title);
+  assert.deepEqual(hidden(await run([], { content: SHOWN + LINES() + WHITE })), []);
+  assert.deepEqual(hidden(await run([], { content: SHOWN + LINES(4, 0.5) + WHITE })), ['White text on page 1']);
+});
+
+test('white letters on ruled paper, near-white lines, or lines drawn after them stay a leak', async () => {
+  const leak = [`leak: White text on page 1: ${NAME}`];
+  const light = LINES().replace(/[\d.]+ 0.3 [\d.]+ RG/g, '0.98 G');
+  for (const [ap, content] of [[LINES(4, 0.5) + WHITE, SHOWN], [light + WHITE, SHOWN], [WHITE + LINES(), SHOWN], [WHITE, SHOWN + LINES(4, 0.5)]]) assert.deepEqual(said(await run({ ap }, { content })), leak);
+  // One line through the middle of the letters, and one under them.
+  assert.deepEqual(said(await run({ ap: `0 G 1 w 70 604.3 m 260 604.3 l S 70 598 m 260 598 l S\n${WHITE}` })), leak);
+});
 
 test('text set tiny inside a scaled-down form, or flattened by its matrix, is a leak', async () => {
   const sealed = { rect: '70 560 170 660', bbox: '0 0 100 100', ap: 'q 0.1 0 0 0.1 0 0 cm /Seal Do Q\n' };

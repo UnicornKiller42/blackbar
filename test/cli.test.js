@@ -242,7 +242,7 @@ test('--help says a "Check incomplete" result exits 0 unless --fail-on warn', as
 test('--help names every warning that makes a check incomplete', async () => {
   // isUnread in src/app.js: these titles turn a clean result into "Check incomplete".
   const text = (await run(['--help'])).stdout.replace(/\s+/g, ' ');
-  for (const title of ['File is cut off or damaged at the end', 'Page N is damaged and could only be read in part', 'Page N nests content too deep to read in full', 'Page N has too many drawing instructions to read', 'Pages left out of the page count']) {
+  for (const title of ['File is cut off or damaged at the end', 'Page N is damaged and could only be read in part', 'Page N nests content too deep to read in full', 'Page N has too many drawing instructions to read', 'Pages left out of the page count', 'Parts of the file were too tangled to read in full']) {
     assert.ok(text.includes(`"${title}"`), `--help leaves out ${title}`);
   }
 });

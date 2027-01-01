@@ -7,7 +7,7 @@
 // name or tooltip is, so an ordinary file raises nothing.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
@@ -374,6 +374,7 @@ test('hundreds of images with very long metadata end quickly, and the first are 
     imageMeta(xmp(title(NAME)))(add, pg, stream);
     const long = deflateSync(Buffer.from(xmp(title('x '.repeat(500000))))).toString('latin1');
     for (let i = 0; i < 400; i++) stream(`/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Metadata ${stream(`${META} /Filter /FlateDecode`, long)} 0 R`, 'x');
+    stream('', randomBytes(5e6).toString('latin1')); // keeps the file under the limit on what it may unpack to
     return {};
   };
   const t = performance.now();

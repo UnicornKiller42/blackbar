@@ -372,6 +372,10 @@ const MIN_BAND = 2.5;
 export const MAX_PAGE_BANDS = 50000;
 export const MAX_ANNOT_BANDS = 5000;
 export const MAX_DOC_BANDS = 400000;
+// Bands of thin lines kept (see lines in walkOperatorList), for the page's
+// own content and its annotations each, and for the whole file.
+const MAX_LINES = 20000;
+const MAX_DOC_LINES = 200000;
 
 // True when DrawOPS path data has a curve in it (or data it can't walk).
 function hasCurve(data) {
@@ -754,7 +758,7 @@ function fontInfo(page, id, cache, opName) {
 }
 
 /**
- * @returns {{ glyphs, runs, rects, images, shapes, strokes, strokesCut, annotsCut, marked }}
+ * @returns {{ glyphs, runs, rects, images, shapes, strokes, lines, strokesCut, annotsCut, marked }}
  *   strokesCut / annotsCut: the page's own strokes / its annotation
  *   appearances had more bands than their budget (or the file's), so the rest
  *   were not banded.
@@ -811,6 +815,9 @@ function fontInfo(page, id, cache, opName) {
  *           edge to edge, with one band { box, thick, horizontal, parts,
  *           cells } whose parts are its lines' boxes; idx is its first
  *           line's. See stackThin.)
+ *   line: { box, quad, clip, idx, lum, opaque, alpha, ocHidden, annot }
+ *          (one straight segment of a solid, undashed line thinner than
+ *           MIN_BAND, in any colour; quad and clip as for a slanted band)
  */
 // Scripts whose glyphs a TJ shift only moves apart between words. Indic,
 // Arabic and other shaped scripts are positioned with shifts inside words.
@@ -835,6 +842,9 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
   const shapes = [];
   const strokes = [];
   const thin = []; // thin dark stroke bands, for stackThin
+  const lines = []; // thin stroke bands of any colour, for white text on them
+  const linesLeft = { page: MAX_LINES, annot: MAX_LINES };
+  docBands.lines ??= MAX_DOC_LINES;
   // Bands of thick strokes kept per page. Each is indexed on its own, so a
   // long scribble costs only the glyphs near it; past this the rest of the
   // page's strokes are not banded and strokesCut says so. docBands is shared
@@ -1525,6 +1535,16 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
               curved: !sd || hasCurve(sd),
             });
           }
+          const from = annot ? 'annot' : 'page';
+          const room = Math.min(linesLeft[from], docBands.lines);
+          if (!bands.length && g.strokeOk && !g.dashed && g.strokeAlpha > 0 && !g.smask && room > 0) {
+            const segs = strokeBands(sd, g.ctm, { width: g.lineWidth, cap: g.lineCap, join: g.lineJoin, closeLast: paintOp.startsWith('close'), maxBands: room, miterLimit: g.miterLimit });
+            linesLeft[from] -= segs.length;
+            docBands.lines -= segs.length;
+            for (const { box, quad } of segs) {
+              lines.push({ box, quad, clip: cl, idx: i, lum: luminance(g.strokeRgb), opaque: g.strokeAlpha >= 0.99, alpha: g.strokeAlpha, ocHidden: ocHidden(), annot });
+            }
+          }
           // A thin stroke of the page's own content in a dark, solid,
           // opaque colour: its level and upright bands are kept aside, so
           // many thin lines laid edge to edge (stackThin) count as one block.
@@ -1655,7 +1675,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     }
   }
   for (const s of stackThin(thin)) strokes.push(s);
-  return { glyphs, runs, shows, annotShows, fills, annotFills, rects, images, shapes, strokes, strokesCut, annotsCut, marked };
+  return { glyphs, runs, shows, annotShows, fills, annotFills, rects, images, shapes, strokes, lines, strokesCut, annotsCut, marked };
 }
 
 // The boxes of a block's lines by grid cell (STACK_CELL points square, keyed

@@ -16,6 +16,7 @@ test('a file read only in part shows as "Check incomplete" in the file list', ()
     'Page 1 nests content too deep to read in full',
     'Page 3 has too many drawing instructions to read',
     'Pages left out of the page count',
+    'Parts of the file were too tangled to read in full',
   ]) {
     const entry = done('cut.pdf', 0, [warn(title, null), widths]);
     assert.match(verdictFor(entry.report).line, /^Check incomplete/);
