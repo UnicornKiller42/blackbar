@@ -273,6 +273,9 @@ function plainError(err, fallback = 'This PDF could not be read. It may be damag
 
 const IMAGE_WAIT_MS = 3000;
 const MAX_SAMPLES = 4096;
+// A picture that looks white is read at more points: a thin pen line on white
+// paper (a scanned signature) can lie between the few above.
+const WHITE_SAMPLES = 1 << 18;
 
 // An image's decoded pixels, or null if pdf.js did not hand them over in time.
 async function imagePixels(page, im) {
@@ -302,7 +305,7 @@ async function imagePixels(page, im) {
   }
 }
 
-// { transparent, dark } for pdf.js image data (kind 1: 1-bit grey, 2: RGB,
+// { transparent, dark, white } for pdf.js image data (kind 1: 1-bit grey, 2: RGB,
 // 3: RGBA); null if unreadable. Colour is sampled, alpha is read in full.
 function pixelStats(img) {
   const { width: w, height: h, kind, data } = img || {};
@@ -320,20 +323,28 @@ function pixelStats(img) {
       }
     }
   }
-  let hi = 0;
-  const step = Math.max(1, Math.floor(n / MAX_SAMPLES));
-  for (let k = 0; k < n && hi < DARK; k += step) {
-    let lum;
+  const tone = (k) => {
     if (kind === 1) {
       const x = k % w, y = (k / w) | 0;
-      lum = (data[y * row + (x >> 3)] >> (7 - (x & 7))) & 1; // 0 is black
-    } else {
-      const o = k * (kind === 2 ? 3 : 4);
-      lum = luminance([data[o] / 255, data[o + 1] / 255, data[o + 2] / 255]);
+      return (data[y * row + (x >> 3)] >> (7 - (x & 7))) & 1; // 0 is black
     }
+    const o = k * (kind === 2 ? 3 : 4);
+    return luminance([data[o] / 255, data[o + 1] / 255, data[o + 2] / 255]);
+  };
+  let hi = 0, lo = 1;
+  const step = Math.max(1, Math.floor(n / MAX_SAMPLES));
+  for (let k = 0; k < n && (hi < DARK || lo > LIGHT); k += step) {
+    const lum = tone(k);
     hi = Math.max(hi, lum);
+    lo = Math.min(lo, lum);
   }
-  return { transparent, dark: hi < DARK };
+  // Every few pixels of every row, starting further along in each, so the
+  // points do not line up in a few columns when the width is a round number.
+  const gap = Math.max(1, Math.floor(n / WHITE_SAMPLES));
+  for (let y = 0; y < h && lo > LIGHT; y++) {
+    for (let x = (y * 7) % gap; x < w && lo > LIGHT; x += gap) lo = Math.min(lo, tone(y * w + x));
+  }
+  return { transparent, dark: hi < DARK, white: lo > LIGHT };
 }
 
 // Text painted in a light colour (or fully transparent): it can only be read
@@ -1032,6 +1043,7 @@ function slimPage(p) {
     r.m = null;
   });
   p.ends = ends;
+  p.pieced = null;
   p.glyphs = [];
 }
 
@@ -1124,6 +1136,14 @@ async function readPage(pdfjs, page, n, ocConfig, docBands, skip = false) {
           const rect = { box: im.box, idx: im.idx, rgb, lum, opaque, alpha, masked, blend, ocHidden: false, annot: null, clip, stencil: true };
           const at = model.rects.findIndex((r) => r.idx > im.idx);
           model.rects.splice(at < 0 ? model.rects.length : at, 0, rect);
+        }
+      }
+      // A picture an annotation draws over the page's text (see pastedOver).
+      if (im.cover && im.annot && !im.ocHidden && model.runs.some((r) => !r.annot && overlaps(r.box, im.box))) {
+        try {
+          im.pixels = pixelStats(await imagePixels(page, im));
+        } catch {
+          im.pixels = null;
         }
       }
       im.mask = null;
@@ -1224,7 +1244,7 @@ function imageBox(im, view) {
   // A scan (an image covering most of the page, mostly not dark) is the page itself.
   const page = coverage(view, im.box) >= 0.9 || !!im.scan;
   const opaque = !page && !!px && !px.transparent && im.alpha >= 0.99 && !im.smask;
-  return { image: true, box: im.box, idx: im.idx, page, unread: !px, opaque, dark: opaque && px.dark, clear: im.clear };
+  return { image: true, box: im.box, path: im.path, idx: im.idx, page, unread: !px, opaque, dark: opaque && px.dark, clear: im.clear };
 }
 
 // Blend modes under which a black box still paints black over the text.
@@ -1325,20 +1345,20 @@ function bandCovers(g, run, bands) {
 const inBand = (b, x, y) =>
   b.parts ? !!b.cells.get(stackCell(x, y))?.some((q) => contains(q, x, y)) : b.quad ? (!b.clip || contains(b.clip, x, y)) && insidePolys([b.quad], false, x, y) : contains(b.box, x, y);
 
-// The SAMPLES x SAMPLES grid over glyph g: in the glyph's own direction
+// The n x n grid over glyph g: in the glyph's own direction
 // (run.m) when known, else over its box.
-function glyphGrid(g, run) {
+function glyphGrid(g, run, n = SAMPLES) {
   const pts = [];
   const m = run.m;
   const own = m && g.tw > 0 && run.yHi > run.yLo;
-  for (let i = 0; i < SAMPLES; i++) {
-    for (let j = 0; j < SAMPLES; j++) {
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
       if (own) {
-        const u = g.tx + (g.tw * (i + 0.5)) / SAMPLES;
-        const v = run.yLo + ((run.yHi - run.yLo) * (j + 0.5)) / SAMPLES;
+        const u = g.tx + (g.tw * (i + 0.5)) / n;
+        const v = run.yLo + ((run.yHi - run.yLo) * (j + 0.5)) / n;
         pts.push([m[0] * u + m[2] * v + m[4], m[1] * u + m[3] * v + m[5]]);
       } else {
-        pts.push([g.box[0] + ((g.box[2] - g.box[0]) * (i + 0.5)) / SAMPLES, g.box[1] + ((g.box[3] - g.box[1]) * (j + 0.5)) / SAMPLES]);
+        pts.push([g.box[0] + ((g.box[2] - g.box[0]) * (i + 0.5)) / n, g.box[1] + ((g.box[3] - g.box[1]) * (j + 0.5)) / n]);
       }
     }
   }
@@ -1377,6 +1397,13 @@ function redrawn(p, g, r, nearRuns) {
   return false;
 }
 
+// The number of the last strip over glyph g, one of those joinStrips joined:
+// of the strips that hide it together, or of those that each hide it.
+function lastOver(g, pieces, near) {
+  pieces.last ??= new Map(pieces.map((x) => [x.g, Math.max(...x.over.map((r) => r.idx))]));
+  return pieces.last.get(g) ?? Math.max(g.idx, ...near(g.box).filter((r) => isStrip(r) && coverage(g.box, r.box) > 0.5).map((r) => r.idx));
+}
+
 // Whether something opaque in a tone that stands out from cover r was
 // painted after r and before glyph g, under at least half of the glyph's
 // grid: a map draws a road as a dark casing, then a light inner line, then
@@ -1397,7 +1424,7 @@ function paintedBetween(g, run, r, list) {
   return n >= 0.5 * pts.length;
 }
 
-// Whether paint o (a rect, shape or stroke of the page model) covers (x, y).
+// Whether paint o (a rect, shape, stroke or image of the page model) covers (x, y).
 function paints(o, x, y) {
   if (o.bands) return o.bands.some((b) => inBand(b, x, y));
   if (!contains(o.shapeBox || o.box, x, y)) return false;
@@ -1462,6 +1489,207 @@ function strokesDetail(p) {
       ? `Page ${p.n} draws more thick line segments than blackbar checks on one page ${limit}`
       : `The annotations on page ${p.n} draw more thick line segments (borders, pen lines) than blackbar checks ${limit}`;
   return `${what}, so text under the last of them was not checked for being hidden by a line.`;
+}
+
+// A black bar stored in pieces: thin filled boxes or image strips laid edge
+// to edge, none of which hides more than half of a letter. Solid black boxes
+// only, as for thin lines laid side by side (see stackThin). The bands of
+// black lines too thin to hide a letter each count with them ({ box, band,
+// idx }): a name scribbled out with a pen, or under two lines of a marker.
+const isStrip = (r) => r.opaque && !r.path && !r.stroke && !r.shape && !r.gradient && (r.image ? r.dark : r.lum < DARK && !r.blend);
+// Of strips over box b, topmost first, two for each set of points of the fine
+// grid (see stripsOver) that their boxes cover, and FOOTPRINTS at most. A bar
+// cut into pieces, however small, has a few hundred such sets over a letter.
+const FOOTPRINTS = 2000;
+function footprints(b, over) {
+  const n = 4 * SAMPLES + 1;
+  const at = (v, lo, hi) => Math.min(n, Math.max(0, Math.round((n * (v - lo)) / (hi - lo)))); // points before v
+  const seen = new Map();
+  const out = [];
+  for (const r of over) {
+    const [x0, y0, x1, y1] = r.box;
+    const key = [at(x0, b[0], b[2]), at(x1, b[0], b[2]), at(y0, b[1], b[3]), at(y1, b[1], b[3])].reduce((k, v) => k * (n + 1) + v, 0);
+    const had = seen.get(key) ?? 0;
+    if (had > 1) continue;
+    seen.set(key, had + 1);
+    if (out.push(r) === FOOTPRINTS) break;
+  }
+  return out;
+}
+// The strips drawn after glyph g that together hide it, by the share of its
+// grid that thin bands of a line must hold (see unionCovers), or null. strips
+// come topmost first; of thousands laid over each other only those on top at
+// some point of the grid are returned. In a crafted file thousands of strips
+// lie over each of thousands of letters: once pieces.work is past STRIPS_WORK
+// for the page, only the topmost with a footprint of their own are tried.
+const STRIPS_WORK = 2e8;
+function stripsOver(g, run, strips, pieces) {
+  let over = strips.filter((r) => r.idx > g.idx && overlaps(r.box, g.box));
+  if (over.length < 2) return null;
+  pieces.work = (pieces.work ?? 0) + over.length * (4 * SAMPLES + 1) ** 2;
+  if (pieces.work > STRIPS_WORK) over = footprints(g.box, over);
+  const used = new Set();
+  const hidden = (n) => {
+    let open = (1 - STROKE_SHARE) * n * n + 1e-6; // points that may show
+    for (const [x, y] of glyphGrid(g, run, n)) {
+      const r = over.find((r) => (r.band ? inBand(r.band, x, y) : contains(r.box, x, y)));
+      if (r) used.add(r);
+      else if (--open < 0) return false;
+    }
+    return true;
+  };
+  // The rows of the coarse grid can all fall on the lines of a hatching and
+  // miss the gaps between them: a finer one decides.
+  return hidden(SAMPLES) && hidden(4 * SAMPLES + 1) ? [...used] : null;
+}
+// Adds the glyphs of pieces ({ g, over }) to covered as if the strips that
+// hide them, joined where they touch, were one box. Glyphs a strip next to
+// them hides on its own move there too, so one bar is one finding.
+const STRIP_GAP = 0.1; // pt
+// Hands out the items whose box touches a box, each item once, so joining
+// thousands of strips that all touch does not compare each pair.
+function takeTouching(items) {
+  const bands = new Map();
+  const taken = new Set();
+  for (const it of items) {
+    const put = (k) => (bands.has(k) ? bands.get(k).push(it) : bands.set(k, [it]));
+    const r = bandsOf(it.box);
+    // One that spans many bands is kept under a key of its own.
+    if (!r || r[1] - r[0] > 8) put('wide');
+    else for (let k = r[0]; k <= r[1]; k++) put(k);
+  }
+  return ([x0, y0, x1, y1]) => {
+    const near = [x0 - STRIP_GAP, y0 - STRIP_GAP, x1 + STRIP_GAP, y1 + STRIP_GAP];
+    const out = [];
+    const look = (k) => {
+      const list = bands.get(k);
+      if (!list) return;
+      bands.set(k, list.filter((it) => {
+        if (taken.has(it)) return false;
+        if (!overlaps(it.box, near)) return true;
+        taken.add(it);
+        out.push(it);
+        return false;
+      }));
+    };
+    look('wide');
+    const r = bandsOf(near);
+    if (r && r[1] - r[0] <= bands.size) for (let k = r[0]; k <= r[1]; k++) look(k);
+    else for (const k of [...bands.keys()]) look(k);
+    return out;
+  };
+}
+// Pieces that are not one bar still hide a letter here and there: a thick pen
+// signature written over a typed name, or a table rule drawn twice with a
+// narrow letter on it. So pen lines must hide a stretch of letters at least
+// STRETCH_PEN of the font size long (about four letters), or a whole word of
+// two letters or more; boxes one of STRETCH_BOX, more than an "l" is wide.
+const STRETCH_PEN = 2, STRETCH_BOX = 0.4;
+const letterish = /[\p{L}\p{N}]/u;
+// Whether glyphs a and b, one after the other, belong to one word.
+function sameWord(p, a, b) {
+  if (!a || !b || !letterish.test(a.ch) || !letterish.test(b.ch)) return false;
+  const gap = Math.max(a.box[0] - b.box[2], b.box[0] - a.box[2], a.box[1] - b.box[3], b.box[1] - a.box[3]);
+  return gap < 0.15 * (p.runs[a.run]?.size || 0);
+}
+// Whether glyphs a and b stand in one line of text, not one below the other.
+function sameLine(p, a, b) {
+  if (a.run === b.run) return true;
+  const k = runsUp(p.runs[a.run]) ? 0 : 1;
+  const shared = Math.min(a.box[k + 2], b.box[k + 2]) - Math.max(a.box[k], b.box[k]);
+  return shared > 0.5 * Math.min(a.box[k + 2] - a.box[k], b.box[k + 2] - b.box[k]);
+}
+// The glyph numbers of list (sorted) that lie on a run with a stretch long
+// enough; a letter the pen missed inside such a line does not lose the rest.
+function longStretches(p, list, stroke) {
+  const kept = new Set(); // runs
+  for (let i = 0, j; i < list.length; i = j) {
+    let len = 0;
+    for (j = i; j < list.length && list[j] === list[i] + j - i && (j === i || sameLine(p, p.glyphs[list[j - 1]], p.glyphs[list[j]])); j++) {
+      const g = p.glyphs[list[j]], run = p.runs[g.run];
+      if (!g.space) len += (run.m && g.tw > 0 ? g.tw * Math.hypot(run.m[0], run.m[1]) : run.size) / (run.size || 1);
+    }
+    let word = false;
+    for (let a = i, b; stroke && a < j && !word; a = b) {
+      for (b = a + 1; b < j && sameWord(p, p.glyphs[list[b - 1]], p.glyphs[list[b]]); b++);
+      word = b - a > 1 && !sameWord(p, p.glyphs[list[a] - 1], p.glyphs[list[a]]) && !sameWord(p, p.glyphs[list[b - 1]], p.glyphs[list[b - 1] + 1]);
+    }
+    if (word || len >= (stroke ? STRETCH_PEN : STRETCH_BOX)) for (let k = i; k < j; k++) kept.add(p.glyphs[list[k]].run);
+  }
+  return list.filter((k) => kept.has(p.glyphs[k].run));
+}
+function joinStrips(p, pieces, covered, coveredGlyphs) {
+  if (!pieces.length) return;
+  const strips = [...new Set([...pieces.flatMap((x) => x.over), ...[...covered.keys()].filter(isStrip)])];
+  const touching = takeTouching(strips);
+  const groupOf = new Map(); // strip -> { box, idx, glyphs, joined }
+  for (const first of strips) {
+    if (groupOf.has(first)) continue;
+    const group = { box: first.box, idx: -1, glyphs: [], joined: false, stroke: false };
+    const todo = [first];
+    groupOf.set(first, group);
+    while (todo.length) {
+      const r = todo.pop();
+      group.box = union(group.box, r.box);
+      group.idx = Math.max(group.idx, r.idx);
+      if (r.band) group.stroke = true;
+      for (const o of touching(r.box)) {
+        if (!groupOf.has(o)) groupOf.set(o, group), todo.push(o);
+      }
+    }
+  }
+  for (const { g, over } of pieces) {
+    const group = groupOf.get(over[0]);
+    group.joined = true;
+    group.glyphs.push(g);
+  }
+  const order = new Map(p.glyphs.map((g, i) => [g, i]));
+  const alone = new Map(); // group -> glyphs one of its strips hides by itself
+  for (const [r, group] of groupOf) {
+    if (!group.joined || !covered.has(r)) continue;
+    if (!alone.has(group)) alone.set(group, []);
+    for (const g of covered.get(r)) alone.get(group).push(g);
+  }
+  for (const group of new Set(groupOf.values())) {
+    if (!group.joined) continue;
+    const own = alone.get(group) || [];
+    const all = [...group.glyphs, ...own].map((g) => order.get(g)).sort((a, b) => a - b);
+    const long = new Set(longStretches(p, all, group.stroke));
+    const kept = group.glyphs.filter((g) => long.has(order.get(g)));
+    for (const g of group.glyphs) if (!long.has(order.get(g))) coveredGlyphs.delete(order.get(g));
+    group.joined = kept.length > 0;
+    group.glyphs = kept.concat(own);
+  }
+  for (const [r, group] of groupOf) if (group.joined) covered.delete(r);
+  for (const { box, idx, glyphs, joined, stroke } of new Set(groupOf.values())) {
+    if (!joined) continue;
+    glyphs.sort((a, b) => order.get(a) - order.get(b));
+    for (const g of glyphs) (p.pieced ??= new Set()).add(g); // for checkWidths
+    covered.set({ box, idx, rgb: [0, 0, 0], lum: 0, opaque: true, alpha: 1, stroke }, glyphs);
+  }
+}
+
+// Rows of full block characters (U+2588) on page p, each as the box it paints:
+// a text box with a few of them laid over a name hides it like a black box.
+// Those of the page's own content, or of the annotation with id annot.
+const FULL_BLOCK = '\u2588';
+function blockBars(p, annot = null) {
+  const bars = [];
+  for (const run of p.runs) {
+    if ((run.annot || null) !== annot || run.ocHidden || !run.str.includes(FULL_BLOCK) || !(run.alpha >= 0.99) || run.blend || run.fillPattern || !(run.mode % 4 === 0 || run.mode % 4 === 2)) continue;
+    let box = null;
+    const flush = () => {
+      if (box) bars.push({ box, idx: run.idx, rgb: run.rgb, lum: run.lum, opaque: true, alpha: 1, blocks: true });
+      box = null;
+    };
+    for (const gi of run.glyphs) {
+      const g = p.glyphs[gi];
+      if (g.ch === FULL_BLOCK) box = union(box, g.box);
+      else flush();
+    }
+    flush();
+  }
+  return bars;
 }
 
 function checkUnderBox(p, out) {
@@ -1541,12 +1769,14 @@ function checkUnderBox(p, out) {
   // A scan with black bars in it is checked bar by bar (checkScan). An image
   // drawn at fill opacity 0 paints nothing, as a box drawn so does not.
   for (const im of p.images) if (im.cover && !im.annot && !im.ocHidden && !(im.alpha <= 0) && !im.scan?.bars.length) rects.push(imageBox(im, p.view));
+  rects.push(...blockBars(p));
   if (!rects.length) return new Set();
   const covered = new Map(); // rect -> glyphs
   const coveredGlyphs = new Set();
   const textOnTop = new Map(); // rect -> glyphs drawn on top in the same colour
   const near = bandIndex(rects);
   const hitBand = new Map(); // glyph -> the stroke bands that hide it
+  const pieces = []; // glyphs hidden by several boxes together, see stripsOver
   // Each stroke's bands are indexed on their own, and looked up once per
   // run: a long scribble whose box spans the page costs a run only the
   // bands near it.
@@ -1594,8 +1824,15 @@ function checkUnderBox(p, out) {
     if (!candidates.length) continue;
     // Invisible text over an image is OCR, left to checkHidden.
     const invisible = run.mode % 4 === 3;
+    // Dark boxes, and the bands of dark lines, that may hide a letter together.
+    const strips = candidates.flatMap((r) =>
+      isStrip(r) ? (r.image && invisible ? [] : [r])
+        : r.stroke && !r.stacked && !r.blend && r.lum < DARK ? strokeNear(r, run).map((b) => ({ box: b.box, band: b, idx: r.idx }))
+          : []).sort((a, b) => b.idx - a.idx);
     for (const gi of run.glyphs) {
       const g = p.glyphs[gi];
+      if (g.ch === FULL_BLOCK) continue;
+      let hit = false;
       for (const r of candidates) {
         if (r.narrow && !runsUp(run)) continue;
         let band = null;
@@ -1604,6 +1841,7 @@ function checkUnderBox(p, out) {
           if (!band) continue;
         } else if (coverage(g.box, r.box) <= 0.5 || (r.image && (invisible || r.clear?.has(gi)))) continue;
         const after = r.idx > g.idx;
+        if (r.blocks && !after) continue;
         // Text on a light shape is a label on a button or badge: only black on
         // black counts. On a stroke only glyphs a band hides (bandCovers above).
         // Not when a lighter paint lies between the cover and the text.
@@ -1620,6 +1858,7 @@ function checkUnderBox(p, out) {
           covered.get(r).push(g);
           coveredGlyphs.add(gi);
           if (band) hitBand.set(g, band);
+          hit = true;
           break;
         }
         if (onTop) {
@@ -1627,12 +1866,19 @@ function checkUnderBox(p, out) {
           textOnTop.get(r).push(g);
           coveredGlyphs.add(gi);
           if (band) hitBand.set(g, band);
+          hit = true;
           break;
         }
+      }
+      const over = !hit && strips.length > 1 && stripsOver(g, run, strips, pieces);
+      if (over) {
+        pieces.push({ g, over });
+        coveredGlyphs.add(gi);
       }
     }
   }
 
+  joinStrips(p, pieces, covered, coveredGlyphs);
   let nearRuns = null;
   for (let [r, list] of covered) {
     // Text printed again on top of the box can be read anyway. Word by word,
@@ -1642,7 +1888,9 @@ function checkUnderBox(p, out) {
       const kept = [];
       let word = [];
       const flush = () => {
-        if (word.length && !word.every((g) => redrawn(p, g, r, nearRuns))) kept.push(...word);
+        // Pieces of one bar may be drawn at different times: a word printed
+        // again counts from the last piece that lies over it.
+        if (word.length && !word.every((g) => redrawn(p, g, p.pieced?.has(g) ? { ...r, idx: lastOver(g, pieces, near) } : r, nearRuns))) kept.push(...word);
         word = [];
       };
       for (const g of list) {
@@ -1989,13 +2237,18 @@ function checkAnnotText(p, out) {
 // annotation counts only when it is of a type that can cover the page's text
 // (see checkUnapplied) or a redaction mark: not a link, a pop-up or the icon
 // of a sticky note or attached file. Left out: words printed again on top in another colour, words of a comment
-// reported above, and form fields, whose place in the order viewers draw in
-// is not known. Glyphs found are added to coveredGlyphs.
+// reported above, and form fields under another annotation, since their place
+// in the order viewers draw in is not known. An annotation's black words on
+// its own black box, drawn first, are hidden as well, unless something in
+// another tone lies between. Glyphs found are added to coveredGlyphs.
 function checkAnnotCovers(p, out, coveredGlyphs) {
   const runs = p.runs.filter((r) => r.annot && !r.ocHidden && clean(r.str));
   if (!runs.length) return;
   const annots = new Map(p.annotations.map((a) => [a.id, a]));
-  const drawn = (id) => annots.has(id) && annots.get(id).subtype !== 'Widget';
+  // The mark in a check box, a radio button's dot and a button's caption are
+  // no filled-in words.
+  const drawn = (id) => annots.has(id) && annots.get(id).fieldType !== 'Btn';
+  const isField = (id) => annots.get(id).subtype === 'Widget';
   const onTop = (a) => COVER_TYPES.has(a.subtype) || LINE_MARKS.has(a.subtype) || a.subtype === 'Redact';
   const covers = [];
   for (const list of [p.rects, p.shapes]) {
@@ -2005,20 +2258,42 @@ function checkAnnotCovers(p, out, coveredGlyphs) {
       if ((a.rawCa ?? a.rawCA ?? 1) < 0.99) continue;
       if (list === p.shapes && (!r.path || shapeInDrawing(p, r))) continue;
       const box = r.clip ? intersect(r.shapeBox || r.box, r.clip) : r.shapeBox || r.box;
-      if (box[2] > box[0] && box[3] > box[1]) covers.push({ box, idx: r.idx, own: onTop(a) ? null : r.annot, rgb: r.rgb, path: r.path, shape: list === p.shapes, narrow: list === p.shapes && narrowShape(r.box) });
+      if (box[2] > box[0] && box[3] > box[1]) covers.push({ box, idx: r.idx, own: onTop(a) ? null : r.annot, by: r.annot, rgb: r.rgb, path: r.path, shape: list === p.shapes, narrow: list === p.shapes && narrowShape(r.box) });
     }
+  }
+  // Full block characters count as a box here too (see blockBars).
+  for (const id of new Set(p.runs.filter((r) => r.annot && r.str.includes(FULL_BLOCK)).map((r) => r.annot))) {
+    const a = annots.get(id);
+    if (!drawn(id) || (a.rawCa ?? a.rawCA ?? 1) < 0.99) continue;
+    for (const b of blockBars(p, id)) if (b.lum < DARK) covers.push({ box: b.box, idx: b.idx, own: onTop(a) ? null : id, by: id, rgb: b.rgb });
   }
   if (!covers.length) return;
   const near = bandIndex(covers);
   const under = new Map(); // cover -> glyph numbers
+  // Whether run's letters, drawn on box c of the same annotation, are lost in
+  // it: filled in its colour, or both near black, with no light outline.
+  const lost = (run, c) =>
+    c.by === run.annot && (run.mode % 4 === 0 || run.mode % 4 === 2) && run.alpha > 0 && !run.blend && !run.fillPattern &&
+    !(run.mode % 4 === 2 && run.strokeAlpha > 0 && (run.strokePattern || (run.strokeRgb && colourDiff(run.strokeRgb, c.rgb) >= 0.2))) &&
+    (colourDiff(run.rgb, c.rgb) < 0.06 || (run.lum < DARK && isGrey(run.rgb) && isGrey(c.rgb)));
+  // Something the annotation painted between the box and the letter.
+  let paintNear = null;
+  const between = (run, c, b) => {
+    const [x, y] = center(b);
+    paintNear ??= bandIndex([p.rects, p.shapes, p.images, p.strokes || []].flatMap((l) => l.filter((o) => o.annot && !o.ocHidden)));
+    const on = (o) => o.annot === run.annot && o.idx > c.idx && o.idx < run.idx && (!o.rgb || o.pattern || colourDiff(o.rgb, c.rgb) >= 0.2) && paints(o, x, y);
+    return paintNear([x, y, x, y], on).length > 0 || onLines(p, run, x, y, (l) => l.annot === run.annot && !l.ocHidden && l.idx > c.idx && l.idx < run.idx && l.lum >= DARK);
+  };
   for (const run of runs) {
     if (!drawn(run.annot)) continue;
+    const field = isField(run.annot);
     // The one on top first.
-    const over = near(run.box, (c) => c.idx > run.idx && (!c.own || c.own === run.annot) && !(c.narrow && !runsUp(run)) && overlaps(c.box, run.box)).sort((a, b) => b.idx - a.idx);
+    const over = near(run.box, (c) => (c.idx > run.idx ? (field ? c.by === run.annot : !c.own || c.own === run.annot) : lost(run, c)) && !(c.narrow && !runsUp(run)) && overlaps(c.box, run.box)).sort((a, b) => b.idx - a.idx);
     if (!over.length) continue;
     for (const gi of run.glyphs) {
+      if (p.glyphs[gi].ch === FULL_BLOCK) continue;
       const b = p.glyphs[gi].box;
-      const c = over.find((c) => coverage(b, c.box) > 0.5 && (!c.path || (pathCoverage(b, c.path) ?? (c.shape ? 0 : 1)) > 0.5));
+      const c = over.find((c) => coverage(b, c.box) > 0.5 && (!c.path || (pathCoverage(b, c.path) ?? (c.shape ? 0 : 1)) > 0.5) && (c.idx > run.idx || (p.glyphs[gi].ownLum == null && !between(run, c, b))));
       if (!c) continue;
       if (!under.has(c)) under.set(c, []);
       under.get(c).push(gi);
@@ -2043,12 +2318,30 @@ function checkAnnotCovers(p, out, coveredGlyphs) {
       for (const i of list) coveredGlyphs.add(i);
       const note = annotText(a)?.text;
       if (note && squash(note).includes(words) && out.some((f) => f.page === p.n && f.recovered === note && f.title.startsWith('Comment text under'))) continue;
-      if (note && a.subtype === 'FreeText' && squash(note) === words) (p.unseenNotes ??= []).push(note);
+      if (note && (a.subtype === 'FreeText' || a.subtype === 'Widget') && squash(note) === words) (p.unseenNotes ??= []).push(note);
       kept.push(...list);
     }
     if (!kept.length) continue;
     const list = kept.map((i) => p.glyphs[i]);
     const n = list.filter((g) => !g.space).length;
+    const own = p.runs[list[0].run];
+    const field = isField(own.annot);
+    if (own.idx > c.idx || field) {
+      const what = `black ${c.shape ? 'shape' : 'box'}`;
+      out.push({
+        check: 'under-box',
+        severity: 'leak',
+        page: p.n,
+        rect: round2(c.box),
+        title: own.idx > c.idx ? `Black ${field ? 'form field' : 'annotation'} text on a ${what} on page ${p.n}` : `Form field text under a ${what} on page ${p.n}`,
+        detail: `${field ? 'A form field' : 'A stamp, text box or other annotation'} draws ${plural(n, 'character')} ${own.idx > c.idx ? `in black on a ${what} of its own` : `and then a ${what} over ${n === 1 ? 'it' : 'them'}`}, so ${n === 1 ? 'it cannot be seen, but it is' : 'they cannot be seen, but they are'} still in the file. Anyone can ${field ? 'click into the field and copy its text, or read it from the form data' : 'open or delete the annotation, or read the text from the file'}.`,
+        fix: field
+          ? 'Clear or delete the form field (or flatten the form), redact the area with a tool that removes content, then save as a new file.'
+          : 'Delete the annotation, redact the area with a tool that removes content, then save as a new file.',
+        recovered: textOf(list, p.runs),
+      });
+      continue;
+    }
     out.push({
       check: 'under-box',
       severity: 'leak',
@@ -2375,6 +2668,65 @@ function paintHides(p, a, list, fillSeen, strokeSeen) {
   return list.filter((g, i) => hidden.has(g) || (g.space && hidden.has(list[i - 1]) && hidden.has(list[i + 1])));
 }
 
+// The glyphs of list that a stamp or text box hides by what it draws, when
+// that is not one dark fill over most of it: a white box or picture used to
+// blank out a name, a black picture, or several black bars. { list, lum }, or
+// null. An opaque box or picture counts over more than half of a letter, as on
+// the page, and must be thick for the font, so rules and underlines do not. A
+// black box must be at least as wide as it is tall (the stroke of a drawn
+// letter often is not) or COLUMN times the font size, as a bar down a column
+// of names is, and a white shape that is no rectangle must span most of the
+// annotation. Over text that runs up or down the page a tall black box counts
+// too. Words the annotation prints again are in view.
+const COLUMN = 2;
+function pastedOver(p, a, rect, list, fillSeen) {
+  const covers = [], unread = [];
+  const white = (r) => r.lum > LIGHT && isGrey(r.rgb);
+  if (!fillSeen) return null;
+  const sideways = (g) => !!p.runs[g.run] && runsUp(p.runs[g.run]);
+  const hides = (c, g) => {
+    const size = p.runs[g.run]?.size || 0;
+    return (!c.tall || sideways(g) || c.box[2] - c.box[0] >= COLUMN * size) && c.thick >= STROKE_FONT * size && coverage(g.box, c.box) > 0.5 && (!c.path || (pathCoverage(g.box, c.path) ?? 0) > 0.5);
+  };
+  // Only what lies over the text, so that a box elsewhere in the annotation
+  // does not stand in for a picture that could not be read.
+  const letters = bandIndex(list);
+  const add = (box, lum, path = null, tall = false) => {
+    const c = { box, lum, path, tall, thick: Math.min(box[2] - box[0], box[3] - box[1]) };
+    if (letters(box, (g) => hides(c, g)).length) covers.push(c);
+  };
+  for (const from of [p.rects, p.shapes]) {
+    for (const r of from) {
+      if (r.annot !== a.id || !r.opaque || r.ocHidden || r.blend || (r.lum >= DARK && !white(r))) continue;
+      const box = r.clip ? intersect(r.shapeBox || r.box, r.clip) : r.shapeBox || r.box;
+      const w = box[2] - box[0], h = box[3] - box[1];
+      if (!(w > 0 && h > 0) || (from === p.shapes && (!r.path || r.lum < DARK || coverage(rect, box) <= 0.5))) continue;
+      add(box, r.lum, r.path, r.lum < DARK && w < h);
+    }
+  }
+  for (const im of p.images) {
+    if (im.annot !== a.id || !im.cover || im.ocHidden || im.smask || !(im.alpha >= 0.99) || im.pixels?.transparent) continue;
+    if (!im.pixels) unread.push({ box: im.box, path: im.path, thick: Math.min(im.box[2] - im.box[0], im.box[3] - im.box[1]) });
+    else if (im.pixels.dark || im.pixels.white) add(im.box, im.pixels.dark ? 0 : 1, im.path);
+  }
+  for (const b of blockBars(p, a.id)) if (b.lum < DARK) add(b.box, b.lum);
+  // With nothing else over the text, a picture that could not be read.
+  const unsure = !covers.length && unread.length > 0;
+  if (unsure) covers.push(...unread.map((c) => ({ ...c, lum: 1 })));
+  if (!covers.length) return null;
+  const near = bandIndex(covers);
+  let lum = 1;
+  const under = list.filter((g) => {
+    const c = near(g.box).find((c) => hides(c, g));
+    if (c) lum = Math.min(lum, c.lum);
+    return !!c;
+  });
+  const words = squash(textOf(under, p.runs));
+  if (!words) return null;
+  const shown = p.runs.filter((r) => r.annot === a.id && !r.ocHidden && r.mode % 4 !== 3 && r.alpha > 0 && (lum < DARK ? r.lum >= DARK : r.lum <= LIGHT));
+  return squash(shown.map((r) => r.str).join('')).includes(words) ? null : { list: under, lum, unread: unsure };
+}
+
 // One box for each run of text the glyphs of list belong to.
 function runBoxes(list) {
   const byRun = new Map();
@@ -2511,9 +2863,29 @@ function checkUnapplied(p, out) {
     // fill over most of its /Rect, still hides the words it paints over in
     // solid black, line by line.
     const painted = lineMark || (!dark && a.subtype === 'Highlight');
-    if (!dark && !band && !painted) continue;
+    const pasted = !dark && (a.subtype === 'FreeText' || a.subtype === 'Stamp') ? pastedOver(p, a, rect, under(), fillSeen) : null;
+    if (!dark && !band && !painted && !pasted) continue;
     let marks = {};
     let list = under();
+    if (pasted?.unread) {
+      const n = plural(pasted.list.filter((g) => !g.space).length, 'character');
+      out.push({
+        check: 'unapplied',
+        severity: 'warn',
+        page: p.n,
+        rect: round2(rect),
+        rects: runBoxes(pasted.list),
+        title: `Unread picture in an annotation over text on page ${p.n}`,
+        detail: `A stamp or text box draws a picture over ${n} of the page. The picture's pixels could not be read, so blackbar cannot tell whether it hides them. Either way, the text is still in the file. ${IN_FILE}`,
+        fix: "Look at that spot on the page. If the picture hides something, delete the annotation and redact the text with a tool that removes it, such as Acrobat's Redact > Apply, then save as a new file.",
+        recovered: textOf(pasted.list, p.runs),
+      });
+      continue;
+    }
+    if (pasted) {
+      list = pasted.list;
+      marks = { rects: runBoxes(list) };
+    }
     if (painted) {
       list = paintHides(p, a, list, fillSeen, strokeSeen);
       marks = { rects: runBoxes(list) };
@@ -2557,7 +2929,7 @@ function checkUnapplied(p, out) {
       page: p.n,
       rect: round2(rect),
       ...marks,
-      title: `${drawnFill || bandLum != null ? colourWord(drawnFill ? drawnFill.lum : bandLum).replace(/^./, (c) => c.toUpperCase()) : 'Black'} ${kind}${field ? '' : ' annotation'} over text on page ${p.n}`,
+      title: `${drawnFill || pasted || bandLum != null ? colourWord(drawnFill ? drawnFill.lum : pasted ? pasted.lum : bandLum).replace(/^./, (c) => c.toUpperCase()) : 'Black'} ${kind}${field ? '' : ' annotation'} over text on page ${p.n}`,
       detail: field
         ? `A form field with a dark background sits on top of the page, but the ${plural(chars, 'character')} underneath ${chars === 1 ? 'is' : 'are'} untouched. Anyone can delete the field, open the file in a viewer that does not draw form fields, or copy the text through it.`
         : `An annotation sits on top of the page, but the ${plural(chars, 'character')} underneath ${chars === 1 ? 'is' : 'are'} untouched. Anyone can hide or delete the annotation, or copy the text through it.`,
@@ -2692,7 +3064,7 @@ function unseenInAnnots(p, underGlyphs) {
     const fill = (o) => first(o) && (paintsColour(o) || (o.masked && o.lum <= LIGHT)) && contains(o.box, x, y);
     return (
       near[0](at, fill).length > 0 || near[1](at, fill).length > 0 || near[2](at, (o) => fill(o) && paints(o, x, y)).length > 0 ||
-      p.images.some((im) => first(im) && !im.whiteUnder?.runs.has(run.idx) && (!im.paint || paintsColour(im.paint)) && contains(im.box, x, y)) ||
+      p.images.some((im) => first(im) && !im.whiteUnder?.runs.has(run.idx) && (!im.paint || paintsColour(im.paint)) && paints(im, x, y)) ||
       near[3](at, (b) => b.id !== run.annot && contains(b.box, x, y)).length > 0 ||
       onLines(p, run, x, y, first)
     );
@@ -2964,7 +3336,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
         p.images.some(
           (im) =>
             im.idx < run.idx && !im.annot && !im.ocHidden && !im.whiteUnder?.runs.has(run.idx) &&
-            (!im.paint || paintsColour(im.paint)) && contains(im.box, cx, cy),
+            (!im.paint || paintsColour(im.paint)) && paints(im, cx, cy),
         )
       );
     };
@@ -2986,7 +3358,7 @@ function checkHidden(p, out, underGlyphs, neighbours = []) {
           p.images.some(
             (im) =>
               im.idx < run.idx && !im.annot && !im.ocHidden && !im.whiteUnder?.glyphs.has(gi) &&
-              (!im.paint || paintsColour(im.paint)) && contains(im.box, cx, cy),
+              (!im.paint || paintsColour(im.paint)) && paints(im, cx, cy),
           )
         );
       };
@@ -3353,8 +3725,9 @@ function checkWidths(p, out, pageMedianOf) {
     const [x0, y0, x1, y1] = r.box;
     const h = y1 - y0;
     const w = x1 - x0;
-    // Proper redaction: nothing readable underneath.
-    const under = inkGlyphs.some((g) => overlaps(g.box, r.box) && coverage(g.box, r.box) > 0.5);
+    // Proper redaction: nothing readable underneath, nor under a bar this
+    // box is a piece of.
+    const under = inkGlyphs.some((g) => overlaps(g.box, r.box) && (p.pieced?.has(g) || coverage(g.box, r.box) > 0.5));
     if (under) continue;
     // Text on the same line, of a similar height.
     split ??= splitRuns(lineText());
@@ -5420,7 +5793,7 @@ async function currentImages(pdfjs, ctx, n) {
           bars = [];
         }
       }
-      list.push({ box: im.box, ctm: im.ctm, grid: px?.grid || null, bars });
+      list.push({ box: im.placed, ctm: im.ctm, grid: px?.grid || null, bars });
     }
   } finally {
     try {

@@ -215,6 +215,8 @@ const IMAGE_OPS = new Set([
 function rectsFromPath(data, ctm, evenOdd = false) {
   const out = [];
   const winds = [];
+  const slim = []; // rectangles too thin to count as boxes, see stackThin
+  out.slim = slim;
   if (!data) return out;
   let pts = [];
   let curved = false;
@@ -238,6 +240,8 @@ function rectsFromPath(data, ctm, evenOdd = false) {
         }
         out.push([x0, y0, x1, y1]);
         winds.push(Math.sign(area));
+      } else if (onCorner && (x1 - x0 > 0.5 || y1 - y0 > 0.5) && x1 > x0 && y1 > y0) {
+        slim.push([x0, y0, x1, y1]);
       }
     }
     if (out.length === before && (pts.length >= 3 || curved)) skipped = true;
@@ -878,6 +882,7 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
     mode: 0,
     clip: null, // bounding box of the clip, user space after the CTM
     clipShaped: false, // the clip is not a plain rectangle (a plus sign, a rounded box...)
+    clipPath: null, // the outline of the last path that shaped it, which holds all the clip shows; null if none did
     // Runs of text set as a clip (render modes 4 to 7) by the last text
     // object, while that clip is in force: what is painted next only paints
     // their letters (see paintLetters).
@@ -1441,8 +1446,12 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             const b = bboxOf(g.ctm, mm[0], mm[1], mm[2], mm[3]);
             const c = g.clip;
             g.clip = c ? [Math.max(c[0], b[0]), Math.max(c[1], b[1]), Math.min(c[2], b[2]), Math.min(c[3], b[3])] : b;
-            const cr = rectsFromPath(Array.isArray(args[1]) ? args[1][0] : args[1], g.ctm);
-            if (cr.length !== 1 || cr[0].some((v, k) => Math.abs(v - b[k]) > 0.5)) g.clipShaped = true;
+            const cd = Array.isArray(args[1]) ? args[1][0] : args[1];
+            const cr = rectsFromPath(cd, g.ctm);
+            const shaped = cr.length !== 1 || cr[0].some((v, k) => Math.abs(v - b[k]) > 0.5);
+            // A rectangle with a round or slanted hole in it is mixed.
+            if ((shaped || cr.mixed) && cd) g.clipPath = { data: cd, ctm: g.ctm, evenOdd: clipOp === 'eoClip' };
+            if (shaped) g.clipShaped = true;
             // A clip that is only rectangles (no curves or slants): keep the
             // area it shows, so text in the gaps between them, or in a hole
             // cut out of them (W* over nested rectangles, or W with the
@@ -1571,6 +1580,17 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
         if (!FILL_OPS.has(paintOp) || inMask) break;
         const data = Array.isArray(args[1]) ? args[1][0] : args[1];
         const found = rectsFromPath(data, g.ctm, paintOp.startsWith('eo') || paintOp.includes('EO'));
+        // A dark, solid, opaque filled rectangle at most half a point thin is
+        // kept beside the thin strokes, so a bar stored as many of them laid
+        // edge to edge (stackThin) counts as one block.
+        if (found.slim?.length && !annot && g.fillOk && !g.pattern && g.alpha >= 0.99 && !g.smask && !shapedBefore && luminance(g.rgb) < STACK_DARK && !ocHidden()) {
+          for (let box of found.slim) {
+            if (thin.length >= MAX_THIN_BANDS) break;
+            const horizontal = box[2] - box[0] >= box[3] - box[1];
+            if (clipBefore) box = [Math.max(box[0], clipBefore[0]), Math.max(box[1], clipBefore[1]), Math.min(box[2], clipBefore[2]), Math.min(box[3], clipBefore[3])];
+            if (box[2] > box[0] && box[3] > box[1]) thin.push({ box, horizontal, idx: i, rgb: g.rgb, blend: g.blend });
+          }
+        }
         const mm = args?.[2];
         if (!found.length && !found.framed && mm && mm.length === 4 && [...mm].every(Number.isFinite) && mm[0] < mm[2] && mm[1] < mm[3]) {
           const solid = g.fillOk && !g.pattern;
@@ -1648,8 +1668,17 @@ export function walkOperatorList(opList, { OPS, page, ocConfig, docBands = { lef
             // Only single placements of ordinary images can act as a cover;
             // stencil masks and repeats are kept for the OCR check only.
             const one = op === 'paintImageXObject' || op === 'paintInlineImageXObject';
+            // A cropped picture is stored whole and drawn through a clip:
+            // it lies only over what the clip lets show.
+            const c = g.clip;
+            const seen = c ? [Math.max(c[0], box[0]), Math.max(c[1], box[1]), Math.min(c[2], box[2]), Math.min(c[3], box[3])] : box;
+            const shown = seen[0] < seen[2] && seen[1] < seen[3];
+            if (!shown && !annot) break;
             images.push({
-              box,
+              box: shown ? seen : box,
+              placed: box, // all of the picture, cropped or not
+              // A crop that is no rectangle: its outline, tested like a shape's.
+              path: g.clipPath && { ...g.clipPath, clip: g.clip },
               idx: i,
               annot,
               ocHidden: ocHidden(),
@@ -1731,17 +1760,22 @@ function stackThin(list) {
     bands = bands.filter((b) => b.box.every((v) => Math.abs(v) < 1e5) && s1(b) - s(b) <= 5000);
     const up = bands.map((_, k) => k);
     const root = (k) => (up[k] === k ? k : (up[k] = root(up[k])));
-    const cells = new Map();
+    // Two lines that share half of the shorter one share its middle, so a
+    // line is compared with those that cross the cell of its middle and with
+    // those whose middle lies in one of its cells, not once per cell.
+    const cells = new Map(), mids = new Map();
     const CELL = STACK_CELL;
+    const put = (map, key, k) => (map.has(key) ? map.get(key).push(k) : map.set(key, [k]));
     bands.forEach((b, k) => {
-      const keys = [];
-      for (let i = Math.floor((a(b) - STACK_GAP) / CELL); i <= Math.floor((a1(b) + STACK_GAP) / CELL); i++)
+      const keys = [], midKeys = [];
+      const mid = Math.floor((s(b) + s1(b)) / 2 / CELL);
+      for (let i = Math.floor((a(b) - STACK_GAP) / CELL); i <= Math.floor((a1(b) + STACK_GAP) / CELL); i++) {
         for (let j = Math.floor(s(b) / CELL); j <= Math.floor(s1(b) / CELL); j++) keys.push(`${i},${j}`);
-      const seen = new Set();
-      for (const key of keys) {
-        for (const o of cells.get(key) || []) {
-          if (seen.has(o)) continue;
-          seen.add(o);
+        midKeys.push(`${i},${mid}`);
+      }
+      const near = [...midKeys.map((key) => cells.get(key)), ...keys.map((key) => mids.get(key))];
+      for (const list of near) {
+        for (const o of list || []) {
           const c = bands[o];
           // Touching across the line, side by side along it: they share
           // at least half of the shorter.
@@ -1750,10 +1784,8 @@ function stackThin(list) {
           up[root(o)] = root(k);
         }
       }
-      for (const key of keys) {
-        if (!cells.has(key)) cells.set(key, []);
-        cells.get(key).push(k);
-      }
+      for (const key of keys) put(cells, key, k);
+      for (const key of midKeys) put(mids, key, k);
     });
     const comps = new Map();
     bands.forEach((b, k) => {

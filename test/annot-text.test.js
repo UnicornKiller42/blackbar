@@ -95,9 +95,10 @@ function ap(pdf, w, h, content) {
   return pdf.add(`<< /Type /XObject /Subtype /Form /BBox [0 0 ${w} ${h}] /Resources << /Font << /F1 ${font} 0 R >> >> /Length ${content.length} >>\nstream\n${content}\nendstream`);
 }
 // A filled text field at [x y x+w y+h] whose appearance draws a background
-// of grey g and, unless shown is false, its value in black.
+// of grey g and, unless shown is false, its value in black, or in white on a
+// dark background.
 const apField = (x, y, w, h, value, { g = 1, shown = true } = {}) => (pdf) => {
-  const n = ap(pdf, w, h, `${g} g 0 0 ${w} ${h} re f${shown ? ` BT /F1 10 Tf 0 g 3 6 Td (${value}) Tj ET` : ''}`);
+  const n = ap(pdf, w, h, `${g} g 0 0 ${w} ${h} re f${shown ? ` BT /F1 10 Tf ${g < 0.5 ? 1 : 0} g 3 6 Td (${value}) Tj ET` : ''}`);
   return `<< /Type /Annot /Subtype /Widget /FT /Tx /T (f${x}) /V (${value}) /Rect [${x} ${y} ${x + w} ${y + h}] /F 4 /AP << /N ${n} 0 R >> >>`;
 };
 // A black Square annotation whose appearance fills its rect.
